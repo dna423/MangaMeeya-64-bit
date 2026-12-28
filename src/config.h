@@ -1,0 +1,98 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+namespace mm {
+
+// 1. Application Configuration (defaults mirror MangaMeeya.ini + v2.1 Webtoon/Scroll profile)
+struct AppConfig {
+    // Viewport & Display
+    int scaleMode = 1;                    // 0 = Original (100%), 1 = Fit Width, 2 = Fit Window
+    int origin = 1;                       // 0 = Top-Left (LTR), 1 = Top-Right (RTL)
+    int centering = 0;                    // 0 = Off, 1 = On
+    int autoRead = 1;                     // 1 = Background pre-read/pre-cache (MangaMeeya7 DAT_00505c30)
+    int continuousBrowsing = 1;           // 1 = Right on last page / Left on cover hops sibling archive/folder
+    int linearLightLanczos = 1;           // 1 = sRGB->Linear->Lanczos3->sRGB, 0 = sRGB space
+    float antiRinging = 1.0f;             // 0.0..1.0 local 4-tap neighborhood clamp strength
+    uint32_t bgColorRgb = 0x808080;       // MangaMeeya.ini Color=8421504 (medium gray)
+    int startFullscreen = 0;              // 0 = Windowed on launch, 1 = Fullscreen
+    int showOsd = 1;                      // 1 = Show readable top-left info banner in ImageView
+    int osdFontSize = 18;                 // Bold DirectWrite OSD banner font size (px)
+    int twoPageMode = 0;                  // 0 = Single page, 1 = Two-page spread
+    int twoPageRtl = 1;                   // 1 = Manga RTL (right=first, left=second), 0 = LTR
+    int twoPageCoverSingle = 1;           // 1 = Display page 0 (cover) alone before pairing 1-2, 3-4
+    int twoPageGapPx = 4;                 // Horizontal gap between spread pages
+
+    // Window Placement Persistence
+    int winX = -32000;                    // -32000 = CW_USEDEFAULT
+    int winY = -32000;
+    int winW = 1280;
+    int winH = 820;
+    int winMaximized = 0;
+    int allowMultiInstance = 0;           // 0 = single instance (forwards new opens via WM_COPYDATA)
+
+    // Scroll Physics (MangaMeeya7 FUN_00495bd0 / FUN_004959e0)
+    int smoothScroll = 1;
+    double smoothScrollSpeed = 0.0;       // v0 (px/s)
+    double smoothScrollAccel = 30000.0;   // a (px/s^2)
+    double maxSpeedPxPerSec = 30000.0;    // 0 = uncapped (120px / 4ms w/ timeBeginPeriod(1))
+    int scrollUnit = 0;                   // 0 = % viewport, 1 = % image, 2 = literal px
+    int keyBoardHScrollSpeed = 40;
+    int keyBoardVScrollSpeed = 40;
+    int mouseWheelHScrollSpeed = 10;
+    int mouseWheelVScrollSpeed = 10;
+
+    // Optional Hold-to-Scroll (DISABLED by default per user preference)
+    int holdToScrollEnabled = 0;
+    int holdDelayMs = 100;
+    double mangaHoldSpeedPxPerSec = 1800.0;
+
+    // Webtoon / Virtual Continuous Strip Mode (physics defaults mirror Normal scroll profile)
+    float autoWebtoonRatio = 2.5f;        // height/width >= 2.5 triggers auto-detect (0 = off)
+    int webtoonFitWidthPct = 100;         // 30..100% centered column width
+    int webtoonScrollStepPct = 40;        // Down/Up tap step (% viewport / unit)
+    int webtoonWheelStepPct = 10;         // Wheel notch step (% viewport / unit)
+    double webtoonHoldSpeedPxPerSec = 1800.0;
+    int webtoonGapPx = 0;                 // Vertical gap between stitched pages
+    int wtSmoothScroll = 1;
+    double wtSmoothScrollAccel = 30000.0;
+    double wtMaxSpeedPxPerSec = 30000.0;
+    int wtScrollUnit = 0;
+    int wtKeyBoardHScrollSpeed = 40;
+    int wtHoldToScrollEnabled = 0;
+    int wtHoldDelayMs = 100;
+
+    // Mouse Gestures (vertical right-drag only: Up=Fullscreen, Down=Folder Thumbs)
+    int gestureThresholdPx = 30;
+
+    // Thumbnail Browser (ThumbNail4)
+    int thumbColumn = 5;
+    int thumbWidth = 380;
+    int thumbHeight = 380;
+    int thumbNameMode = 2;
+
+    // Pre-Cache & Memory Budgets
+    int prepageForward = 3;
+    int prepageBackward = 3;
+    int prepageDebounceMs = 100;
+    int cacheDecodedMB = 1536;
+    int cacheVramMB = 1024;
+    int cacheCompressedMB = 512;
+    int maxDecodeEdge = 0;                // 0 = unlimited in 64-bit
+    int thumbPreloadPages = 3;            // First N pages pre-decoded for visible/hovered archives in thumbs
+    int warmParentThumbs = 1;             // 1 = pre-warm parent folder SQLite thumbnails while reading
+    int solidSinglePassMaxMB = 256;       // Single-pass Tier-2 extraction cap for solid .7z/.rar blocks
+
+    // Storage & Diagnostics
+    int portableCache = 0;
+    int debugLog = 0;
+};
+
+// 2. Load / Save & Legacy MangaMeeya.ini Import
+std::wstring GetDefaultConfigPath(const std::wstring& exeDir);
+bool LoadConfigIni(const std::wstring& path, AppConfig& cfg);
+bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg);
+bool ImportLegacyMangaMeeyaIni(const std::wstring& legacyPath, AppConfig& cfg, std::string& summaryOut);
+
+} // namespace mm
