@@ -1,0 +1,1569 @@
+#include "renderer_d3d11.h"
+#include "logger.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
+
+#include "lanczos3_dxbc.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <unordered_map>
+
+using Microsoft::WRL::ComPtr;
+
+namespace mm {
+
+// 1. Constants & Shader CB Layouts
+namespace {
+
+constexpr int kMinHaloPx = 16;
+constexpr int kMaxHaloPx = 128;
+constexpr int kSrcCoreMaxPx = 3968;
+constexpr int kDstTileMaxPx = 4096;
+
+struct QuadCB {
+    float ndcRect[4]; // x0, y0, x1, y1
+    float uvRect[4];  // u0, v0, u1, v1
+};
+
+struct ResampleCB {
+    int32_t srcSize[2];
+    int32_t dstSize[2];
+    float srcOrigin[2];
+    float srcStep[2];
+    float radius[2];
+    float invKernelScale[2];
+    int32_t linearLightIn;
+    int32_t linearLightOut;
+    float antiRinging;
+    float pad0;
+};
+
+static_assert(sizeof(QuadCB) % 16 == 0, "QuadCB must be 16-byte aligned");
+static_assert(sizeof(ResampleCB) % 16 == 0, "ResampleCB must be 16-byte aligned");
+
+int FloorDiv(int a, int b) {
+    int q = a / b;
+    int r = a % b;
+    if (r != 0 && a < 0) q--;
+    return q;
+}
+
+int CeilDiv(int a, int b) {
+    return -FloorDiv(-a, b);
+}
+
+struct TileKey {
+    uint64_t pageKey = 0;
+    int dstW = 0;
+    int dstH = 0;
+    int tileIndex = 0;
+    bool linearLight = true;
+    int antiRingingMilli = 1000;
+
+    bool operator==(const TileKey& o) const {
+        return pageKey == o.pageKey && dstW == o.dstW && dstH == o.dstH &&
+               tileIndex == o.tileIndex && linearLight == o.linearLight &&
+               antiRingingMilli == o.antiRingingMilli;
+    }
+};
+
+struct TileKeyHash {
+    size_t operator()(const TileKey& k) const {
+        size_t h = std::hash<uint64_t>{}(k.pageKey);
+        auto mix = [&](size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix((size_t)k.dstW);
+        mix((size_t)k.dstH);
+        mix((size_t)k.tileIndex);
+        mix((size_t)(k.linearLight ? 1 : 0));
+        mix((size_t)k.antiRingingMilli);
+        return h;
+    }
+};
+
+struct CachedTile {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    int dstY0 = 0;
+    int dstW = 0;
+    int dstH = 0;
+    size_t vramBytes = 0;
+    uint64_t lastUsedFrame = 0;
+    bool hadTopNeighbor = false;
+    bool hadBotNeighbor = false;
+};
+
+struct TileSlicePlan {
+    int tileIndex = 0;
+    int dstY0 = 0;
+    int dstH = 0;
+};
+
+std::vector<TileSlicePlan> PlanVerticalTiles(int srcW, int srcH, int dstW, int dstH) {
+    std::vector<TileSlicePlan> out;
+    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return out;
+    double srcStepY = (double)srcH / (double)dstH;
+    int maxDstTileH = std::max(64, std::min(kDstTileMaxPx, (int)std::floor((double)kSrcCoreMaxPx / std::max(0.01, srcStepY))));
+    int idx = 0;
+    for (int y = 0; y < dstH; y += maxDstTileH, idx++) {
+        int h = std::min(maxDstTileH, dstH - y);
+        out.push_back({ idx, y, h });
+    }
+    return out;
+}
+
+void CopyPaddedTileRows(
+    const DecodedFrame& src,
+    const DecodedFrame* prevNeighbor,
+    const DecodedFrame* nextNeighbor,
+    int rawSrcY0,
+    int rawSrcY1,
+    std::vector<uint8_t>& outBuf)
+{
+    int w = src.width;
+    int h = rawSrcY1 - rawSrcY0;
+    size_t rowBytes = (size_t)w * 4u;
+    outBuf.resize(rowBytes * (size_t)h);
+
+    bool usePrev = (prevNeighbor && prevNeighbor->width == w && prevNeighbor->height > 0 && !prevNeighbor->bgra.empty());
+    bool useNext = (nextNeighbor && nextNeighbor->width == w && nextNeighbor->height > 0 && !nextNeighbor->bgra.empty());
+
+    for (int dy = 0; dy < h; dy++) {
+        int gy = rawSrcY0 + dy;
+        uint8_t* dstRow = outBuf.data() + (size_t)dy * rowBytes;
+        const uint8_t* srcRow = nullptr;
+
+        if (gy < 0) {
+            if (usePrev) {
+                int py = std::clamp(prevNeighbor->height + gy, 0, prevNeighbor->height - 1);
+                srcRow = prevNeighbor->bgra.data() + (size_t)py * (size_t)prevNeighbor->stride;
+            } else {
+                srcRow = src.bgra.data(); // Fallback edge clamp only when no neighbor exists
+            }
+        } else if (gy >= src.height) {
+            if (useNext) {
+                int ny = std::clamp(gy - src.height, 0, nextNeighbor->height - 1);
+                srcRow = nextNeighbor->bgra.data() + (size_t)ny * (size_t)nextNeighbor->stride;
+            } else {
+                srcRow = src.bgra.data() + (size_t)(src.height - 1) * (size_t)src.stride;
+            }
+        } else {
+            srcRow = src.bgra.data() + (size_t)gy * (size_t)src.stride;
+        }
+        std::memcpy(dstRow, srcRow, rowBytes);
+    }
+}
+
+bool IsDeviceLostHr(HRESULT hr) {
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+} // namespace
+
+// 2. Renderer Implementation
+struct RendererD3D11::Impl {
+    HWND hwnd = nullptr;
+    bool headless = false;
+    bool usingWarp = false;
+    int vpW = 0;
+    int vpH = 0;
+    uint64_t frameCounter = 0;
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<IDXGISwapChain1> swapChain;
+    ComPtr<ID3D11RenderTargetView> backBufferRtv;
+
+    ComPtr<ID3D11VertexShader> vsFullscreen;
+    ComPtr<ID3D11VertexShader> vsQuad;
+    ComPtr<ID3D11PixelShader> psBlitPoint;
+    ComPtr<ID3D11PixelShader> psBlitBilinear;
+    ComPtr<ID3D11PixelShader> psBox2x;
+    ComPtr<ID3D11PixelShader> psLanczosH;
+    ComPtr<ID3D11PixelShader> psLanczosV;
+
+    ComPtr<ID3D11SamplerState> sampPoint;
+    ComPtr<ID3D11SamplerState> sampLinear;
+    ComPtr<ID3D11Buffer> quadCb;
+    ComPtr<ID3D11Buffer> resampleCb;
+    ComPtr<ID3D11RasterizerState> rsNoCull;
+    ComPtr<ID3D11BlendState> bsOpaque;
+
+    // D2D1 / DirectWrite interop for OSD status text, ThumbNail4 labels & MinGW ABI smoke test
+    ComPtr<ID2D1Factory> d2dFactory;
+    ComPtr<IDWriteFactory> dwriteFactory;
+    ComPtr<IDWriteTextFormat> osdFormat;
+    int osdFormatFontPx = 0;
+    ComPtr<IDWriteTextFormat> thumbFormat;
+    ComPtr<IDWriteTextFormat> badgeFormat;
+    ComPtr<IDWriteInlineObject> thumbTrimSign;
+    ComPtr<ID2D1RenderTarget> d2dRt;
+    ComPtr<ID2D1SolidColorBrush> d2dBgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dFgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dCardBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dLabelBgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dSelBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dLastVisitedBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dFolderTabBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dFolderBodyBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dFolderStrokeBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dBorderBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dBadgeZipBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dBadgeDirBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dMutedBrush;
+    D2DAbiStatus d2dStatus;
+
+    struct CachedThumbTex {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        int w = 0, h = 0;
+        size_t vramBytes = 0;
+        uint64_t lastUsedFrame = 0;
+    };
+    std::unordered_map<uint64_t, CachedThumbTex> thumbTexCache;
+    size_t thumbVramUsedBytes = 0;
+    static constexpr size_t kThumbVramBudget = 256ULL * 1024 * 1024;
+
+    std::unordered_map<TileKey, CachedTile, TileKeyHash> tileCache;
+    size_t vramUsedBytes = 0;
+    uint32_t lastSampleCenterRgb = 0;
+    uint32_t lastSampleCornerRgb = 0;
+    bool captureBackBufferSample = false;
+    UINT nextPresentSyncInterval = 1;
+    bool firstPageUploadLogged = false;
+    bool logFirstUploadProf = false;
+
+    void ClearTileCache() {
+        tileCache.clear();
+        vramUsedBytes = 0;
+    }
+
+    void ClearThumbCache() {
+        thumbTexCache.clear();
+        thumbVramUsedBytes = 0;
+    }
+
+    void ReleaseBackBuffer() {
+        d2dBgBrush.Reset();
+        d2dFgBrush.Reset();
+        d2dCardBrush.Reset();
+        d2dLabelBgBrush.Reset();
+        d2dSelBrush.Reset();
+        d2dLastVisitedBrush.Reset();
+        d2dFolderTabBrush.Reset();
+        d2dFolderBodyBrush.Reset();
+        d2dFolderStrokeBrush.Reset();
+        d2dBorderBrush.Reset();
+        d2dBadgeZipBrush.Reset();
+        d2dBadgeDirBrush.Reset();
+        d2dMutedBrush.Reset();
+        d2dRt.Reset();
+        backBufferRtv.Reset();
+    }
+
+    void ReleaseAll() {
+        ClearTileCache();
+        ClearThumbCache();
+        ReleaseBackBuffer();
+        swapChain.Reset();
+        rsNoCull.Reset();
+        bsOpaque.Reset();
+        quadCb.Reset();
+        resampleCb.Reset();
+        sampPoint.Reset();
+        sampLinear.Reset();
+        vsFullscreen.Reset();
+        vsQuad.Reset();
+        psBlitPoint.Reset();
+        psBlitBilinear.Reset();
+        psBox2x.Reset();
+        psLanczosH.Reset();
+        psLanczosV.Reset();
+        thumbTrimSign.Reset();
+        badgeFormat.Reset();
+        thumbFormat.Reset();
+        osdFormat.Reset();
+        dwriteFactory.Reset();
+        d2dFactory.Reset();
+        ctx.Reset();
+        device.Reset();
+    }
+
+    bool CreateBackBufferAndD2D(std::string& errOut) {
+        if (headless || !swapChain) return true;
+        LARGE_INTEGER pf{}, q0{}, q1{}, q2{}, q3{}, q4{}, q5{};
+        QueryPerformanceFrequency(&pf);
+        auto qms = [&](LARGE_INTEGER a, LARGE_INTEGER b) -> double {
+            return pf.QuadPart ? (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)pf.QuadPart : 0.0;
+        };
+        QueryPerformanceCounter(&q0);
+        ReleaseBackBuffer();
+
+        ComPtr<ID3D11Texture2D> bb;
+        HRESULT hr = swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb);
+        if (FAILED(hr)) { errOut = "SwapChain GetBuffer failed"; return false; }
+
+        hr = device->CreateRenderTargetView(bb.Get(), nullptr, &backBufferRtv);
+        if (FAILED(hr)) { errOut = "CreateRenderTargetView failed"; return false; }
+        QueryPerformanceCounter(&q1);
+
+        // Direct2D interop on DXGI surface + explicit MinGW GetSize() ABI smoke test!
+        if (!d2dFactory) {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&d2dFactory);
+        }
+        QueryPerformanceCounter(&q2);
+        if (!dwriteFactory) {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dwriteFactory);
+            if (dwriteFactory) {
+                dwriteFactory->CreateTextFormat(
+                    L"Yu Gothic UI", nullptr,
+                    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    18.0f, L"ja-jp", &osdFormat);
+                osdFormatFontPx = 18;
+                if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+                    L"Yu Gothic UI", nullptr,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    14.5f, L"ja-jp", &thumbFormat)) && thumbFormat) {
+                    thumbFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    thumbFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    thumbFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    thumbFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 16.5f, 13.0f);
+                    if (SUCCEEDED(dwriteFactory->CreateEllipsisTrimmingSign(thumbFormat.Get(), &thumbTrimSign))) {
+                        DWRITE_TRIMMING tr{};
+                        tr.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                        thumbFormat->SetTrimming(&tr, thumbTrimSign.Get());
+                    }
+                }
+                if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+                    L"Segoe UI", nullptr,
+                    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    10.5f, L"en-us", &badgeFormat)) && badgeFormat) {
+                    badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                }
+            }
+        }
+        QueryPerformanceCounter(&q3);
+        if (d2dFactory) {
+            ComPtr<IDXGISurface> dxgiSurf;
+            if (SUCCEEDED(bb.As(&dxgiSurf))) {
+                D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                    D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                    96.0f, 96.0f);
+                if (SUCCEEDED(d2dFactory->CreateDxgiSurfaceRenderTarget(dxgiSurf.Get(), &props, &d2dRt))) {
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.80f), &d2dBgBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f), &d2dFgBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.18f, 0.19f, 0.21f, 0.90f), &d2dCardBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.11f, 0.12f, 0.92f), &d2dLabelBgBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.25f, 0.66f, 1.00f, 1.0f), &d2dSelBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.00f, 1.0f), &d2dLastVisitedBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.72f, 0.16f, 1.0f), &d2dFolderTabBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 0.87f, 0.45f, 1.0f), &d2dFolderBodyBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.84f, 0.60f, 0.10f, 1.0f), &d2dFolderStrokeBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.35f, 0.37f, 0.40f, 0.85f), &d2dBorderBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.15f, 0.47f, 0.78f, 0.92f), &d2dBadgeZipBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.75f, 0.52f, 0.12f, 0.92f), &d2dBadgeDirBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.65f, 0.68f, 0.72f, 0.85f), &d2dMutedBrush);
+                    QueryPerformanceCounter(&q4);
+
+                    if (!d2dStatus.tested) {
+                        D2D1_SIZE_F sz = d2dRt->GetSize();
+                        d2dStatus.tested = true;
+                        d2dStatus.reportedW = sz.width;
+                        d2dStatus.reportedH = sz.height;
+                        bool ok = (std::fabs(sz.width - (float)vpW) <= 1.5f &&
+                                   std::fabs(sz.height - (float)vpH) <= 1.5f);
+                        d2dStatus.getSizeOk = ok;
+                        d2dStatus.note = ok ? "ID2D1RenderTarget::GetSize ABI OK" : "MISMATCH - fallback to IDWriteGlyphRunAnalysis recommended in Phase 3";
+                        LogFmt(ok ? LogLevel::Info : LogLevel::Warn,
+                               "D2D GetSize ABI test: expected=%dx%d got=%.1fx%.1f ok=%d",
+                               vpW, vpH, sz.width, sz.height, ok ? 1 : 0);
+                    }
+                }
+            }
+        }
+        QueryPerformanceCounter(&q5);
+        LogFmt(LogLevel::Info,
+               "PROF_D2D rtv=%.2fms d2dFactory=%.2fms dwrite=%.2fms d2dRt+brushes=%.2fms abi=%.2fms total=%.2fms",
+               qms(q0, q1), qms(q1, q2), qms(q2, q3), qms(q3, q4), qms(q4, q5), qms(q0, q5));
+        return true;
+    }
+
+    bool CreateDeviceOnly(std::string& errOut) {
+        LARGE_INTEGER pf{}, p0{}, p1{}, p2{}, p3{};
+        QueryPerformanceFrequency(&pf);
+        auto pms = [&](LARGE_INTEGER a, LARGE_INTEGER b) -> double {
+            return pf.QuadPart ? (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)pf.QuadPart : 0.0;
+        };
+        QueryPerformanceCounter(&p0);
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL reqLevels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1 };
+        D3D_FEATURE_LEVEL gotLevel{};
+
+        usingWarp = false;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                       reqLevels, 3, D3D11_SDK_VERSION, &device, &gotLevel, &ctx);
+        if (FAILED(hr)) {
+            usingWarp = true;
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+                                   reqLevels, 3, D3D11_SDK_VERSION, &device, &gotLevel, &ctx);
+        }
+        if (FAILED(hr)) {
+            errOut = "D3D11CreateDevice failed (HW and WARP): hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
+        QueryPerformanceCounter(&p1);
+        LogFmt(LogLevel::Info, "D3D11 initialized: warp=%d fl=0x%X", usingWarp ? 1 : 0, (unsigned)gotLevel);
+
+        // Load precompiled DXBC shaders directly (zero runtime D3DCompile latency, no d3dcompiler_47.dll!)
+        LARGE_INTEGER s0{}, s1{}, s2{}, s3{}, s4{}, s5{}, s6{}, s7{};
+        QueryPerformanceCounter(&s0);
+        if (FAILED(device->CreateVertexShader(g_dxbc_VSFullscreen, sizeof(g_dxbc_VSFullscreen), nullptr, &vsFullscreen))) { errOut = "CreateVS VSFullscreen failed"; return false; }
+        QueryPerformanceCounter(&s1);
+        if (FAILED(device->CreateVertexShader(g_dxbc_VSQuad, sizeof(g_dxbc_VSQuad), nullptr, &vsQuad))) { errOut = "CreateVS VSQuad failed"; return false; }
+        QueryPerformanceCounter(&s2);
+        if (FAILED(device->CreatePixelShader(g_dxbc_PSBlitPoint, sizeof(g_dxbc_PSBlitPoint), nullptr, &psBlitPoint))) { errOut = "CreatePS PSBlitPoint failed"; return false; }
+        QueryPerformanceCounter(&s3);
+        if (FAILED(device->CreatePixelShader(g_dxbc_PSBlitBilinear, sizeof(g_dxbc_PSBlitBilinear), nullptr, &psBlitBilinear))) { errOut = "CreatePS PSBlitBilinear failed"; return false; }
+        QueryPerformanceCounter(&s4);
+        if (FAILED(device->CreatePixelShader(g_dxbc_PSBoxDownsample2x, sizeof(g_dxbc_PSBoxDownsample2x), nullptr, &psBox2x))) { errOut = "CreatePS PSBoxDownsample2x failed"; return false; }
+        QueryPerformanceCounter(&s5);
+        if (FAILED(device->CreatePixelShader(g_dxbc_PSLanczosH, sizeof(g_dxbc_PSLanczosH), nullptr, &psLanczosH))) { errOut = "CreatePS PSLanczosH failed"; return false; }
+        QueryPerformanceCounter(&s6);
+        if (FAILED(device->CreatePixelShader(g_dxbc_PSLanczosV, sizeof(g_dxbc_PSLanczosV), nullptr, &psLanczosV))) { errOut = "CreatePS PSLanczosV failed"; return false; }
+        QueryPerformanceCounter(&s7);
+        p2 = s7;
+        LogFmt(LogLevel::Info,
+               "PROF_SHADERS vsFS=%.2f vsQ=%.2f psPt=%.2f psBil=%.2f psBox=%.2f psLanH=%.2f psLanV=%.2f total=%.2fms",
+               pms(s0, s1), pms(s1, s2), pms(s2, s3), pms(s3, s4), pms(s4, s5), pms(s5, s6), pms(s6, s7), pms(s0, s7));
+
+        // Samplers
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        device->CreateSamplerState(&sd, &sampPoint);
+        sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        device->CreateSamplerState(&sd, &sampLinear);
+
+        // Constant buffers
+        D3D11_BUFFER_DESC cbd{};
+        cbd.Usage = D3D11_USAGE_DYNAMIC;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        cbd.ByteWidth = sizeof(QuadCB);
+        device->CreateBuffer(&cbd, nullptr, &quadCb);
+        cbd.ByteWidth = sizeof(ResampleCB);
+        device->CreateBuffer(&cbd, nullptr, &resampleCb);
+
+        // Rasterizer & blend states
+        D3D11_RASTERIZER_DESC rd{};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.DepthClipEnable = TRUE;
+        device->CreateRasterizerState(&rd, &rsNoCull);
+
+        D3D11_BLEND_DESC bd{};
+        bd.RenderTarget[0].BlendEnable = FALSE;
+        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        device->CreateBlendState(&bd, &bsOpaque);
+        QueryPerformanceCounter(&p3);
+        LogFmt(LogLevel::Info,
+               "PROF_D3D11_DEV device=%.2fms shaders=%.2fms states=%.2fms total=%.2fms",
+               pms(p0, p1), pms(p1, p2), pms(p2, p3), pms(p0, p3));
+        return true;
+    }
+
+    bool AttachWindowSwapChain(std::string& errOut) {
+        if (headless) return true;
+        if (!device || !hwnd) { errOut = "AttachWindow called before device/hwnd ready"; return false; }
+        LARGE_INTEGER pf{}, p0{}, p1{}, p2{};
+        QueryPerformanceFrequency(&pf);
+        auto pms = [&](LARGE_INTEGER a, LARGE_INTEGER b) -> double {
+            return pf.QuadPart ? (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)pf.QuadPart : 0.0;
+        };
+        QueryPerformanceCounter(&p0);
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(device.As(&dxgiDev)) || FAILED(dxgiDev->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), (void**)&factory))) {
+            errOut = "DXGI factory query failed";
+            return false;
+        }
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = (UINT)std::max(1, vpW);
+        scd.Height = (UINT)std::max(1, vpH);
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 2;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.Scaling = DXGI_SCALING_STRETCH;
+        HRESULT hr = factory->CreateSwapChainForHwnd(device.Get(), hwnd, &scd, nullptr, nullptr, &swapChain);
+        if (FAILED(hr)) {
+            errOut = "CreateSwapChainForHwnd failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
+        factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        QueryPerformanceCounter(&p1);
+        if (!CreateBackBufferAndD2D(errOut)) return false;
+        QueryPerformanceCounter(&p2);
+        LogFmt(LogLevel::Info,
+               "PROF_D3D11_ATTACH swapchain=%.2fms backbuf+d2d=%.2fms total=%.2fms",
+               pms(p0, p1), pms(p1, p2), pms(p0, p2));
+        return true;
+    }
+
+    bool CreatePipeline(std::string& errOut) {
+        if (!CreateDeviceOnly(errOut)) return false;
+        return AttachWindowSwapChain(errOut);
+    }
+
+    bool UpdateCb(ID3D11Buffer* buf, const void* data, size_t bytes) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
+        std::memcpy(m.pData, data, bytes);
+        ctx->Unmap(buf, 0);
+        return true;
+    }
+
+    bool CreateTex2D(int w, int h, DXGI_FORMAT fmt, UINT bindFlags, const void* initData, int initStride,
+                     ComPtr<ID3D11Texture2D>& outTex, ComPtr<ID3D11ShaderResourceView>& outSrv,
+                     ComPtr<ID3D11RenderTargetView>* outRtv = nullptr) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)w;
+        td.Height = (UINT)h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = bindFlags;
+
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = initData;
+        sd.SysMemPitch = (UINT)initStride;
+        HRESULT hr = device->CreateTexture2D(&td, initData ? &sd : nullptr, &outTex);
+        if (FAILED(hr)) return false;
+        if (bindFlags & D3D11_BIND_SHADER_RESOURCE) {
+            if (FAILED(device->CreateShaderResourceView(outTex.Get(), nullptr, &outSrv))) return false;
+        }
+        if (outRtv && (bindFlags & D3D11_BIND_RENDER_TARGET)) {
+            if (FAILED(device->CreateRenderTargetView(outTex.Get(), nullptr, outRtv->GetAddressOf()))) return false;
+        }
+        return true;
+    }
+
+    void RunFullscreenPass(ID3D11RenderTargetView* dstRtv, int dstW, int dstH,
+                           ID3D11ShaderResourceView* srcSrv, ID3D11PixelShader* ps,
+                           const ResampleCB& cb) {
+        UpdateCb(resampleCb.Get(), &cb, sizeof(cb));
+
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)dstW, (float)dstH, 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetState(rsNoCull.Get());
+        ctx->OMSetBlendState(bsOpaque.Get(), nullptr, 0xFFFFFFFF);
+        ctx->OMSetRenderTargets(1, &dstRtv, nullptr);
+
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vsFullscreen.Get(), nullptr, 0);
+        ctx->PSSetShader(ps, nullptr, 0);
+        ctx->PSSetConstantBuffers(0, 1, resampleCb.GetAddressOf());
+        ctx->PSSetShaderResources(0, 1, &srcSrv);
+        ctx->Draw(3, 0);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx->PSSetShaderResources(0, 1, &nullSrv);
+    }
+
+    void EvictVramIfNeeded(size_t budgetBytes) {
+        while (vramUsedBytes > budgetBytes && !tileCache.empty()) {
+            auto oldestIt = tileCache.begin();
+            for (auto it = tileCache.begin(); it != tileCache.end(); ++it) {
+                if (it->second.lastUsedFrame < oldestIt->second.lastUsedFrame) {
+                    oldestIt = it;
+                }
+            }
+            vramUsedBytes -= oldestIt->second.vramBytes;
+            tileCache.erase(oldestIt);
+        }
+    }
+
+    bool BuildResampledTileGpu(
+        const DecodedFrame& src,
+        const DecodedFrame* prevNeighbor,
+        const DecodedFrame* nextNeighbor,
+        int fullDstW,
+        int fullDstH,
+        const TileSlicePlan& slice,
+        const RenderSettings& settings,
+        ComPtr<ID3D11Texture2D>& outTex,
+        ComPtr<ID3D11ShaderResourceView>& outSrv)
+    {
+        if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) return false;
+        double srcStepX = (double)src.width / (double)fullDstW;
+        double srcStepY = (double)src.height / (double)fullDstH;
+
+        // 1. Box pre-reduction factor when downscaling > 4x (prevents kernel radius clamping aliasing).
+        int boxHalvings = 0;
+        double remStepX = srcStepX;
+        double remStepY = srcStepY;
+        if (srcStepX > 4.0 || srcStepY > 4.0) {
+            while ((remStepX > 2.0 || remStepY > 2.0) &&
+                   (src.width >> (boxHalvings + 1)) >= 1 &&
+                   (src.height >> (boxHalvings + 1)) >= 1 &&
+                   boxHalvings < 8) {
+                boxHalvings++;
+                remStepX *= 0.5;
+                remStepY *= 0.5;
+            }
+        }
+        int boxFactor = 1 << boxHalvings;
+
+        // 2. Dynamic halo in pre-box source space (>= 16 px of real neighbor pixels).
+        double maxRemStep = std::max(1.0, std::max(remStepX, remStepY));
+        int haloPreBox = std::clamp((int)std::ceil(3.0 * maxRemStep * (double)boxFactor) + 2, kMinHaloPx, kMaxHaloPx);
+
+        double globalSrcTopEdge = (double)slice.dstY0 * srcStepY;
+        double globalSrcBotEdge = (double)(slice.dstY0 + slice.dstH) * srcStepY;
+        int rawSrcY0 = FloorDiv((int)std::floor(globalSrcTopEdge) - haloPreBox, boxFactor) * boxFactor;
+        int rawSrcY1 = CeilDiv((int)std::ceil(globalSrcBotEdge) + haloPreBox, boxFactor) * boxFactor;
+
+        bool hasPrev = (prevNeighbor && prevNeighbor->width == src.width && prevNeighbor->height > 0 && !prevNeighbor->bgra.empty());
+        bool hasNext = (nextNeighbor && nextNeighbor->width == src.width && nextNeighbor->height > 0 && !nextNeighbor->bgra.empty());
+
+        int minAllowedY = hasPrev ? -std::min(prevNeighbor->height, haloPreBox * 2) : 0;
+        int maxAllowedY = hasNext ? (src.height + std::min(nextNeighbor->height, haloPreBox * 2)) : src.height;
+        rawSrcY0 = std::max(minAllowedY, rawSrcY0);
+        rawSrcY1 = std::min(maxAllowedY, rawSrcY1);
+        if (rawSrcY1 <= rawSrcY0) rawSrcY1 = std::min(src.height, rawSrcY0 + boxFactor);
+
+        // Guard against D3D11 16384 max texture dimension
+        if (rawSrcY1 - rawSrcY0 > 16000) rawSrcY1 = rawSrcY0 + 16000;
+
+        // 3. Copy real overlapping neighbor pixels into upload buffer.
+        std::vector<uint8_t> uploadBuf;
+        CopyPaddedTileRows(src, hasPrev ? prevNeighbor : nullptr, hasNext ? nextNeighbor : nullptr,
+                           rawSrcY0, rawSrcY1, uploadBuf);
+        int curW = src.width;
+        int curH = rawSrcY1 - rawSrcY0;
+
+        ComPtr<ID3D11Texture2D> curTex;
+        ComPtr<ID3D11ShaderResourceView> curSrv;
+        if (!CreateTex2D(curW, curH, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE,
+                         uploadBuf.data(), curW * 4, curTex, curSrv)) {
+            return false;
+        }
+
+        bool lin = settings.linearLightLanczos;
+        bool dataIsLinear = false;
+
+        // 4. Iterative 2x2 box pre-reduction passes (stays linear in R16G16B16A16_FLOAT!)
+        for (int b = 0; b < boxHalvings; b++) {
+            int nextW = std::max(1, (curW + 1) / 2);
+            int nextH = std::max(1, (curH + 1) / 2);
+            ComPtr<ID3D11Texture2D> nextTex;
+            ComPtr<ID3D11ShaderResourceView> nextSrv;
+            ComPtr<ID3D11RenderTargetView> nextRtv;
+            if (!CreateTex2D(nextW, nextH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                             D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                             nullptr, 0, nextTex, nextSrv, &nextRtv)) {
+                return false;
+            }
+            ResampleCB cb{};
+            cb.srcSize[0] = curW; cb.srcSize[1] = curH;
+            cb.dstSize[0] = nextW; cb.dstSize[1] = nextH;
+            cb.linearLightIn = (lin && !dataIsLinear) ? 1 : 0;
+            cb.linearLightOut = 0;
+            RunFullscreenPass(nextRtv.Get(), nextW, nextH, curSrv.Get(), psBox2x.Get(), cb);
+            if (lin) dataIsLinear = true;
+            curTex = nextTex;
+            curSrv = nextSrv;
+            curW = nextW;
+            curH = nextH;
+        }
+
+        // 5. Horizontal Lanczos-3 pass -> R16G16B16A16_FLOAT (preserves curH rows)
+        ComPtr<ID3D11Texture2D> midTex;
+        ComPtr<ID3D11ShaderResourceView> midSrv;
+        ComPtr<ID3D11RenderTargetView> midRtv;
+        if (!CreateTex2D(fullDstW, curH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                         nullptr, 0, midTex, midSrv, &midRtv)) {
+            return false;
+        }
+        {
+            ResampleCB cb{};
+            cb.srcSize[0] = curW; cb.srcSize[1] = curH;
+            cb.dstSize[0] = fullDstW; cb.dstSize[1] = curH;
+            cb.srcOrigin[0] = 0.0f;
+            cb.srcOrigin[1] = 0.0f;
+            cb.srcStep[0] = (float)remStepX;
+            cb.srcStep[1] = 1.0f;
+            double kScaleX = std::max(1.0, remStepX);
+            cb.radius[0] = (float)std::min(12.0, 3.0 * kScaleX);
+            cb.radius[1] = 3.0f;
+            cb.invKernelScale[0] = (float)(1.0 / kScaleX);
+            cb.invKernelScale[1] = 1.0f;
+            cb.linearLightIn = (lin && !dataIsLinear) ? 1 : 0;
+            cb.linearLightOut = 0;
+            cb.antiRinging = std::clamp(settings.antiRinging, 0.0f, 1.0f);
+            RunFullscreenPass(midRtv.Get(), fullDstW, curH, curSrv.Get(), psLanczosH.Get(), cb);
+            if (lin) dataIsLinear = true;
+        }
+
+        // 6. Vertical Lanczos-3 pass -> cached BGRA8 output tile
+        ComPtr<ID3D11RenderTargetView> outRtv;
+        if (!CreateTex2D(fullDstW, slice.dstH, DXGI_FORMAT_B8G8R8A8_UNORM,
+                         D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                         nullptr, 0, outTex, outSrv, &outRtv)) {
+            return false;
+        }
+        {
+            ResampleCB cb{};
+            cb.srcSize[0] = fullDstW; cb.srcSize[1] = curH;
+            cb.dstSize[0] = fullDstW; cb.dstSize[1] = slice.dstH;
+            cb.srcOrigin[0] = 0.0f;
+            cb.srcOrigin[1] = (float)((globalSrcTopEdge - (double)rawSrcY0) / (double)boxFactor);
+            cb.srcStep[0] = 1.0f;
+            cb.srcStep[1] = (float)remStepY;
+            double kScaleY = std::max(1.0, remStepY);
+            cb.radius[0] = 3.0f;
+            cb.radius[1] = (float)std::min(12.0, 3.0 * kScaleY);
+            cb.invKernelScale[0] = 1.0f;
+            cb.invKernelScale[1] = (float)(1.0 / kScaleY);
+            cb.linearLightIn = 0;
+            cb.linearLightOut = lin ? 1 : 0;
+            cb.antiRinging = std::clamp(settings.antiRinging, 0.0f, 1.0f);
+            RunFullscreenPass(outRtv.Get(), fullDstW, slice.dstH, midSrv.Get(), psLanczosV.Get(), cb);
+        }
+
+        return true;
+    }
+
+    CachedTile* GetOrBuildTile(
+        const PageInput& page,
+        const DecodedFrame* prevNeighbor,
+        const DecodedFrame* nextNeighbor,
+        int fullDstW,
+        int fullDstH,
+        const TileSlicePlan& slice,
+        int totalTiles,
+        const RenderSettings& settings)
+    {
+        if (!page.frame || page.frame->bgra.empty()) return nullptr;
+        TileKey key;
+        key.pageKey = page.pageKey;
+        key.dstW = fullDstW;
+        key.dstH = fullDstH;
+        key.tileIndex = slice.tileIndex;
+        key.linearLight = settings.linearLightLanczos;
+        key.antiRingingMilli = (int)std::lround(std::clamp(settings.antiRinging, 0.0f, 1.0f) * 1000.0f);
+
+        bool wantsTopN = (slice.tileIndex == 0 && prevNeighbor && prevNeighbor->width == page.frame->width);
+        bool wantsBotN = (slice.tileIndex == totalTiles - 1 && nextNeighbor && nextNeighbor->width == page.frame->width);
+
+        auto it = tileCache.find(key);
+        if (it != tileCache.end()) {
+            // Invalidate boundary tile if a neighbor finished decoding after this tile was cached!
+            if ((wantsTopN && !it->second.hadTopNeighbor) || (wantsBotN && !it->second.hadBotNeighbor)) {
+                vramUsedBytes -= it->second.vramBytes;
+                tileCache.erase(it);
+            } else {
+                it->second.lastUsedFrame = frameCounter;
+                return &it->second;
+            }
+        }
+
+        CachedTile tile;
+        if (!BuildResampledTileGpu(*page.frame,
+                                   wantsTopN ? prevNeighbor : nullptr,
+                                   wantsBotN ? nextNeighbor : nullptr,
+                                   fullDstW, fullDstH, slice, settings,
+                                   tile.tex, tile.srv)) {
+            return nullptr;
+        }
+        tile.dstY0 = slice.dstY0;
+        tile.dstW = fullDstW;
+        tile.dstH = slice.dstH;
+        tile.vramBytes = (size_t)fullDstW * (size_t)slice.dstH * 4u;
+        tile.lastUsedFrame = frameCounter;
+        tile.hadTopNeighbor = wantsTopN;
+        tile.hadBotNeighbor = wantsBotN;
+
+        vramUsedBytes += tile.vramBytes;
+        tileCache.emplace(key, std::move(tile));
+        EvictVramIfNeeded(settings.vramBudgetBytes);
+        auto fit = tileCache.find(key);
+        return (fit != tileCache.end()) ? &fit->second : nullptr;
+    }
+
+    void DrawQuad(ID3D11ShaderResourceView* srv, float x0, float y0, float x1, float y1, bool bilinear) {
+        if (vpW <= 0 || vpH <= 0) return;
+        QuadCB cb{};
+        // Pixel coords -> NDC (-1..1, Y flipped)
+        cb.ndcRect[0] = (x0 / (float)vpW) * 2.0f - 1.0f;
+        cb.ndcRect[1] = 1.0f - (y0 / (float)vpH) * 2.0f;
+        cb.ndcRect[2] = (x1 / (float)vpW) * 2.0f - 1.0f;
+        cb.ndcRect[3] = 1.0f - (y1 / (float)vpH) * 2.0f;
+        cb.uvRect[0] = 0.0f; cb.uvRect[1] = 0.0f;
+        cb.uvRect[2] = 1.0f; cb.uvRect[3] = 1.0f;
+        UpdateCb(quadCb.Get(), &cb, sizeof(cb));
+
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        ctx->VSSetShader(vsQuad.Get(), nullptr, 0);
+        ctx->VSSetConstantBuffers(0, 1, quadCb.GetAddressOf());
+        ctx->PSSetShader(bilinear ? psBlitBilinear.Get() : psBlitPoint.Get(), nullptr, 0);
+        ID3D11SamplerState* s = bilinear ? sampLinear.Get() : sampPoint.Get();
+        ctx->PSSetSamplers(0, 1, &s);
+        ctx->PSSetShaderResources(0, 1, &srv);
+        ctx->Draw(4, 0);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ctx->PSSetShaderResources(0, 1, &nullSrv);
+    }
+
+    void ClearThumbTextures() {
+        ClearThumbCache();
+    }
+
+    CachedThumbTex* GetOrUploadThumb(uint64_t thumbKey, const DecodedFrame& frame) {
+        if (frame.width <= 0 || frame.height <= 0 || frame.bgra.empty()) return nullptr;
+        auto it = thumbTexCache.find(thumbKey);
+        if (it != thumbTexCache.end()) {
+            it->second.lastUsedFrame = frameCounter;
+            return &it->second;
+        }
+        CachedThumbTex ct;
+        if (!CreateTex2D(frame.width, frame.height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE,
+                         frame.bgra.data(), frame.stride, ct.tex, ct.srv)) {
+            return nullptr;
+        }
+        ct.w = frame.width;
+        ct.h = frame.height;
+        ct.vramBytes = (size_t)frame.width * (size_t)frame.height * 4u;
+        ct.lastUsedFrame = frameCounter;
+        thumbVramUsedBytes += ct.vramBytes;
+        thumbTexCache.emplace(thumbKey, std::move(ct));
+        while (thumbVramUsedBytes > kThumbVramBudget && !thumbTexCache.empty()) {
+            auto old = thumbTexCache.begin();
+            for (auto i = thumbTexCache.begin(); i != thumbTexCache.end(); ++i) {
+                if (i->second.lastUsedFrame < old->second.lastUsedFrame) old = i;
+            }
+            thumbVramUsedBytes -= old->second.vramBytes;
+            thumbTexCache.erase(old);
+        }
+        auto fit = thumbTexCache.find(thumbKey);
+        return (fit != thumbTexCache.end()) ? &fit->second : nullptr;
+    }
+
+    void EnsureOsdFontSize(int px) {
+        int clamped = std::clamp(px, 11, 36);
+        if (!dwriteFactory || (osdFormat && osdFormatFontPx == clamped)) return;
+        osdFormat.Reset();
+        if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+                L"Yu Gothic UI", nullptr,
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                (float)clamped, L"ja-jp", &osdFormat))) {
+            osdFormatFontPx = clamped;
+        }
+    }
+
+    void DrawOsdInline(const std::wstring& text, int fontPx = 18) {
+        if (text.empty() || !dwriteFactory || !d2dBgBrush || !d2dFgBrush) return;
+        EnsureOsdFontSize(fontPx);
+        if (!osdFormat) return;
+        float padX = 12.0f, padY = 6.0f;
+        float maxLayoutW = std::max(160.0f, (float)vpW - 44.0f);
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(dwriteFactory->CreateTextLayout(
+                text.c_str(), (UINT32)text.size(), osdFormat.Get(), maxLayoutW, 120.0f, &layout)) && layout) {
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            DWRITE_TEXT_METRICS tm{};
+            layout->GetMetrics(&tm);
+            float boxW = std::min(maxLayoutW + padX * 2.0f, std::max(60.0f, tm.widthIncludingTrailingWhitespace + padX * 2.0f));
+            float boxH = std::max(28.0f, tm.height + padY * 2.0f);
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 10.0f + boxW, 10.0f + boxH), 6.0f, 6.0f);
+            d2dRt->FillRoundedRectangle(rr, d2dBgBrush.Get());
+            d2dRt->DrawTextLayout(D2D1::Point2F(10.0f + padX, 10.0f + padY), layout.Get(), d2dFgBrush.Get(),
+                                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            float estW = std::min(maxLayoutW, (float)text.size() * 11.0f + padX * 2.0f);
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 10.0f + estW, 42.0f), 6.0f, 6.0f);
+            d2dRt->FillRoundedRectangle(rr, d2dBgBrush.Get());
+            D2D1_RECT_F tr = D2D1::RectF(10.0f + padX, 10.0f + padY - 1.0f, 10.0f + estW - padX, 42.0f);
+            d2dRt->DrawText(text.c_str(), (UINT32)text.size(), osdFormat.Get(), tr, d2dFgBrush.Get(),
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    void DrawOsd(const std::wstring& text, int fontPx = 18) {
+        if (text.empty() || !d2dRt || !d2dBgBrush || !d2dFgBrush) return;
+        // Mandatory review rule: unbind D3D11 RTVs before Direct2D BeginDraw()/EndDraw()!
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+
+        d2dRt->BeginDraw();
+        DrawOsdInline(text, fontPx);
+        HRESULT hrEnd = d2dRt->EndDraw();
+        if (FAILED(hrEnd)) {
+            LogFmt(LogLevel::Warn, "d2dRt->EndDraw failed: hr=0x%08lX", (unsigned long)hrEnd);
+        }
+    }
+
+    void BeginBackBuffer(uint32_t bgRgb) {
+        float r = ((bgRgb >> 16) & 0xFFu) / 255.0f;
+        float g = ((bgRgb >> 8) & 0xFFu) / 255.0f;
+        float b = (bgRgb & 0xFFu) / 255.0f;
+        float clear[4] = { r, g, b, 1.0f };
+        ctx->ClearRenderTargetView(backBufferRtv.Get(), clear);
+
+        D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)vpW, (float)vpH, 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &vp);
+        ctx->RSSetState(rsNoCull.Get());
+        ctx->OMSetBlendState(bsOpaque.Get(), nullptr, 0xFFFFFFFF);
+        ID3D11RenderTargetView* rtv = backBufferRtv.Get();
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    }
+
+    struct PreparedDraw {
+        ComPtr<ID3D11ShaderResourceView> srv;
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    };
+
+    void SampleBackBufferForDiag() {
+        if (headless || !swapChain || vpW < 4 || vpH < 4) return;
+        ComPtr<ID3D11Texture2D> bb;
+        if (FAILED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&bb))) return;
+        D3D11_TEXTURE2D_DESC td{};
+        bb->GetDesc(&td);
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        td.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &staging))) return;
+        ctx->CopyResource(staging.Get(), bb.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+        auto readRgb = [&](int x, int y) -> uint32_t {
+            const uint8_t* p = (const uint8_t*)m.pData + (size_t)y * (size_t)m.RowPitch + (size_t)x * 4u;
+            return (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]);
+        };
+        lastSampleCenterRgb = readRgb(vpW / 2, vpH / 2);
+        lastSampleCornerRgb = readRgb(vpW - 10, vpH - 10);
+        ctx->Unmap(staging.Get(), 0);
+    }
+
+    bool PresentFrame(bool& outDeviceLost) {
+        if (captureBackBufferSample) {
+            SampleBackBufferForDiag();
+        }
+        outDeviceLost = false;
+        UINT syncInt = nextPresentSyncInterval;
+        nextPresentSyncInterval = 1; // One-shot override reverts to VSync=1 immediately
+        HRESULT hr = swapChain->Present(syncInt, 0);
+        if (IsDeviceLostHr(hr)) {
+            outDeviceLost = true;
+            LogFmt(LogLevel::Warn, "DXGI Present reported device lost: hr=0x%08lX", (unsigned long)hr);
+            return false;
+        }
+        return SUCCEEDED(hr);
+    }
+};
+
+// 3. Public Renderer Methods
+RendererD3D11::RendererD3D11() : impl_(std::make_unique<Impl>()) {}
+RendererD3D11::~RendererD3D11() { if (impl_) impl_->ReleaseAll(); }
+
+bool RendererD3D11::Initialize(void* hwnd, int width, int height, std::string& errOut) {
+    impl_->hwnd = (HWND)hwnd;
+    impl_->headless = false;
+    impl_->vpW = std::max(1, width);
+    impl_->vpH = std::max(1, height);
+    return impl_->CreatePipeline(errOut);
+}
+
+bool RendererD3D11::InitializeDeviceOnly(std::string& errOut) {
+    impl_->headless = false;
+    return impl_->CreateDeviceOnly(errOut);
+}
+
+bool RendererD3D11::AttachWindow(void* hwnd, int width, int height, std::string& errOut) {
+    impl_->hwnd = (HWND)hwnd;
+    impl_->headless = false;
+    impl_->vpW = std::max(1, width);
+    impl_->vpH = std::max(1, height);
+    return impl_->AttachWindowSwapChain(errOut);
+}
+
+void RendererD3D11::SetNextPresentSyncInterval(unsigned int syncInterval) {
+    if (impl_) impl_->nextPresentSyncInterval = (syncInterval == 0) ? 0u : 1u;
+}
+
+bool RendererD3D11::InitializeHeadless(std::string& errOut) {
+    impl_->hwnd = nullptr;
+    impl_->headless = true;
+    impl_->vpW = 1;
+    impl_->vpH = 1;
+    return impl_->CreatePipeline(errOut);
+}
+
+bool RendererD3D11::IsInitialized() const { return impl_ && impl_->device != nullptr; }
+bool RendererD3D11::IsUsingWarp() const { return impl_ && impl_->usingWarp; }
+int RendererD3D11::ViewportW() const { return impl_->vpW; }
+int RendererD3D11::ViewportH() const { return impl_->vpH; }
+D2DAbiStatus RendererD3D11::GetD2DAbiStatus() const { return impl_->d2dStatus; }
+size_t RendererD3D11::VramCacheUsedBytes() const { return impl_->vramUsedBytes; }
+size_t RendererD3D11::VramCachedTileCount() const { return impl_->tileCache.size(); }
+
+void RendererD3D11::SetDiagCaptureEnabled(bool enabled) {
+    if (impl_) impl_->captureBackBufferSample = enabled;
+}
+
+bool RendererD3D11::GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& outCornerRgb) const {
+    if (!impl_ || !impl_->device || impl_->headless) return false;
+    outCenterRgb = impl_->lastSampleCenterRgb;
+    outCornerRgb = impl_->lastSampleCornerRgb;
+    return true;
+}
+
+void RendererD3D11::InvalidateAllVramTiles() {
+    impl_->ClearTileCache();
+}
+
+void RendererD3D11::Resize(int width, int height) {
+    if (!impl_->device || impl_->headless) return;
+    int nw = std::max(1, width);
+    int nh = std::max(1, height);
+    if (nw == impl_->vpW && nh == impl_->vpH) return;
+    impl_->vpW = nw;
+    impl_->vpH = nh;
+    impl_->ReleaseBackBuffer();
+    impl_->swapChain->ResizeBuffers(0, (UINT)nw, (UINT)nh, DXGI_FORMAT_UNKNOWN, 0);
+    std::string err;
+    impl_->CreateBackBufferAndD2D(err);
+}
+
+bool RendererD3D11::RecreateDevice(std::string& errOut) {
+    Log(LogLevel::Warn, "RecreateDevice(): rebuilding D3D11/D2D pipeline and clearing VRAM tile cache");
+    impl_->ReleaseAll();
+    return impl_->CreatePipeline(errOut);
+}
+
+bool RendererD3D11::RenderSinglePage(
+    const PageInput& page,
+    int dstW,
+    int dstH,
+    double scrollX,
+    double scrollY,
+    const RenderSettings& settings,
+    const std::wstring& osdText,
+    bool& outDeviceLost)
+{
+    outDeviceLost = false;
+    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    impl_->frameCounter++;
+
+    // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
+    std::vector<Impl::PreparedDraw> draws;
+    if (page.frame && !page.frame->bgra.empty() && dstW > 0 && dstH > 0) {
+        double drawX0 = (dstW < impl_->vpW) ? std::floor((impl_->vpW - dstW) * 0.5) : -std::floor(scrollX);
+        double drawY0 = (dstH < impl_->vpH) ? std::floor((impl_->vpH - dstH) * 0.5) : -std::floor(scrollY);
+
+        auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, dstW, dstH);
+        for (const auto& s : slices) {
+            float ty0 = (float)(drawY0 + s.dstY0);
+            float ty1 = ty0 + (float)s.dstH;
+            if (ty1 < 0.0f || ty0 > (float)impl_->vpH) continue;
+
+            CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, dstW, dstH, s, (int)slices.size(), settings);
+            if (!ct || !ct->srv) continue;
+            draws.push_back({ ct->srv, (float)drawX0, ty0, (float)(drawX0 + dstW), ty1 });
+        }
+    }
+
+    // Phase B: Bind backBufferRtv + full viewport + clear, THEN draw cached quads.
+    impl_->BeginBackBuffer(settings.bgColorRgb);
+    for (const auto& d : draws) {
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom);
+    }
+
+    impl_->DrawOsd(osdText, settings.osdFontSize);
+    return impl_->PresentFrame(outDeviceLost);
+}
+
+bool RendererD3D11::RenderTwoPageSpread(
+    const PageInput& leftPage,
+    const PageInput& rightPage,
+    int leftDstW,
+    int leftDstH,
+    int rightDstW,
+    int rightDstH,
+    int gapPx,
+    double scrollX,
+    double scrollY,
+    const RenderSettings& settings,
+    const std::wstring& osdText,
+    bool& outDeviceLost)
+{
+    outDeviceLost = false;
+    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    impl_->frameCounter++;
+
+    bool hasL = (leftPage.frame && leftDstW > 0 && leftDstH > 0);
+    bool hasR = (rightPage.frame && rightDstW > 0 && rightDstH > 0);
+    int gap = (hasL && hasR) ? std::max(0, gapPx) : 0;
+    int totalW = (hasL ? leftDstW : 0) + gap + (hasR ? rightDstW : 0);
+    int totalH = std::max(hasL ? leftDstH : 0, hasR ? rightDstH : 0);
+
+    double baseX = (totalW < impl_->vpW) ? std::floor((impl_->vpW - totalW) * 0.5) : -std::floor(scrollX);
+    double baseY = (totalH < impl_->vpH) ? std::floor((impl_->vpH - totalH) * 0.5) : -std::floor(scrollY);
+
+    std::vector<Impl::PreparedDraw> draws;
+    auto collectOne = [&](const PageInput& pg, int dw, int dh, double px0, double py0) {
+        if (!pg.frame || dw <= 0 || dh <= 0) return;
+        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, dw, dh);
+        for (const auto& s : slices) {
+            float ty0 = (float)(py0 + s.dstY0);
+            float ty1 = ty0 + (float)s.dstH;
+            if (ty1 < 0.0f || ty0 > (float)impl_->vpH) continue;
+            CachedTile* ct = impl_->GetOrBuildTile(pg, nullptr, nullptr, dw, dh, s, (int)slices.size(), settings);
+            if (!ct || !ct->srv) continue;
+            draws.push_back({ ct->srv, (float)px0, ty0, (float)(px0 + dw), ty1 });
+        }
+    };
+
+    if (hasL) {
+        double ly = baseY + std::floor((totalH - leftDstH) * 0.5);
+        collectOne(leftPage, leftDstW, leftDstH, baseX, ly);
+    }
+    if (hasR) {
+        double rx = baseX + (hasL ? (double)(leftDstW + gap) : 0.0);
+        double ry = baseY + std::floor((totalH - rightDstH) * 0.5);
+        collectOne(rightPage, rightDstW, rightDstH, rx, ry);
+    }
+
+    impl_->BeginBackBuffer(settings.bgColorRgb);
+    for (const auto& d : draws) {
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom);
+    }
+    impl_->DrawOsd(osdText, settings.osdFontSize);
+    return impl_->PresentFrame(outDeviceLost);
+}
+
+bool RendererD3D11::RenderWebtoonStrip(
+    const std::vector<PageInput>& pages,
+    const std::vector<WebtoonLayoutItem>& layout,
+    int targetW,
+    double scrollY,
+    const RenderSettings& settings,
+    const std::wstring& osdText,
+    bool& outDeviceLost)
+{
+    outDeviceLost = false;
+    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    impl_->frameCounter++;
+
+    // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
+    std::vector<Impl::PreparedDraw> draws;
+    double drawX0 = (targetW < impl_->vpW) ? std::floor((impl_->vpW - targetW) * 0.5) : 0.0;
+    double viewTop = std::floor(scrollY);
+
+    for (size_t i = 0; i < layout.size(); i++) {
+        const auto& item = layout[i];
+        if (item.pageIndex < 0 || item.pageIndex >= (int)pages.size()) continue;
+        double py0 = (double)item.yTop - viewTop;
+        double py1 = (double)(item.yTop + item.scaledH) - viewTop;
+        if (py1 < -32.0 || py0 > (double)impl_->vpH + 32.0) continue;
+
+        const auto& pg = pages[item.pageIndex];
+        if (!pg.frame || pg.frame->bgra.empty()) continue;
+
+        const DecodedFrame* prevF = (item.pageIndex > 0) ? pages[item.pageIndex - 1].frame.get() : nullptr;
+        const DecodedFrame* nextF = (item.pageIndex + 1 < (int)pages.size()) ? pages[item.pageIndex + 1].frame.get() : nullptr;
+
+        int dstW = item.scaledW;
+        int dstH = (int)std::min<int64_t>(item.scaledH, 200000); // Per-page safety ceiling
+        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, dstW, dstH);
+        for (const auto& s : slices) {
+            float ty0 = (float)(py0 + s.dstY0);
+            float ty1 = ty0 + (float)s.dstH;
+            if (ty1 < -16.0f || ty0 > (float)impl_->vpH + 16.0f) continue;
+
+            CachedTile* ct = impl_->GetOrBuildTile(pg, prevF, nextF, dstW, dstH, s, (int)slices.size(), settings);
+            if (!ct || !ct->srv) continue;
+            draws.push_back({ ct->srv, (float)drawX0, ty0, (float)(drawX0 + dstW), ty1 });
+        }
+    }
+
+    // Phase B: Bind backBufferRtv + full viewport + clear, THEN draw cached quads.
+    impl_->BeginBackBuffer(settings.bgColorRgb);
+    for (const auto& d : draws) {
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom);
+    }
+
+    impl_->DrawOsd(osdText, settings.osdFontSize);
+    return impl_->PresentFrame(outDeviceLost);
+}
+
+void RendererD3D11::ClearThumbTextures() {
+    if (impl_) impl_->ClearThumbCache();
+}
+
+bool RendererD3D11::RenderThumbnailGrid(
+    const std::vector<ThumbCellInput>& items,
+    const ThumbGridLayout& layout,
+    double scrollY,
+    const RenderSettings& settings,
+    const std::wstring& osdText,
+    bool& outDeviceLost)
+{
+    outDeviceLost = false;
+    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    impl_->frameCounter++;
+
+    float sy = (float)std::floor(scrollY);
+    float vh = (float)impl_->vpH;
+
+    // 1. Collect visible image quads & upload newly decoded thumbnail textures
+    struct VisQuad {
+        ComPtr<ID3D11ShaderResourceView> srv;
+        float x0, y0, x1, y1;
+    };
+    std::vector<VisQuad> quads;
+    std::vector<int> visIndices;
+    quads.reserve(40);
+    visIndices.reserve(40);
+
+    size_t count = std::min(items.size(), layout.cells.size());
+    for (size_t i = 0; i < count; i++) {
+        const auto& c = layout.cells[i];
+        float cy0 = c.cellY - sy;
+        float cy1 = cy0 + c.cellH;
+        if (cy1 < -8.0f || cy0 > vh + 8.0f) continue;
+        visIndices.push_back((int)i);
+
+        const auto& it = items[i];
+        if (!it.frame || it.frame->bgra.empty() || it.frame->width <= 0 || it.frame->height <= 0) continue;
+        auto* tex = impl_->GetOrUploadThumb(it.thumbKey, *it.frame);
+        if (!tex || !tex->srv) continue;
+
+        double fitScale = std::min((double)c.imgBoxW / (double)tex->w, (double)c.imgBoxH / (double)tex->h);
+        fitScale = std::max(0.01, fitScale);
+        float dw = (float)(tex->w * fitScale);
+        float dh = (float)(tex->h * fitScale);
+        float ix0 = c.imgBoxX + (c.imgBoxW - dw) * 0.5f;
+        float iy0 = c.imgBoxY - sy + (c.imgBoxH - dh) * 0.5f;
+        quads.push_back({ tex->srv, ix0, iy0, ix0 + dw, iy0 + dh });
+    }
+
+    // 2. Pure black background (MangaMeeya parity: thumbnails + white text directly on #000000)
+    impl_->BeginBackBuffer(0x000000u);
+
+    // 3. Draw thumbnail image quads first
+    for (const auto& q : quads) {
+        impl_->DrawQuad(q.srv.Get(), q.x0, q.y0, q.x1, q.y1, true);
+    }
+
+    // 4. Single Direct2D pass: vector folder icon, bold readable JP/CJK labels, hover(blue)/lastVisited(white) outlines, optional flash OSD
+    if (impl_->d2dRt) {
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        impl_->ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+
+        impl_->d2dRt->BeginDraw();
+        for (int idx : visIndices) {
+            const auto& c = layout.cells[idx];
+            const auto& it = items[idx];
+            float y0 = c.cellY - sy;
+            D2D1_RECT_F cardRect = D2D1::RectF(c.cellX, y0, c.cellX + c.cellW, y0 + c.cellH);
+            D2D1_RECT_F imgRect = D2D1::RectF(c.imgBoxX, c.imgBoxY - sy, c.imgBoxX + c.imgBoxW, c.imgBoxY - sy + c.imgBoxH);
+            D2D1_RECT_F lblRect = D2D1::RectF(c.labelX, c.labelY - sy, c.labelX + c.labelW, c.labelY - sy + c.labelH);
+
+            // Empty folder -> crisp Windows-style yellow folder vector icon (instead of "[Folder]" text)
+            if (!it.frame || it.frame->bgra.empty()) {
+                if (it.isFolder && impl_->d2dFolderBodyBrush && impl_->d2dFolderTabBrush && impl_->d2dFolderStrokeBrush) {
+                    float fw = std::min(c.imgBoxW * 0.62f, 130.0f);
+                    float fh = fw * 0.74f;
+                    float fx = imgRect.left + (c.imgBoxW - fw) * 0.5f;
+                    float fy = imgRect.top + (c.imgBoxH - fh) * 0.5f;
+                    float tabH = fh * 0.16f;
+                    D2D1_ROUNDED_RECT tabRect = D2D1::RoundedRect(
+                        D2D1::RectF(fx, fy, fx + fw * 0.40f, fy + tabH + 4.0f), 3.0f, 3.0f);
+                    D2D1_ROUNDED_RECT bodyRect = D2D1::RoundedRect(
+                        D2D1::RectF(fx, fy + tabH, fx + fw, fy + fh), 4.0f, 4.0f);
+                    impl_->d2dRt->FillRoundedRectangle(tabRect, impl_->d2dFolderTabBrush.Get());
+                    impl_->d2dRt->DrawRoundedRectangle(tabRect, impl_->d2dFolderStrokeBrush.Get(), 1.5f);
+                    impl_->d2dRt->FillRoundedRectangle(bodyRect, impl_->d2dFolderBodyBrush.Get());
+                    impl_->d2dRt->DrawRoundedRectangle(bodyRect, impl_->d2dFolderStrokeBrush.Get(), 1.5f);
+                } else if (impl_->thumbFormat && impl_->d2dMutedBrush) {
+                    const wchar_t* ph = L"...";
+                    impl_->d2dRt->DrawText(ph, 3, impl_->thumbFormat.Get(), imgRect,
+                                           impl_->d2dMutedBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+
+            // Crisp readable white caption directly on pure black (no gray label box)
+            if (impl_->thumbFormat && impl_->d2dFgBrush && !it.label.empty()) {
+                D2D1_RECT_F padLbl = D2D1::RectF(lblRect.left + 3.0f, lblRect.top, lblRect.right - 3.0f, lblRect.bottom);
+                impl_->d2dRt->DrawText(it.label.c_str(), (UINT32)it.label.size(), impl_->thumbFormat.Get(), padLbl,
+                                       impl_->d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
+            // Outline ONLY on hovered/selected (blue) or backed-out lastVisited (white) item!
+            if (it.selected && impl_->d2dSelBrush) {
+                impl_->d2dRt->DrawRectangle(cardRect, impl_->d2dSelBrush.Get(), 3.0f);
+            } else if (it.lastVisited && impl_->d2dLastVisitedBrush) {
+                impl_->d2dRt->DrawRectangle(cardRect, impl_->d2dLastVisitedBrush.Get(), 3.0f);
+            }
+        }
+
+        if (!osdText.empty()) {
+            impl_->DrawOsdInline(osdText, settings.osdFontSize);
+        }
+        HRESULT hrEnd = impl_->d2dRt->EndDraw();
+        if (FAILED(hrEnd)) {
+            LogFmt(LogLevel::Warn, "RenderThumbnailGrid d2dRt->EndDraw failed: hr=0x%08lX", (unsigned long)hrEnd);
+        }
+    }
+
+    (void)settings;
+    return impl_->PresentFrame(outDeviceLost);
+}
+
+bool RendererD3D11::ResampleToBgraForTest(
+    const DecodedFrame& src,
+    const DecodedFrame* prevNeighbor,
+    const DecodedFrame* nextNeighbor,
+    int dstW,
+    int dstH,
+    const RenderSettings& settings,
+    std::vector<uint8_t>& outBgra,
+    std::string& errOut)
+{
+    if (!impl_->device) { errOut = "renderer not initialized"; return false; }
+    if (src.width <= 0 || src.height <= 0 || dstW <= 0 || dstH <= 0) { errOut = "invalid dimensions"; return false; }
+
+    outBgra.assign((size_t)dstW * (size_t)dstH * 4u, 0);
+    auto slices = PlanVerticalTiles(src.width, src.height, dstW, dstH);
+    for (const auto& s : slices) {
+        ComPtr<ID3D11Texture2D> tileTex;
+        ComPtr<ID3D11ShaderResourceView> tileSrv;
+        if (!impl_->BuildResampledTileGpu(src, prevNeighbor, nextNeighbor, dstW, dstH, s, settings, tileTex, tileSrv)) {
+            errOut = "BuildResampledTileGpu failed on slice " + std::to_string(s.tileIndex);
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        tileTex->GetDesc(&td);
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(impl_->device->CreateTexture2D(&td, nullptr, &staging))) {
+            errOut = "Create staging texture failed";
+            return false;
+        }
+        impl_->ctx->CopyResource(staging.Get(), tileTex.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (FAILED(impl_->ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+            errOut = "Map staging texture failed";
+            return false;
+        }
+        size_t rowBytes = (size_t)dstW * 4u;
+        for (int y = 0; y < s.dstH; y++) {
+            std::memcpy(outBgra.data() + (size_t)(s.dstY0 + y) * rowBytes,
+                        (const uint8_t*)m.pData + (size_t)y * (size_t)m.RowPitch,
+                        rowBytes);
+        }
+        impl_->ctx->Unmap(staging.Get(), 0);
+    }
+    return true;
+}
+
+// 4. Pure Layout & Scaling Helpers
+int64_t ComputeWebtoonLayout(
+    const std::vector<PageInput>& pages,
+    int targetW,
+    int gapPx,
+    double defaultAspect,
+    std::vector<WebtoonLayoutItem>& outLayout)
+{
+    outLayout.clear();
+    outLayout.reserve(pages.size());
+    int tw = std::max(64, targetW);
+    int64_t cursor = 0;
+    double estAspect = (defaultAspect > 0.1) ? defaultAspect : 1.4;
+
+    for (size_t i = 0; i < pages.size(); i++) {
+        const auto& p = pages[i];
+        WebtoonLayoutItem item;
+        item.pageIndex = (int)i;
+        item.scaledW = tw;
+        item.yTop = cursor;
+        if (p.srcW > 0 && p.srcH > 0) {
+            item.scaledH = std::max<int64_t>(1, (int64_t)std::llround((double)p.srcH * (double)tw / (double)p.srcW));
+            item.hasRealSize = true;
+            estAspect = (double)p.srcH / (double)p.srcW;
+        } else {
+            item.scaledH = std::max<int64_t>(1, (int64_t)std::llround((double)tw * estAspect));
+            item.hasRealSize = false;
+        }
+        cursor += item.scaledH;
+        if (i + 1 < pages.size()) cursor += std::max(0, gapPx);
+        outLayout.push_back(item);
+    }
+    return cursor;
+}
+
+void ComputeScaledPageSize(
+    int srcW, int srcH,
+    int viewW, int viewH,
+    int scaleMode,
+    double userZoom,
+    int& outDstW, int& outDstH)
+{
+    if (srcW <= 0 || srcH <= 0 || viewW <= 0 || viewH <= 0) {
+        outDstW = outDstH = 0;
+        return;
+    }
+    double z = std::clamp(userZoom, 0.05, 8.0);
+    double s = 1.0;
+    if (scaleMode == 1) { // Fit Width
+        s = (double)viewW / (double)srcW;
+    } else if (scaleMode == 2) { // Fit Window
+        s = std::min((double)viewW / (double)srcW, (double)viewH / (double)srcH);
+    } else { // Original (100%)
+        s = 1.0;
+    }
+    s *= z;
+    outDstW = std::max(1, (int)std::llround((double)srcW * s));
+    outDstH = std::max(1, (int)std::llround((double)srcH * s));
+}
+
+void ComputeTwoPageScaledSizes(
+    int leftSrcW, int leftSrcH,
+    int rightSrcW, int rightSrcH,
+    int viewW, int viewH,
+    int scaleMode,
+    int gapPx,
+    double userZoom,
+    int& outLW, int& outLH,
+    int& outRW, int& outRH)
+{
+    outLW = outLH = outRW = outRH = 0;
+    bool hasL = (leftSrcW > 0 && leftSrcH > 0);
+    bool hasR = (rightSrcW > 0 && rightSrcH > 0);
+    if (!hasL && !hasR) return;
+    if (!hasL) {
+        ComputeScaledPageSize(rightSrcW, rightSrcH, viewW, viewH, scaleMode, userZoom, outRW, outRH);
+        return;
+    }
+    if (!hasR) {
+        ComputeScaledPageSize(leftSrcW, leftSrcH, viewW, viewH, scaleMode, userZoom, outLW, outLH);
+        return;
+    }
+    int gap = std::max(0, gapPx);
+    double normH = (double)std::max(leftSrcH, rightSrcH);
+    double lNormW = (double)leftSrcW * (normH / (double)leftSrcH);
+    double rNormW = (double)rightSrcW * (normH / (double)rightSrcH);
+    double totalNormW = lNormW + rNormW;
+    double availW = std::max(1.0, (double)(viewW - gap));
+
+    double s = 1.0;
+    if (scaleMode == 1) { // Fit Width
+        s = availW / totalNormW;
+    } else if (scaleMode == 2) { // Fit Window
+        s = std::min(availW / totalNormW, (double)viewH / normH);
+    } else { // Original (100%)
+        s = 1.0;
+    }
+    s *= std::clamp(userZoom, 0.05, 8.0);
+    outLH = std::max(1, (int)std::llround(normH * s));
+    outRH = outLH;
+    outLW = std::max(1, (int)std::llround(lNormW * s));
+    outRW = std::max(1, (int)std::llround(rNormW * s));
+}
+
+// 5. Pure Thumbnail Grid Layout & Hit Testing
+ThumbGridLayout ComputeThumbGridLayout(
+    int viewW,
+    int requestedCols,
+    int maxCellW,
+    int maxCellH,
+    int labelH,
+    int gap,
+    int itemCount)
+{
+    ThumbGridLayout out;
+    int vw = std::max(200, viewW);
+    int cols = std::max(1, requestedCols);
+    int g = std::max(2, gap);
+    int lh = std::max(0, labelH);
+
+    // Responsive sizing: honor requestedCols (ThumbNail4=5), fitting within viewport width cleanly
+    float availW = (float)(vw - g * (cols + 1));
+    float cellW = std::floor(availW / (float)cols);
+    cellW = std::clamp(cellW, 64.0f, (float)std::max(64, maxCellW));
+
+    // Aspect-preserve cell box height vs ThumbNail4 maxCellH (380x380)
+    float imgH = std::min((float)std::max(64, maxCellH), std::round(cellW * 1.15f));
+    float cellH = imgH + (float)lh;
+
+    float gridTotalW = cols * cellW + (cols - 1) * (float)g;
+    float startX = std::max((float)g, std::floor(((float)vw - gridTotalW) * 0.5f));
+    float topPad = 4.0f; // Push thumbnails straight to the top edge (MangaMeeya parity)
+
+    out.cols = cols;
+    out.cellW = cellW;
+    out.cellH = cellH;
+    out.rows = (itemCount > 0) ? ((itemCount + cols - 1) / cols) : 0;
+    out.totalH = topPad + (float)out.rows * (cellH + (float)g) + (float)g;
+
+    out.cells.reserve((size_t)std::max(0, itemCount));
+    for (int i = 0; i < itemCount; i++) {
+        int r = i / cols;
+        int c = i % cols;
+        ThumbGridCellRect cr;
+        cr.index = i;
+        cr.cellW = cellW;
+        cr.cellH = cellH;
+        cr.cellX = startX + (float)c * (cellW + (float)g);
+        cr.cellY = topPad + (float)r * (cellH + (float)g);
+        cr.imgBoxX = cr.cellX + 4.0f;
+        cr.imgBoxY = cr.cellY + 4.0f;
+        cr.imgBoxW = std::max(1.0f, cellW - 8.0f);
+        cr.imgBoxH = std::max(1.0f, imgH - 8.0f);
+        cr.labelX = cr.cellX;
+        cr.labelY = cr.cellY + imgH;
+        cr.labelW = cellW;
+        cr.labelH = (float)lh;
+        out.cells.push_back(cr);
+    }
+    return out;
+}
+
+int HitTestThumbGrid(const ThumbGridLayout& layout, float clientX, float clientY, double scrollY) {
+    float docY = clientY + (float)scrollY;
+    for (const auto& c : layout.cells) {
+        if (clientX >= c.cellX && clientX <= c.cellX + c.cellW &&
+            docY >= c.cellY && docY <= c.cellY + c.cellH) {
+            return c.index;
+        }
+    }
+    return -1;
+}
+
+} // namespace mm
