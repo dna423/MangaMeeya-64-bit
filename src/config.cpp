@@ -1,0 +1,401 @@
+#include "config.h"
+#include "path_sort.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+
+namespace mm {
+
+// 1. INI Parsing Helpers
+namespace {
+
+std::string Trim(std::string s) {
+    auto isWs = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!s.empty() && isWs((unsigned char)s.front())) s.erase(s.begin());
+    while (!s.empty() && isWs((unsigned char)s.back())) s.pop_back();
+    return s;
+}
+
+bool ParseInt(const std::string& v, int& out) {
+    if (v.empty()) return false;
+    char* end = nullptr;
+    long val = std::strtol(v.c_str(), &end, 10);
+    if (end == v.c_str()) return false;
+    out = (int)val;
+    return true;
+}
+
+bool ParseDouble(const std::string& v, double& out) {
+    if (v.empty()) return false;
+    char* end = nullptr;
+    double val = std::strtod(v.c_str(), &end);
+    if (end == v.c_str()) return false;
+    out = val;
+    return true;
+}
+
+bool ReadFileUtf8(const std::wstring& path, std::string& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0 || sz.QuadPart > (8LL * 1024 * 1024)) {
+        CloseHandle(h);
+        return false;
+    }
+    out.resize((size_t)sz.QuadPart);
+    DWORD total = 0;
+    while (total < out.size()) {
+        DWORD chunk = 0;
+        if (!ReadFile(h, out.data() + total, (DWORD)(out.size() - total), &chunk, nullptr) || chunk == 0) {
+            CloseHandle(h);
+            return false;
+        }
+        total += chunk;
+    }
+    CloseHandle(h);
+    // Strip optional UTF-8 BOM
+    if (out.size() >= 3 && (unsigned char)out[0] == 0xEF &&
+        (unsigned char)out[1] == 0xBB && (unsigned char)out[2] == 0xBF) {
+        out.erase(0, 3);
+    }
+    return true;
+}
+
+void ClampConfig(AppConfig& c) {
+    c.scaleMode = std::clamp(c.scaleMode, 0, 2);
+    c.origin = std::clamp(c.origin, 0, 1);
+    c.centering = std::clamp(c.centering, 0, 1);
+    c.autoRead = std::clamp(c.autoRead, 0, 1);
+    c.continuousBrowsing = std::clamp(c.continuousBrowsing, 0, 1);
+    c.linearLightLanczos = std::clamp(c.linearLightLanczos, 0, 1);
+    c.antiRinging = std::clamp(c.antiRinging, 0.0f, 1.0f);
+    c.showOsd = std::clamp(c.showOsd, 0, 1);
+    c.osdFontSize = std::clamp(c.osdFontSize, 11, 36);
+    c.twoPageMode = std::clamp(c.twoPageMode, 0, 1);
+    c.twoPageRtl = std::clamp(c.twoPageRtl, 0, 1);
+    c.twoPageCoverSingle = std::clamp(c.twoPageCoverSingle, 0, 1);
+    c.twoPageGapPx = std::clamp(c.twoPageGapPx, 0, 64);
+    c.winW = std::clamp(c.winW, 320, 16384);
+    c.winH = std::clamp(c.winH, 240, 16384);
+    c.winMaximized = std::clamp(c.winMaximized, 0, 1);
+    c.allowMultiInstance = std::clamp(c.allowMultiInstance, 0, 1);
+    c.scrollUnit = std::clamp(c.scrollUnit, 0, 2);
+    c.keyBoardHScrollSpeed = std::max(1, c.keyBoardHScrollSpeed);
+    c.keyBoardVScrollSpeed = std::max(1, c.keyBoardVScrollSpeed);
+    c.mouseWheelHScrollSpeed = std::max(1, c.mouseWheelHScrollSpeed);
+    c.mouseWheelVScrollSpeed = std::max(1, c.mouseWheelVScrollSpeed);
+    c.smoothScrollAccel = std::max(100.0, c.smoothScrollAccel);
+    c.smoothScrollSpeed = std::max(0.0, c.smoothScrollSpeed);
+    c.maxSpeedPxPerSec = std::max(0.0, c.maxSpeedPxPerSec);
+    c.holdToScrollEnabled = std::clamp(c.holdToScrollEnabled, 0, 1);
+    c.holdDelayMs = std::clamp(c.holdDelayMs, 0, 2000);
+    c.mangaHoldSpeedPxPerSec = std::max(100.0, c.mangaHoldSpeedPxPerSec);
+    c.webtoonFitWidthPct = std::clamp(c.webtoonFitWidthPct, 25, 100);
+    c.webtoonScrollStepPct = std::clamp(c.webtoonScrollStepPct, 1, 500);
+    c.webtoonWheelStepPct = std::clamp(c.webtoonWheelStepPct, 1, 500);
+    c.webtoonHoldSpeedPxPerSec = std::max(100.0, c.webtoonHoldSpeedPxPerSec);
+    c.webtoonGapPx = std::clamp(c.webtoonGapPx, 0, 200);
+    c.wtSmoothScroll = std::clamp(c.wtSmoothScroll, 0, 1);
+    c.wtSmoothScrollAccel = std::max(100.0, c.wtSmoothScrollAccel);
+    c.wtMaxSpeedPxPerSec = std::max(0.0, c.wtMaxSpeedPxPerSec);
+    c.wtScrollUnit = std::clamp(c.wtScrollUnit, 0, 2);
+    c.wtKeyBoardHScrollSpeed = std::max(1, c.wtKeyBoardHScrollSpeed);
+    c.wtHoldToScrollEnabled = std::clamp(c.wtHoldToScrollEnabled, 0, 1);
+    c.wtHoldDelayMs = std::clamp(c.wtHoldDelayMs, 0, 2000);
+    c.gestureThresholdPx = std::clamp(c.gestureThresholdPx, 10, 200);
+    c.thumbColumn = std::clamp(c.thumbColumn, 1, 20);
+    c.thumbWidth = std::clamp(c.thumbWidth, 48, 1024);
+    c.thumbHeight = std::clamp(c.thumbHeight, 48, 1024);
+    c.cacheDecodedMB = std::clamp(c.cacheDecodedMB, 64, 16384);
+    c.cacheVramMB = std::clamp(c.cacheVramMB, 64, 8192);
+    c.cacheCompressedMB = std::clamp(c.cacheCompressedMB, 32, 8192);
+    c.thumbPreloadPages = std::clamp(c.thumbPreloadPages, 0, 10);
+    c.warmParentThumbs = std::clamp(c.warmParentThumbs, 0, 1);
+    c.solidSinglePassMaxMB = std::clamp(c.solidSinglePassMaxMB, 16, 1024);
+}
+
+uint32_t Win32BgrToRgb(int colorref) {
+    uint32_t c = (uint32_t)colorref;
+    uint32_t r = c & 0xFFu;
+    uint32_t g = (c >> 8) & 0xFFu;
+    uint32_t b = (c >> 16) & 0xFFu;
+    return (r << 16) | (g << 8) | b;
+}
+
+} // namespace
+
+// 2. Public API
+std::wstring GetDefaultConfigPath(const std::wstring& exeDir) {
+    if (exeDir.empty()) return L"config.ini";
+    return exeDir + L"\\config.ini";
+}
+
+bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
+    std::string text;
+    if (!ReadFileUtf8(path, text)) return false;
+
+    std::string section;
+    std::istringstream iss(text);
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = Trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = Trim(line.substr(1, line.size() - 2));
+            continue;
+        }
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = Trim(line.substr(0, eq));
+        std::string val = Trim(line.substr(eq + 1));
+
+        int iv = 0;
+        double dv = 0.0;
+        if (section == "Viewport") {
+            if (key == "scaleMode" && ParseInt(val, iv)) cfg.scaleMode = iv;
+            else if (key == "origin" && ParseInt(val, iv)) cfg.origin = iv;
+            else if (key == "centering" && ParseInt(val, iv)) cfg.centering = iv;
+            else if (key == "autoRead" && ParseInt(val, iv)) cfg.autoRead = iv;
+            else if (key == "continuousBrowsing" && ParseInt(val, iv)) cfg.continuousBrowsing = iv;
+            else if (key == "linearLightLanczos" && ParseInt(val, iv)) cfg.linearLightLanczos = iv;
+            else if (key == "antiRinging" && ParseDouble(val, dv)) cfg.antiRinging = (float)dv;
+            else if (key == "bgColorRgb") {
+                char* end = nullptr;
+                unsigned long rgb = std::strtoul(val.c_str(), &end, 16);
+                if (end != val.c_str()) cfg.bgColorRgb = (uint32_t)(rgb & 0xFFFFFFu);
+            } else if (key == "startFullscreen" && ParseInt(val, iv)) cfg.startFullscreen = iv;
+            else if (key == "showOsd" && ParseInt(val, iv)) cfg.showOsd = iv;
+            else if (key == "osdFontSize" && ParseInt(val, iv)) cfg.osdFontSize = iv;
+            else if (key == "twoPageMode" && ParseInt(val, iv)) cfg.twoPageMode = iv;
+            else if (key == "twoPageRtl" && ParseInt(val, iv)) cfg.twoPageRtl = iv;
+            else if (key == "twoPageCoverSingle" && ParseInt(val, iv)) cfg.twoPageCoverSingle = iv;
+            else if (key == "twoPageGapPx" && ParseInt(val, iv)) cfg.twoPageGapPx = iv;
+        } else if (section == "Window") {
+            if (key == "winX" && ParseInt(val, iv)) cfg.winX = iv;
+            else if (key == "winY" && ParseInt(val, iv)) cfg.winY = iv;
+            else if (key == "winW" && ParseInt(val, iv)) cfg.winW = iv;
+            else if (key == "winH" && ParseInt(val, iv)) cfg.winH = iv;
+            else if (key == "winMaximized" && ParseInt(val, iv)) cfg.winMaximized = iv;
+            else if (key == "allowMultiInstance" && ParseInt(val, iv)) cfg.allowMultiInstance = iv;
+        } else if (section == "Scroll") {
+            if (key == "smoothScroll" && ParseInt(val, iv)) cfg.smoothScroll = iv;
+            else if (key == "smoothScrollSpeed" && ParseDouble(val, dv)) cfg.smoothScrollSpeed = dv;
+            else if (key == "smoothScrollAccel" && ParseDouble(val, dv)) cfg.smoothScrollAccel = dv;
+            else if (key == "maxSpeedPxPerSec" && ParseDouble(val, dv)) cfg.maxSpeedPxPerSec = dv;
+            else if (key == "scrollUnit" && ParseInt(val, iv)) cfg.scrollUnit = iv;
+            else if (key == "keyBoardHScrollSpeed" && ParseInt(val, iv)) cfg.keyBoardHScrollSpeed = iv;
+            else if (key == "keyBoardVScrollSpeed" && ParseInt(val, iv)) cfg.keyBoardVScrollSpeed = iv;
+            else if (key == "mouseWheelHScrollSpeed" && ParseInt(val, iv)) cfg.mouseWheelHScrollSpeed = iv;
+            else if (key == "mouseWheelVScrollSpeed" && ParseInt(val, iv)) cfg.mouseWheelVScrollSpeed = iv;
+            else if (key == "holdToScrollEnabled" && ParseInt(val, iv)) cfg.holdToScrollEnabled = iv;
+            else if (key == "holdDelayMs" && ParseInt(val, iv)) cfg.holdDelayMs = iv;
+            else if (key == "mangaHoldSpeedPxPerSec" && ParseDouble(val, dv)) cfg.mangaHoldSpeedPxPerSec = dv;
+            else if (key == "gestureThresholdPx" && ParseInt(val, iv)) cfg.gestureThresholdPx = iv;
+        } else if (section == "Webtoon") {
+            if (key == "autoWebtoonRatio" && ParseDouble(val, dv)) cfg.autoWebtoonRatio = (float)dv;
+            else if (key == "webtoonFitWidthPct" && ParseInt(val, iv)) cfg.webtoonFitWidthPct = iv;
+            else if (key == "webtoonScrollStepPct" && ParseInt(val, iv)) cfg.webtoonScrollStepPct = iv;
+            else if (key == "webtoonWheelStepPct" && ParseInt(val, iv)) cfg.webtoonWheelStepPct = iv;
+            else if (key == "webtoonHoldSpeedPxPerSec" && ParseDouble(val, dv)) cfg.webtoonHoldSpeedPxPerSec = dv;
+            else if (key == "webtoonGapPx" && ParseInt(val, iv)) cfg.webtoonGapPx = iv;
+            else if (key == "wtSmoothScroll" && ParseInt(val, iv)) cfg.wtSmoothScroll = iv;
+            else if (key == "wtSmoothScrollAccel" && ParseDouble(val, dv)) cfg.wtSmoothScrollAccel = dv;
+            else if (key == "wtMaxSpeedPxPerSec" && ParseDouble(val, dv)) cfg.wtMaxSpeedPxPerSec = dv;
+            else if (key == "wtScrollUnit" && ParseInt(val, iv)) cfg.wtScrollUnit = iv;
+            else if (key == "wtKeyBoardHScrollSpeed" && ParseInt(val, iv)) cfg.wtKeyBoardHScrollSpeed = iv;
+            else if (key == "wtHoldToScrollEnabled" && ParseInt(val, iv)) cfg.wtHoldToScrollEnabled = iv;
+            else if (key == "wtHoldDelayMs" && ParseInt(val, iv)) cfg.wtHoldDelayMs = iv;
+        } else if (section == "Thumbnail") {
+            if (key == "thumbColumn" && ParseInt(val, iv)) cfg.thumbColumn = iv;
+            else if (key == "thumbWidth" && ParseInt(val, iv)) cfg.thumbWidth = iv;
+            else if (key == "thumbHeight" && ParseInt(val, iv)) cfg.thumbHeight = iv;
+            else if (key == "thumbNameMode" && ParseInt(val, iv)) cfg.thumbNameMode = iv;
+        } else if (section == "Cache") {
+            if (key == "prepageForward" && ParseInt(val, iv)) cfg.prepageForward = iv;
+            else if (key == "prepageBackward" && ParseInt(val, iv)) cfg.prepageBackward = iv;
+            else if (key == "prepageDebounceMs" && ParseInt(val, iv)) cfg.prepageDebounceMs = iv;
+            else if (key == "cacheDecodedMB" && ParseInt(val, iv)) cfg.cacheDecodedMB = iv;
+            else if (key == "cacheVramMB" && ParseInt(val, iv)) cfg.cacheVramMB = iv;
+            else if (key == "cacheCompressedMB" && ParseInt(val, iv)) cfg.cacheCompressedMB = iv;
+            else if (key == "maxDecodeEdge" && ParseInt(val, iv)) cfg.maxDecodeEdge = iv;
+            else if (key == "thumbPreloadPages" && ParseInt(val, iv)) cfg.thumbPreloadPages = iv;
+            else if (key == "warmParentThumbs" && ParseInt(val, iv)) cfg.warmParentThumbs = iv;
+            else if (key == "solidSinglePassMaxMB" && ParseInt(val, iv)) cfg.solidSinglePassMaxMB = iv;
+            else if (key == "portableCache" && ParseInt(val, iv)) cfg.portableCache = iv;
+            else if (key == "debugLog" && ParseInt(val, iv)) cfg.debugLog = iv;
+        }
+    }
+    ClampConfig(cfg);
+    return true;
+}
+
+bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
+    char buf[4096]{};
+    int n = std::snprintf(
+        buf, sizeof(buf),
+        "; MangaMeeyaX64 configuration\r\n"
+        "[Viewport]\r\n"
+        "scaleMode=%d\r\n"
+        "origin=%d\r\n"
+        "centering=%d\r\n"
+        "autoRead=%d\r\n"
+        "continuousBrowsing=%d\r\n"
+        "linearLightLanczos=%d\r\n"
+        "antiRinging=%.2f\r\n"
+        "bgColorRgb=%06X\r\n"
+        "startFullscreen=%d\r\n"
+        "showOsd=%d\r\n"
+        "osdFontSize=%d\r\n"
+        "twoPageMode=%d\r\n"
+        "twoPageRtl=%d\r\n"
+        "twoPageCoverSingle=%d\r\n"
+        "twoPageGapPx=%d\r\n"
+        "\r\n[Window]\r\n"
+        "winX=%d\r\n"
+        "winY=%d\r\n"
+        "winW=%d\r\n"
+        "winH=%d\r\n"
+        "winMaximized=%d\r\n"
+        "allowMultiInstance=%d\r\n"
+        "\r\n[Scroll]\r\n"
+        "smoothScroll=%d\r\n"
+        "smoothScrollSpeed=%.1f\r\n"
+        "smoothScrollAccel=%.1f\r\n"
+        "maxSpeedPxPerSec=%.1f\r\n"
+        "scrollUnit=%d\r\n"
+        "keyBoardHScrollSpeed=%d\r\n"
+        "keyBoardVScrollSpeed=%d\r\n"
+        "mouseWheelHScrollSpeed=%d\r\n"
+        "mouseWheelVScrollSpeed=%d\r\n"
+        "holdToScrollEnabled=%d\r\n"
+        "holdDelayMs=%d\r\n"
+        "mangaHoldSpeedPxPerSec=%.1f\r\n"
+        "gestureThresholdPx=%d\r\n"
+        "\r\n[Webtoon]\r\n"
+        "autoWebtoonRatio=%.2f\r\n"
+        "webtoonFitWidthPct=%d\r\n"
+        "webtoonScrollStepPct=%d\r\n"
+        "webtoonWheelStepPct=%d\r\n"
+        "webtoonHoldSpeedPxPerSec=%.1f\r\n"
+        "webtoonGapPx=%d\r\n"
+        "wtSmoothScroll=%d\r\n"
+        "wtSmoothScrollAccel=%.1f\r\n"
+        "wtMaxSpeedPxPerSec=%.1f\r\n"
+        "wtScrollUnit=%d\r\n"
+        "wtKeyBoardHScrollSpeed=%d\r\n"
+        "wtHoldToScrollEnabled=%d\r\n"
+        "wtHoldDelayMs=%d\r\n"
+        "\r\n[Thumbnail]\r\n"
+        "thumbColumn=%d\r\n"
+        "thumbWidth=%d\r\n"
+        "thumbHeight=%d\r\n"
+        "thumbNameMode=%d\r\n"
+        "\r\n[Cache]\r\n"
+        "prepageForward=%d\r\n"
+        "prepageBackward=%d\r\n"
+        "prepageDebounceMs=%d\r\n"
+        "cacheDecodedMB=%d\r\n"
+        "cacheVramMB=%d\r\n"
+        "cacheCompressedMB=%d\r\n"
+        "maxDecodeEdge=%d\r\n"
+        "thumbPreloadPages=%d\r\n"
+        "warmParentThumbs=%d\r\n"
+        "solidSinglePassMaxMB=%d\r\n"
+        "portableCache=%d\r\n"
+        "debugLog=%d\r\n",
+        cfg.scaleMode, cfg.origin, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
+        cfg.linearLightLanczos, cfg.antiRinging, cfg.bgColorRgb & 0xFFFFFFu, cfg.startFullscreen,
+        cfg.showOsd, cfg.osdFontSize, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
+        cfg.winX, cfg.winY, cfg.winW, cfg.winH, cfg.winMaximized, cfg.allowMultiInstance,
+        cfg.smoothScroll, cfg.smoothScrollSpeed, cfg.smoothScrollAccel, cfg.maxSpeedPxPerSec,
+        cfg.scrollUnit, cfg.keyBoardHScrollSpeed, cfg.keyBoardVScrollSpeed,
+        cfg.mouseWheelHScrollSpeed, cfg.mouseWheelVScrollSpeed,
+        cfg.holdToScrollEnabled, cfg.holdDelayMs, cfg.mangaHoldSpeedPxPerSec,
+        cfg.gestureThresholdPx,
+        cfg.autoWebtoonRatio, cfg.webtoonFitWidthPct, cfg.webtoonScrollStepPct,
+        cfg.webtoonWheelStepPct, cfg.webtoonHoldSpeedPxPerSec, cfg.webtoonGapPx,
+        cfg.wtSmoothScroll, cfg.wtSmoothScrollAccel, cfg.wtMaxSpeedPxPerSec,
+        cfg.wtScrollUnit, cfg.wtKeyBoardHScrollSpeed, cfg.wtHoldToScrollEnabled, cfg.wtHoldDelayMs,
+        cfg.thumbColumn, cfg.thumbWidth, cfg.thumbHeight, cfg.thumbNameMode,
+        cfg.prepageForward, cfg.prepageBackward, cfg.prepageDebounceMs,
+        cfg.cacheDecodedMB, cfg.cacheVramMB, cfg.cacheCompressedMB, cfg.maxDecodeEdge,
+        cfg.thumbPreloadPages, cfg.warmParentThumbs, cfg.solidSinglePassMaxMB,
+        cfg.portableCache, cfg.debugLog);
+    if (n <= 0) return false;
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, buf, (DWORD)n, &written, nullptr);
+    CloseHandle(h);
+    return ok && written == (DWORD)n;
+}
+
+bool ImportLegacyMangaMeeyaIni(const std::wstring& legacyPath, AppConfig& cfg, std::string& summaryOut) {
+    std::string raw;
+    if (!ReadFileUtf8(legacyPath, raw)) {
+        summaryOut = "failed to read legacy MangaMeeya.ini";
+        return false;
+    }
+
+    int imported = 0;
+    std::string section;
+    std::istringstream iss(raw);
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = Trim(line);
+        if (line.empty() || line[0] == ';') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = Trim(line.substr(1, line.size() - 2));
+            continue;
+        }
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = Trim(line.substr(0, eq));
+        std::string val = Trim(line.substr(eq + 1));
+        int iv = 0;
+        double dv = 0.0;
+
+        if (section == "Config") {
+            if (key == "ScaleMode" && ParseInt(val, iv)) { cfg.scaleMode = iv; imported++; }
+            else if (key == "Origin" && ParseInt(val, iv)) { cfg.origin = iv; imported++; }
+            else if (key == "Centering" && ParseInt(val, iv)) { cfg.centering = iv; imported++; }
+            else if (key == "AutoRead" && ParseInt(val, iv)) { cfg.autoRead = iv; imported++; }
+            else if (key == "SmoothScroll" && ParseInt(val, iv)) { cfg.smoothScroll = iv; imported++; }
+            else if (key == "SmoothScrollSpeed" && ParseDouble(val, dv)) { cfg.smoothScrollSpeed = dv; imported++; }
+            else if (key == "SmoothScrollAccel" && ParseDouble(val, dv)) { cfg.smoothScrollAccel = dv; imported++; }
+            else if (key == "ScrollUnit" && ParseInt(val, iv)) { cfg.scrollUnit = iv; imported++; }
+            else if (key == "KeyBoardHScrollSpeed" && ParseInt(val, iv)) { cfg.keyBoardHScrollSpeed = iv; imported++; }
+            else if (key == "KeyBoardVScrollSpeed" && ParseInt(val, iv)) { cfg.keyBoardVScrollSpeed = iv; imported++; }
+            else if (key == "MouseWheelHScrollSpeed" && ParseInt(val, iv)) { cfg.mouseWheelHScrollSpeed = iv; imported++; }
+            else if (key == "MouseWheelVScrollSpeed" && ParseInt(val, iv)) { cfg.mouseWheelVScrollSpeed = iv; imported++; }
+            else if (key == "PrepageForwardNum" && ParseInt(val, iv)) { cfg.prepageForward = iv; imported++; }
+            else if (key == "PrepageBackwardNum" && ParseInt(val, iv)) { cfg.prepageBackward = iv; imported++; }
+            else if (key == "PrepageThreadPriority" && ParseInt(val, iv)) {
+                static const int kDebounce[] = { 1000, 500, 100, 50, 20 };
+                cfg.prepageDebounceMs = kDebounce[std::clamp(iv, 0, 4)];
+                imported++;
+            }
+        } else if (section == "BG") {
+            if (key == "Color" && ParseInt(val, iv)) { cfg.bgColorRgb = Win32BgrToRgb(iv); imported++; }
+        } else if (section == "ThumbNail4") {
+            if (key == "Column" && ParseInt(val, iv)) { cfg.thumbColumn = iv; imported++; }
+            else if (key == "Width" && ParseInt(val, iv)) { cfg.thumbWidth = iv; imported++; }
+            else if (key == "Height" && ParseInt(val, iv)) { cfg.thumbHeight = iv; imported++; }
+            else if (key == "Name" && ParseInt(val, iv)) { cfg.thumbNameMode = iv; imported++; }
+        }
+    }
+    ClampConfig(cfg);
+    summaryOut = "imported " + std::to_string(imported) + " keys from legacy MangaMeeya.ini";
+    return imported > 0;
+}
+
+} // namespace mm
