@@ -1,0 +1,22 @@
+# Build artifacts & local dependencies
+build/
+build_deps/
+third_party/
+
+# Runtime caches, configs & logs
+thumbs/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.log.prev
+config.ini
+
+# Backups & editor files
+backups/
+*.bak
+*.bak_*
+.vs/
+.vscode/
+*.user
+*.pdb
