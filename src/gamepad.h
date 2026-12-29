@@ -41,7 +41,16 @@ public:
     void ForceRescan() { forceRescan_ = true; }
     bool IsConnected() const { return activeSlot_ >= 0; }
     void ResetState();
-    GamepadEvents Poll(double nowSec, bool enabled, bool windowFocused, double deadzone = 0.22);
+    GamepadEvents Poll(double nowSec, bool enabled, bool windowFocused,
+                       double deadzone = 0.22, bool allowDiagonals = false,
+                       bool stickXIsDigital = true);
+
+    // Pure cardinal-lock helpers (used directly by Poll, exposed for unit tests)
+    static uint16_t ApplyDpadLock(uint16_t buttons, uint16_t& lockedDpad, bool allowDiagonals);
+    static void ApplyStickLock(double rawX, double rawY, double deadzone,
+                               bool stickXIsDigital, bool allowDiagonals,
+                               int& lockedAxis, double& outX, double& outY,
+                               bool& allowDigitalX);
 
 private:
     bool EnsureLoaded();
@@ -57,6 +66,8 @@ private:
     double nextPollSec_ = 0.0;
 
     uint16_t prevButtons_ = 0;
+    uint16_t lockedDpad_ = 0;
+    int lockedStickAxis_ = 0; // 0 = none, 1 = X, 2 = Y
     bool prevLt_ = false;
     bool prevRt_ = false;
     // Repeat slots: 0=DpadR, 1=DpadL, 2=DpadD, 3=DpadU, 4=RB, 5=LB, 6=StickR, 7=StickL

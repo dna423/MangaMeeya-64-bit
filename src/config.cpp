@@ -116,6 +116,7 @@ void ClampConfig(AppConfig& c) {
     c.padStickAccel = std::clamp(c.padStickAccel, 100.0, 100000.0);
     c.padStickDeadzone = std::clamp(c.padStickDeadzone, 0.05, 0.55);
     c.padStickXMode = std::clamp(c.padStickXMode, 0, 1);
+    c.padAllowDiagonals = std::clamp(c.padAllowDiagonals, 0, 1);
     c.padDpadScrollPct = std::clamp(c.padDpadScrollPct, 1, 200);
     c.padDpadAccel = std::clamp(c.padDpadAccel, 100.0, 100000.0);
     c.padDpadMaxSpeed = std::clamp(c.padDpadMaxSpeed, 0.0, 100000.0);
@@ -310,6 +311,7 @@ void ResetDefaultControllerBindings(AppConfig& cfg) {
     cfg.padStickAccel = def.padStickAccel;
     cfg.padStickDeadzone = def.padStickDeadzone;
     cfg.padStickXMode = def.padStickXMode;
+    cfg.padAllowDiagonals = def.padAllowDiagonals;
     cfg.padDpadScrollPct = def.padDpadScrollPct;
     cfg.padDpadAccel = def.padDpadAccel;
     cfg.padDpadMaxSpeed = def.padDpadMaxSpeed;
@@ -454,6 +456,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "stickAccel" && ParseDouble(val, dv)) cfg.padStickAccel = dv;
             else if (key == "stickDeadzone" && ParseDouble(val, dv)) cfg.padStickDeadzone = dv;
             else if (key == "stickXMode" && ParseInt(val, iv)) cfg.padStickXMode = iv;
+            else if (key == "allowDiagonals" && ParseInt(val, iv)) cfg.padAllowDiagonals = iv;
             else if (key == "dpadScrollPct" && ParseInt(val, iv)) cfg.padDpadScrollPct = iv;
             else if (key == "dpadAccel" && ParseDouble(val, dv)) cfg.padDpadAccel = dv;
             else if (key == "dpadMaxSpeed" && ParseDouble(val, dv)) cfg.padDpadMaxSpeed = dv;
@@ -583,6 +586,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "stickAccel=%.1f\r\n"
         "stickDeadzone=%.2f\r\n"
         "stickXMode=%d\r\n"
+        "allowDiagonals=%d\r\n"
         "dpadScrollPct=%d\r\n"
         "dpadAccel=%.1f\r\n"
         "dpadMaxSpeed=%.1f\r\n"
@@ -642,6 +646,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         FormatKeybind(cfg.kbDeleteFile).c_str(),
         FormatKeybind(cfg.kbRotateCW).c_str(),
         cfg.padStickMaxSpeed, cfg.padStickAccel, cfg.padStickDeadzone, cfg.padStickXMode,
+        cfg.padAllowDiagonals,
         cfg.padDpadScrollPct, cfg.padDpadAccel, cfg.padDpadMaxSpeed,
         cfg.padBtnA, cfg.padBtnB, cfg.padBtnX, cfg.padBtnY,
         cfg.padBtnLB, cfg.padBtnRB, cfg.padBtnLT, cfg.padBtnRT,

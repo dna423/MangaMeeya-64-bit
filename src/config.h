@@ -102,6 +102,7 @@ struct AppConfig {
     double padStickAccel = 12000.0;       // px/s^2 velocity ramp for stick scrolling
     double padStickDeadzone = 0.22;       // 0.05..0.50
     int padStickXMode = 0;                // 0 = Prev/Next Page (edge+repeat), 1 = Pan Horizontal
+    int padAllowDiagonals = 0;            // 0 = first-direction/axis lock (no diagonals), 1 = allow diagonals
     int padDpadScrollPct = 40;            // % viewport per D-Pad Up/Down step
     double padDpadAccel = 30000.0;        // px/s^2 for D-Pad SmoothScroller
     double padDpadMaxSpeed = 30000.0;     // px/s cap for D-Pad SmoothScroller

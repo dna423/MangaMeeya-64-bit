@@ -163,6 +163,7 @@ enum SettingsCtrlId : int {
     IDC_S_PAD_DPAD_ACC = 3306,
     IDC_S_PAD_DPAD_MAX = 3307,
     IDC_S_PAD_RESET = 3308,
+    IDC_S_PAD_DIAG = 3309,
     IDC_S_PAD_MAP_BASE = 3320,
 
     // Footer
@@ -415,6 +416,7 @@ void PopulateSettingsControls(HWND dlg, const AppConfig& c, bool webtoonProfile)
     SetDoubleText(dlg, IDC_S_PAD_ACCEL, c.padStickAccel, L"%.0f");
     SetDoubleText(dlg, IDC_S_PAD_DZ, c.padStickDeadzone, L"%.2f");
     SendDlgItemMessageW(dlg, IDC_S_PAD_XMODE, CB_SETCURSEL, (WPARAM)std::clamp(c.padStickXMode, 0, 1), 0);
+    CheckDlgButton(dlg, IDC_S_PAD_DIAG, c.padAllowDiagonals ? BST_CHECKED : BST_UNCHECKED);
     SetIntText(dlg, IDC_S_PAD_DPAD_PCT, c.padDpadScrollPct);
     SetDoubleText(dlg, IDC_S_PAD_DPAD_ACC, c.padDpadAccel, L"%.0f");
     SetDoubleText(dlg, IDC_S_PAD_DPAD_MAX, c.padDpadMaxSpeed, L"%.0f");
@@ -463,6 +465,7 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
     c.padStickDeadzone = GetDoubleText(dlg, IDC_S_PAD_DZ, c.padStickDeadzone);
     int xm = (int)SendDlgItemMessageW(dlg, IDC_S_PAD_XMODE, CB_GETCURSEL, 0, 0);
     if (xm >= 0) c.padStickXMode = std::clamp(xm, 0, 1);
+    c.padAllowDiagonals = IsDlgButtonChecked(dlg, IDC_S_PAD_DIAG) == BST_CHECKED ? 1 : 0;
     c.padDpadScrollPct = GetIntText(dlg, IDC_S_PAD_DPAD_PCT, c.padDpadScrollPct);
     c.padDpadAccel = GetDoubleText(dlg, IDC_S_PAD_DPAD_ACC, c.padDpadAccel);
     c.padDpadMaxSpeed = GetDoubleText(dlg, IDC_S_PAD_DPAD_MAX, c.padDpadMaxSpeed);
@@ -600,6 +603,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         SetDoubleText(hwnd, IDC_S_PAD_ACCEL, st->working.padStickAccel, L"%.0f");
                         SetDoubleText(hwnd, IDC_S_PAD_DZ, st->working.padStickDeadzone, L"%.2f");
                         SendDlgItemMessageW(hwnd, IDC_S_PAD_XMODE, CB_SETCURSEL, (WPARAM)st->working.padStickXMode, 0);
+                        CheckDlgButton(hwnd, IDC_S_PAD_DIAG, st->working.padAllowDiagonals ? BST_CHECKED : BST_UNCHECKED);
                         SetIntText(hwnd, IDC_S_PAD_DPAD_PCT, st->working.padDpadScrollPct);
                         SetDoubleText(hwnd, IDC_S_PAD_DPAD_ACC, st->working.padDpadAccel, L"%.0f");
                         SetDoubleText(hwnd, IDC_S_PAD_DPAD_MAX, st->working.padDpadMaxSpeed, L"%.0f");
@@ -776,7 +780,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         registered = true;
     }
 
-    int W = 680, H = 620;
+    int W = 680, H = 660;
     int X = 100, Y = 80;
     CenterOverOwner((HWND)hwndOwner, W, H, X, Y);
     HWND dlg = CreateWindowExW(
@@ -1038,7 +1042,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     }
 
     // --- Tab 5: Controller (XInput physics + remappable buttons) ---
-    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings & Sensitivity", BS_GROUPBOX, px, py, pw, 152);
+    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings & Sensitivity", BS_GROUPBOX, px, py, pw, 182);
     int cx = px + 14, cy = py + 24;
     AddTabCtrl(st, 5, font, L"BUTTON", L"Enable XInput Gamepad", BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, 220, 22, IDC_S_GAMEPAD);
     AddTabHelpBadge(st, 5, bold, cx + 226, cy + 1,
@@ -1068,7 +1072,14 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     AddTabCtrl(st, 5, font, L"STATIC", L"Max:", 0, cx + 388, cy + 2, 38, 20);
     AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 428, cy - 1, 84, 24, IDC_S_PAD_DPAD_MAX);
 
-    int my0 = py + 162;
+    cy += 30;
+    AddTabCtrl(st, 5, font, L"BUTTON", L"Allow diagonal inputs (D-Pad / Left Stick)",
+               BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, 300, 22, IDC_S_PAD_DIAG);
+    AddTabHelpBadge(st, 5, bold, cx + 306, cy + 1,
+                    L"Off by default: while holding one direction (e.g. Down), overlapping directions (e.g. Left) "
+                    L"are ignored so thumb roll does not flip pages. Enable to allow simultaneous diagonals.");
+
+    int my0 = py + 192;
     AddTabCtrl(st, 5, bold, L"BUTTON", L"Button Mapping (Image View)", BS_GROUPBOX, px, my0, pw, 250);
     int pColW = (pw - 24) / 2;
     for (int i = 0; i < kPadMapCount; i++) {
@@ -1085,7 +1096,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     }
     AddTabCtrl(st, 5, font, L"STATIC",
                L"Thumbnails: D-Pad always moves selection like arrow keys; A opens, B goes back, LT/RT hops folders. (Steam Deck trackpad = mouse.)",
-               0, px + 6, my0 + 256, pw - 12, 32);
+               0, px + 6, my0 + 258, pw - 12, 48);
 
     // Bottom buttons (always visible outside tabs)
     AddCtrl(dlg, font, L"BUTTON", L"Import INI...", BS_PUSHBUTTON | WS_TABSTOP, 12, CH - 42, 110, 30, IDC_S_IMPORT);

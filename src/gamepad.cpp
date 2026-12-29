@@ -41,23 +41,86 @@ constexpr uint16_t kBtnB         = 0x2000u;
 constexpr uint16_t kBtnX         = 0x4000u;
 constexpr uint16_t kBtnY         = 0x8000u;
 
+constexpr uint16_t kDpadMask = kBtnDpadUp | kBtnDpadDown | kBtnDpadLeft | kBtnDpadRight;
+constexpr double kStickDigitalThresh = 0.55;
 constexpr uint8_t kTriggerThresh = 128u;
 constexpr double kPollIntervalSec = 0.008; // ~125Hz when active so 144Hz stick scrolling never skips frames
 constexpr double kRescanIntervalSec = 1.5;
 constexpr double kRepeatDelaySec = 0.34;
 constexpr double kRepeatPeriodSec = 0.11;
 
-double ShapeStick(int16_t raw, double deadzone) {
-    double dz = std::clamp(deadzone, 0.05, 0.55);
-    double v = std::clamp((double)raw / 32767.0, -1.0, 1.0);
-    double mag = std::fabs(v);
-    if (mag <= dz) return 0.0;
-    double norm = (mag - dz) / (1.0 - dz);
-    double shaped = norm * norm;
-    return (v < 0.0) ? -shaped : shaped;
+} // namespace
+
+uint16_t GamepadInput::ApplyDpadLock(uint16_t buttons, uint16_t& lockedDpad, bool allowDiagonals) {
+    if (allowDiagonals) {
+        lockedDpad = 0;
+        return buttons;
+    }
+    uint16_t dpad = (uint16_t)(buttons & kDpadMask);
+    if (dpad == 0) {
+        lockedDpad = 0;
+        return buttons;
+    }
+    // First pressed direction stays locked while held; simultaneous ties break vertical-first (Down, Up, Left, Right).
+    if (lockedDpad == 0 || (dpad & lockedDpad) == 0) {
+        if (dpad & kBtnDpadDown)       lockedDpad = kBtnDpadDown;
+        else if (dpad & kBtnDpadUp)    lockedDpad = kBtnDpadUp;
+        else if (dpad & kBtnDpadLeft)  lockedDpad = kBtnDpadLeft;
+        else if (dpad & kBtnDpadRight) lockedDpad = kBtnDpadRight;
+    }
+    return (uint16_t)((buttons & ~kDpadMask) | lockedDpad);
 }
 
-} // namespace
+void GamepadInput::ApplyStickLock(double rawX, double rawY, double deadzone,
+                                  bool stickXIsDigital, bool allowDiagonals,
+                                  int& lockedAxis, double& outX, double& outY,
+                                  bool& allowDigitalX) {
+    double dz = std::clamp(deadzone, 0.05, 0.55);
+    auto shape = [dz](double v) -> double {
+        v = std::clamp(v, -1.0, 1.0);
+        double mag = std::fabs(v);
+        if (mag <= dz) return 0.0;
+        double norm = (mag - dz) / (1.0 - dz);
+        double shaped = norm * norm;
+        return (v < 0.0) ? -shaped : shaped;
+    };
+    double sx = shape(rawX);
+    double sy = shape(rawY);
+    if (allowDiagonals) {
+        lockedAxis = 0;
+        outX = sx;
+        outY = sy;
+        allowDigitalX = true;
+        return;
+    }
+    bool xActive = stickXIsDigital ? (std::fabs(rawX) > kStickDigitalThresh) : (std::fabs(sx) > 0.001);
+    bool yActive = (std::fabs(sy) > 0.001);
+    if (!xActive && !yActive) {
+        lockedAxis = 0;
+    } else if (lockedAxis == 1 && xActive) {
+        // Keep X locked
+    } else if (lockedAxis == 2 && yActive) {
+        // Keep Y locked
+    } else if (xActive && yActive) {
+        lockedAxis = (std::fabs(rawY) >= std::fabs(rawX)) ? 2 : 1;
+    } else {
+        lockedAxis = xActive ? 1 : 2;
+    }
+
+    if (lockedAxis == 1) {
+        outX = sx;
+        outY = 0.0;
+        allowDigitalX = true;
+    } else if (lockedAxis == 2) {
+        outX = 0.0;
+        outY = sy;
+        allowDigitalX = false;
+    } else {
+        outX = sx;
+        outY = sy;
+        allowDigitalX = true;
+    }
+}
 
 GamepadInput::~GamepadInput() {
     if (dll_) {
@@ -88,6 +151,8 @@ bool GamepadInput::EnsureLoaded() {
 
 void GamepadInput::ResetState() {
     prevButtons_ = 0;
+    lockedDpad_ = 0;
+    lockedStickAxis_ = 0;
     prevLt_ = false;
     prevRt_ = false;
     cachedEvents_ = GamepadEvents{};
@@ -97,7 +162,9 @@ void GamepadInput::ResetState() {
     }
 }
 
-GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused, double deadzone) {
+GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused,
+                                 double deadzone, bool allowDiagonals,
+                                 bool stickXIsDigital) {
     GamepadEvents ev;
     if (!enabled || !windowFocused) {
         ResetState();
@@ -164,10 +231,11 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
         return false;
     };
 
-    ev.dpadRight = fireRepeat(0, (b & kBtnDpadRight) != 0);
-    ev.dpadLeft  = fireRepeat(1, (b & kBtnDpadLeft) != 0);
-    ev.dpadDown  = fireRepeat(2, (b & kBtnDpadDown) != 0);
-    ev.dpadUp    = fireRepeat(3, (b & kBtnDpadUp) != 0);
+    uint16_t effB = ApplyDpadLock(b, lockedDpad_, allowDiagonals);
+    ev.dpadRight = fireRepeat(0, (effB & kBtnDpadRight) != 0);
+    ev.dpadLeft  = fireRepeat(1, (effB & kBtnDpadLeft) != 0);
+    ev.dpadDown  = fireRepeat(2, (effB & kBtnDpadDown) != 0);
+    ev.dpadUp    = fireRepeat(3, (effB & kBtnDpadUp) != 0);
     ev.btnRB     = fireRepeat(4, (b & kBtnRB) != 0);
     ev.btnLB     = fireRepeat(5, (b & kBtnLB) != 0);
 
@@ -180,14 +248,16 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
     ev.btnRT    = (rt && !prevRt_);
     ev.btnLT    = (lt && !prevLt_);
 
-    ev.stickX = ShapeStick(g.sThumbLX, deadzone);
-    ev.stickY = -ShapeStick(g.sThumbLY, deadzone);
+    double rawX = (double)g.sThumbLX / 32767.0;
+    double rawY = -(double)g.sThumbLY / 32767.0;
+    bool allowDigitalX = true;
+    ApplyStickLock(rawX, rawY, deadzone, stickXIsDigital, allowDiagonals,
+                   lockedStickAxis_, ev.stickX, ev.stickY, allowDigitalX);
     ev.stickActive = (std::fabs(ev.stickX) > 0.001 || std::fabs(ev.stickY) > 0.001);
 
     // Distinct edge+repeat page flips for left stick horizontal (> 0.55 raw magnitude)
-    double rawX = (double)g.sThumbLX / 32767.0;
-    ev.stickRightStep = fireRepeat(6, rawX > 0.55);
-    ev.stickLeftStep  = fireRepeat(7, rawX < -0.55);
+    ev.stickRightStep = fireRepeat(6, allowDigitalX && rawX > kStickDigitalThresh);
+    ev.stickLeftStep  = fireRepeat(7, allowDigitalX && rawX < -kStickDigitalThresh);
 
     prevButtons_ = b;
     prevLt_ = lt;

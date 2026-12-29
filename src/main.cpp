@@ -2574,7 +2574,8 @@ public:
         padStickMoving = false;
         if (!smokeTest && cfg.gamepadEnabled != 0) {
             bool focused = (hwnd && GetForegroundWindow() == hwnd);
-            auto gp = gamepad.Poll(now, true, focused, cfg.padStickDeadzone);
+            auto gp = gamepad.Poll(now, true, focused, cfg.padStickDeadzone,
+                                   cfg.padAllowDiagonals != 0, cfg.padStickXMode == 0);
             if (gp.connected) {
                 if (viewMode != AppViewMode::ImageView) {
                     int cols = std::max(1, thumbLayout.cols);
