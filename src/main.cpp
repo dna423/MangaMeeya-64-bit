@@ -104,9 +104,12 @@ std::wstring TrimTrailingSlashesW(std::wstring p) {
 }
 
 std::vector<std::wstring> ListSiblingContainers(const std::wstring& parentDir) {
-    std::vector<mm::ArchiveSortKey> keys;
-    std::vector<std::wstring> fullPaths;
-    std::wstring pat = TrimTrailingSlashesW(parentDir);
+    std::vector<mm::ArchiveSortKey> folderKeys;
+    std::vector<std::wstring> folderPaths;
+    std::vector<mm::ArchiveSortKey> arcKeys;
+    std::vector<std::wstring> arcPaths;
+    std::wstring base = TrimTrailingSlashesW(parentDir);
+    std::wstring pat = base;
     if (!pat.empty() && pat.back() != L'\\') pat.push_back(L'\\');
     pat.push_back(L'*');
 
@@ -117,32 +120,76 @@ std::vector<std::wstring> ListSiblingContainers(const std::wstring& parentDir) {
         std::wstring name = fd.cFileName;
         if (name == L"." || name == L"..") continue;
         bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        uint64_t fsz = (uint64_t(fd.nFileSizeHigh) << 32) | uint64_t(fd.nFileSizeLow);
+        std::wstring fp = base;
+        if (!fp.empty() && fp.back() != L'\\') fp.push_back(L'\\');
+        fp += name;
+
         if (isDir) {
             if (_wcsicmp(name.c_str(), L"__MACOSX") == 0 ||
                 _wcsicmp(name.c_str(), L"backups") == 0 ||
-                (name.size() >= 1 && name[0] == L'.')) {
+                name[0] == L'.') {
                 continue;
             }
-        } else {
-            if (!mm::IsSupportedArchiveExtW(name)) continue;
+            mm::ArchiveSortKey sk;
+            sk.fileName = mm::FoldJapaneseDakutenNFC(name);
+            sk.rawIndex = (uint32_t)folderPaths.size();
+            folderKeys.push_back(std::move(sk));
+            folderPaths.push_back(std::move(fp));
+        } else if (mm::IsSupportedArchiveExtW(name) && fsz > 0) {
+            mm::ArchiveSortKey sk;
+            sk.fileName = mm::FoldJapaneseDakutenNFC(name);
+            sk.rawIndex = (uint32_t)arcPaths.size();
+            arcKeys.push_back(std::move(sk));
+            arcPaths.push_back(std::move(fp));
         }
-        mm::ArchiveSortKey sk;
-        sk.fileName = mm::FoldJapaneseDakutenNFC(name);
-        sk.rawIndex = (uint32_t)fullPaths.size();
-        keys.push_back(std::move(sk));
-
-        std::wstring fp = TrimTrailingSlashesW(parentDir);
-        if (!fp.empty() && fp.back() != L'\\') fp.push_back(L'\\');
-        fp += name;
-        fullPaths.push_back(std::move(fp));
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 
-    std::sort(keys.begin(), keys.end(), mm::LessArchiveSortKey);
+    // Match ListFolderThumbItems: folders first (naturally sorted), then archives (naturally sorted).
+    std::sort(folderKeys.begin(), folderKeys.end(), mm::LessArchiveSortKey);
+    std::sort(arcKeys.begin(), arcKeys.end(), mm::LessArchiveSortKey);
     std::vector<std::wstring> sorted;
-    sorted.reserve(keys.size());
-    for (const auto& k : keys) sorted.push_back(std::move(fullPaths[k.rawIndex]));
+    sorted.reserve(folderKeys.size() + arcKeys.size());
+    for (const auto& k : folderKeys) sorted.push_back(std::move(folderPaths[k.rawIndex]));
+    for (const auto& k : arcKeys) sorted.push_back(std::move(arcPaths[k.rawIndex]));
     return sorted;
+}
+
+bool IsViewableContainerPath(const std::wstring& path) {
+    if (IsDirectoryW(path)) return mm::FolderHasDirectImages(path);
+    return mm::IsSupportedArchiveExtW(path);
+}
+
+void FindAdjacentViewableSiblings(
+    const std::vector<std::wstring>& siblings,
+    const std::wstring& currentPath,
+    std::wstring& outPrev,
+    std::wstring& outNext)
+{
+    outPrev.clear();
+    outNext.clear();
+    std::wstring cur = TrimTrailingSlashesW(currentPath);
+    int curIdx = -1;
+    for (size_t i = 0; i < siblings.size(); i++) {
+        if (_wcsicmp(TrimTrailingSlashesW(siblings[i]).c_str(), cur.c_str()) == 0) {
+            curIdx = (int)i;
+            break;
+        }
+    }
+    if (curIdx < 0) return;
+    for (int i = curIdx - 1; i >= 0; i--) {
+        if (IsViewableContainerPath(siblings[i])) {
+            outPrev = siblings[i];
+            break;
+        }
+    }
+    for (int i = curIdx + 1; i < (int)siblings.size(); i++) {
+        if (IsViewableContainerPath(siblings[i])) {
+            outNext = siblings[i];
+            break;
+        }
+    }
 }
 
 std::vector<std::wstring> ListSiblingFolders(const std::wstring& parentDir) {
@@ -691,7 +738,7 @@ public:
         ClampScroll();
     }
 
-    bool OpenPath(const std::wstring& rawPath, bool startAtLastPage = false) {
+    bool OpenPath(const std::wstring& rawPath, bool startAtLastPage = false, bool allowNestedFallback = true) {
         std::wstring path = rawPath;
         if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
             path = path.substr(1, path.size() - 2);
@@ -722,11 +769,14 @@ public:
             if (!preFiles.empty()) {
                 if (startAtLastPage) initialPage = (int)preFiles.size() - 1;
             } else {
-                // No direct images -> try first direct archive (sorted), else fall back to thumbnail view!
+                // During sibling hopping, never descend into child archives (traps navigation)
+                // or switch into empty FolderThumbs (black screen + folder-only loop).
+                if (!allowNestedFallback) return false;
+                // Direct user open: try first direct archive (sorted), else fall back to thumbnail view.
                 auto siblings = ListSiblingContainers(path);
                 for (const auto& cand : siblings) {
                     if (!IsDirectoryW(cand) && mm::IsSupportedArchiveExtW(cand)) {
-                        return OpenPath(cand, startAtLastPage);
+                        return OpenPath(cand, startAtLastPage, true);
                     }
                 }
                 EnterFolderThumbs(path, L"");
@@ -782,17 +832,11 @@ public:
         nd.arcFileSize = preArcSize;
         nd.arcMtimeUtc = preArcMtime;
 
-        // Resolve sibling neighbors once per container open
+        // Resolve sibling neighbors once per container open (skip empty / archive-only folders)
         {
             double s0 = mm::GetMonotonicTimeSec();
             auto siblings = ListSiblingContainers(nd.parentDir);
-            for (size_t i = 0; i < siblings.size(); i++) {
-                if (_wcsicmp(siblings[i].c_str(), containerPath.c_str()) == 0) {
-                    if (i > 0) nd.prevSiblingPath = siblings[i - 1];
-                    if (i + 1 < siblings.size()) nd.nextSiblingPath = siblings[i + 1];
-                    break;
-                }
-            }
+            FindAdjacentViewableSiblings(siblings, containerPath, nd.prevSiblingPath, nd.nextSiblingPath);
             opT3 = mm::GetMonotonicTimeSec();
             if (profileStartup) {
                 mm::LogFmt(mm::LogLevel::Info,
@@ -974,7 +1018,7 @@ public:
         return true;
     }
 
-    bool OpenSiblingContainer(int delta, bool startAtLastPage) {
+    bool OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs = false) {
         if (doc.sourcePath.empty() || delta == 0) return false;
         std::wstring cur = TrimTrailingSlashesW(doc.sourcePath);
         std::wstring parent = GetParentDirW(cur);
@@ -983,7 +1027,7 @@ public:
 
         int curIdx = -1;
         for (size_t i = 0; i < siblings.size(); i++) {
-            if (_wcsicmp(siblings[i].c_str(), cur.c_str()) == 0) {
+            if (_wcsicmp(TrimTrailingSlashesW(siblings[i]).c_str(), cur.c_str()) == 0) {
                 curIdx = (int)i;
                 break;
             }
@@ -992,8 +1036,17 @@ public:
 
         int step = (delta > 0) ? 1 : -1;
         int tries = 0;
-        for (int idx = curIdx + step; idx >= 0 && idx < (int)siblings.size() && tries < 12; idx += step, tries++) {
-            if (OpenPath(siblings[idx], startAtLastPage)) {
+        for (int idx = curIdx + step; idx >= 0 && idx < (int)siblings.size() && tries < 12; idx += step) {
+            const auto& cand = siblings[idx];
+            if (IsDirectoryW(cand) && !mm::FolderHasDirectImages(cand)) {
+                if (!allowFolderThumbs) continue;
+                EnterFolderThumbs(cand, L"");
+                if (!thumbItems.empty()) FlashOsd(GetLeafNameW(cand), 1.3);
+                mm::LogFmt(mm::LogLevel::Info, "ImageView Shift-hop (%d) -> DIR '%s'", step, mm::WideToUtf8(cand).c_str());
+                return true;
+            }
+            tries++;
+            if (OpenPath(cand, startAtLastPage, false)) {
                 SchedulePrefetch();
                 return true;
             }
@@ -1662,6 +1715,9 @@ public:
             c.thumbKey = (thumbViewGen << 32) | (uint64_t)(&c - thumbCells.data());
         }
         ScheduleThumbArchivePreloads();
+        if (thumbItems.empty()) {
+            FlashOsd(L"Empty folder: " + GetLeafNameW(thumbFolderPath), 2.5);
+        }
         mm::LogFmt(mm::LogLevel::Info, "Entered FolderThumbs '%s' items=%zu sel=%d vis=[%d..%d]",
                    mm::WideToUtf8(thumbFolderPath).c_str(), thumbItems.size(), thumbSelected, vs, ve);
         UpdateWindowTitle();
@@ -1784,25 +1840,37 @@ public:
             FlashOsd(L"Already at drive root", 1.0);
             return false;
         }
-        auto siblings = ListSiblingFolders(parent);
+        auto siblings = ListSiblingContainers(parent);
         int curIdx = -1;
         for (size_t i = 0; i < siblings.size(); i++) {
-            if (_wcsicmp(siblings[i].c_str(), cur.c_str()) == 0) {
+            if (_wcsicmp(TrimTrailingSlashesW(siblings[i]).c_str(), cur.c_str()) == 0) {
                 curIdx = (int)i;
                 break;
             }
         }
         int step = (delta > 0) ? 1 : -1;
-        int nextIdx = curIdx + step;
-        if (curIdx < 0 || nextIdx < 0 || nextIdx >= (int)siblings.size()) {
-            FlashOsd(step > 0 ? L"Last folder" : L"First folder", 1.0);
+        if (curIdx < 0) {
+            FlashOsd(step > 0 ? L"Last folder/archive" : L"First folder/archive", 1.0);
             return false;
         }
-        std::wstring target = siblings[nextIdx];
-        EnterFolderThumbs(target, L"");
-        FlashOsd(GetLeafNameW(target), 1.3);
-        mm::LogFmt(mm::LogLevel::Info, "Thumb Shift-hop (%d) -> '%s'", step, mm::WideToUtf8(target).c_str());
-        return true;
+        int tries = 0;
+        for (int idx = curIdx + step; idx >= 0 && idx < (int)siblings.size() && tries < 12; idx += step) {
+            const std::wstring& target = siblings[idx];
+            if (IsDirectoryW(target)) {
+                EnterFolderThumbs(target, L"");
+                if (!thumbItems.empty()) FlashOsd(GetLeafNameW(target), 1.3);
+                mm::LogFmt(mm::LogLevel::Info, "Thumb Shift-hop (%d) -> DIR '%s'", step, mm::WideToUtf8(target).c_str());
+                return true;
+            }
+            tries++;
+            if (OpenPath(target, false, false)) {
+                SchedulePrefetch();
+                mm::LogFmt(mm::LogLevel::Info, "Thumb Shift-hop (%d) -> ARC '%s'", step, mm::WideToUtf8(target).c_str());
+                return true;
+            }
+        }
+        FlashOsd(step > 0 ? L"Last folder/archive" : L"First folder/archive", 1.0);
+        return false;
     }
 
     bool HopParentLevelFolderInThumbs(int delta) {
@@ -2601,7 +2669,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     app->HopSiblingFolderInThumbs(delta);
                     return 0;
                 } else if (app->viewMode == AppViewMode::ArchiveThumbs && shift && (wp == VK_LEFT || wp == VK_RIGHT)) {
-                    app->OpenSiblingContainer(wp == VK_RIGHT ? 1 : -1, false);
+                    app->OpenSiblingContainer(wp == VK_RIGHT ? 1 : -1, false, true);
                     return 0;
                 }
 
@@ -2641,7 +2709,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 if (shift && (wp == VK_RIGHT || wp == VK_LEFT)) {
                     // CMD7=1063 (Shift+Right) = next container, CMD8=1061 (Shift+Left) = prev container
-                    app->OpenSiblingContainer(wp == VK_RIGHT ? 1 : -1, false);
+                    app->OpenSiblingContainer(wp == VK_RIGHT ? 1 : -1, false, true);
                     return 0;
                 }
 
@@ -3012,13 +3080,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                 double ts0 = mm::GetMonotonicTimeSec();
                 auto sibs = ListSiblingContainers(parentDir);
                 std::wstring prevS, nextS;
-                for (size_t i = 0; i < sibs.size(); i++) {
-                    if (_wcsicmp(sibs[i].c_str(), containerPath.c_str()) == 0) {
-                        if (i > 0) prevS = sibs[i - 1];
-                        if (i + 1 < sibs.size()) nextS = sibs[i + 1];
-                        break;
-                    }
-                }
+                FindAdjacentViewableSiblings(sibs, containerPath, prevS, nextS);
                 double ts1 = mm::GetMonotonicTimeSec();
                 std::lock_guard<std::mutex> lock(preload->mtx);
                 preload->prevSiblingPath = std::move(prevS);
