@@ -144,6 +144,25 @@ std::wstring GetDefaultThumbDbPath(const std::wstring& exeDir, bool portable) {
     return (exeDir.empty() ? L"." : exeDir) + L"\\thumbs\\thumbs.db";
 }
 
+std::string ComputeSha256Hex(const uint8_t* data, size_t len) {
+    if (!data || len == 0) return {};
+    uint8_t digest[32]{};
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_HASH_HANDLE hHash = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0) {
+        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) >= 0) {
+            if (BCryptHashData(hHash, (PUCHAR)data, (ULONG)std::min<size_t>(len, (size_t)ULONG_MAX), 0) >= 0 &&
+                BCryptFinishHash(hHash, digest, sizeof(digest), 0) >= 0) {
+                ok = true;
+            }
+            BCryptDestroyHash(hHash);
+        }
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+    }
+    return ok ? BytesToHex(digest, sizeof(digest)) : std::string{};
+}
+
 std::string ComputeThumbCacheKey(
     std::wstring_view normalizedFullPath,
     uint64_t fileSize,
@@ -162,19 +181,7 @@ std::string ComputeThumbCacheKey(
         payload.push_back('|');
         payload += LowerUtf8ForKey(subEntryTag);
     }
-
-    uint8_t digest[32]{};
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
-    BCRYPT_HASH_HANDLE hHash = nullptr;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0) {
-        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) >= 0) {
-            BCryptHashData(hHash, (PUCHAR)payload.data(), (ULONG)payload.size(), 0);
-            BCryptFinishHash(hHash, digest, sizeof(digest), 0);
-            BCryptDestroyHash(hHash);
-        }
-        BCryptCloseAlgorithmProvider(hAlg, 0);
-    }
-    return BytesToHex(digest, sizeof(digest));
+    return ComputeSha256Hex((const uint8_t*)payload.data(), payload.size());
 }
 
 // 2. Crisp Linear-Light Box/Area Downsampler (zero halftone moire for <=380px covers)

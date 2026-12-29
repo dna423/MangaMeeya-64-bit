@@ -14,6 +14,8 @@ struct PageInput {
     int pageIndex = 0;
     int srcW = 0;                                  // Known or decoded width
     int srcH = 0;                                  // Known or decoded height
+    uint8_t rotation = 0;                          // 0..3 quarter-turns CW (GPU UV rotation, non-webtoon)
+    std::string contentHash;                       // SHA-256 hex of encoded bytes for persistent rotation
     std::shared_ptr<const DecodedFrame> frame;     // Null if not yet decoded (placeholder rendered)
 };
 
@@ -184,6 +186,15 @@ public:
         int dstH,
         const RenderSettings& settings,
         std::vector<uint8_t>& outBgra,
+        std::string& errOut);
+
+    // Offscreen test helper: draws src through VSQuad with quarter-turns CW (0..3) and reads back BGRA8.
+    bool RotateQuadToBgraForTest(
+        const DecodedFrame& src,
+        int rotQuarters,
+        std::vector<uint8_t>& outBgra,
+        int& outW,
+        int& outH,
         std::string& errOut);
 
     size_t VramCacheUsedBytes() const;

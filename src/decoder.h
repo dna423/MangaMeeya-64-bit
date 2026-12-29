@@ -43,6 +43,7 @@ struct DecodedFrame {
     double decodeMs = 0.0;
     bool isCmyk = false;
     bool hasIcc = false;
+    std::string contentHash;               // Optional 64-char SHA-256 hex of raw encoded bytes (rotation memory)
 };
 
 struct DecodedImage {

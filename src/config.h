@@ -18,6 +18,22 @@ constexpr uint32_t MakeKeybind(uint32_t vk, bool ctrl = false, bool shift = fals
            (alt ? kKeyModAlt : 0u);
 }
 
+// Controller button actions (shared by Controller tab & GamepadInput dispatch)
+enum class PadAction : int {
+    None = 0,
+    NextPage = 1,
+    PrevPage = 2,
+    ScrollDown = 3,
+    ScrollUp = 4,
+    NextContainer = 5,
+    PrevContainer = 6,
+    DrillUp = 7,
+    ToggleThumbs = 8,
+    ToggleWebtoon = 9,
+    ToggleFullscreen = 10,
+    RotateCW = 11,
+};
+
 // 1. Application Configuration (defaults mirror MangaMeeya.ini + v2.1 Webtoon/Scroll profile)
 struct AppConfig {
     // Viewport & Display
@@ -77,8 +93,32 @@ struct AppConfig {
     int wtHoldToScrollEnabled = 0;
     int wtHoldDelayMs = 100;
 
-    // Mouse Gestures (vertical right-drag only: Up=Fullscreen, Down=Folder Thumbs)
+    // Mouse Gestures & Gamepad (vertical right-drag only: Up=Fullscreen, Down=Folder Thumbs)
     int gestureThresholdPx = 30;
+    int gamepadEnabled = 1;               // Lazy dynamic xinput1_4.dll (0% CPU when disconnected/unfocused)
+
+    // Controller Physics & Remappable Buttons ([Controller])
+    double padStickMaxSpeed = 1600.0;     // px/s at full stick deflection
+    double padStickAccel = 12000.0;       // px/s^2 velocity ramp for stick scrolling
+    double padStickDeadzone = 0.22;       // 0.05..0.50
+    int padStickXMode = 0;                // 0 = Prev/Next Page (edge+repeat), 1 = Pan Horizontal
+    int padDpadScrollPct = 40;            // % viewport per D-Pad Up/Down step
+    double padDpadAccel = 30000.0;        // px/s^2 for D-Pad SmoothScroller
+    double padDpadMaxSpeed = 30000.0;     // px/s cap for D-Pad SmoothScroller
+    int padBtnA = (int)PadAction::NextPage;
+    int padBtnB = (int)PadAction::DrillUp;
+    int padBtnX = (int)PadAction::ToggleWebtoon;
+    int padBtnY = (int)PadAction::ToggleThumbs;
+    int padBtnLB = (int)PadAction::PrevPage;
+    int padBtnRB = (int)PadAction::NextPage;
+    int padBtnLT = (int)PadAction::PrevContainer;
+    int padBtnRT = (int)PadAction::NextContainer;
+    int padBtnStart = (int)PadAction::ToggleFullscreen;
+    int padBtnBack = (int)PadAction::RotateCW;
+    int padDpadUp = (int)PadAction::ScrollUp;
+    int padDpadDown = (int)PadAction::ScrollDown;
+    int padDpadLeft = (int)PadAction::PrevPage;
+    int padDpadRight = (int)PadAction::NextPage;
 
     // Thumbnail Browser (ThumbNail4)
     int thumbColumn = 5;
@@ -126,6 +166,7 @@ struct AppConfig {
     uint32_t kbImageProps    = MakeKeybind('I');              // I
     uint32_t kbCopyName      = MakeKeybind('C', true);        // Ctrl+C
     uint32_t kbDeleteFile    = MakeKeybind(0x2E);             // Delete
+    uint32_t kbRotateCW      = MakeKeybind('R');              // R (non-webtoon only)
 };
 
 // 2. Keybind Helpers
@@ -134,6 +175,7 @@ std::wstring FormatKeybindW(uint32_t kb);
 uint32_t ParseKeybind(const std::string& text);
 bool MatchesKeybind(uint32_t kb, uint32_t vk, bool ctrl, bool shift, bool alt);
 void ResetDefaultKeybinds(AppConfig& cfg);
+void ResetDefaultControllerBindings(AppConfig& cfg);
 
 // 3. Load / Save & Legacy MangaMeeya.ini Import
 std::wstring GetDefaultConfigPath(const std::wstring& exeDir);

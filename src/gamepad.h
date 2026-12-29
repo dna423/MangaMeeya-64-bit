@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cstdint>
+
+namespace mm {
+
+// 1. Lazy Dynamic XInput Gamepad (xinput1_4.dll -> xinput9_1_0.dll fallback, zero import-table cost)
+//    - Scans empty slots only every 1.5s (or immediately on WM_DEVICECHANGE)
+//    - Polls connected slot at ~16ms ONLY when window is focused
+//    - Emits distinct physical button events so Thumbnail vs ImageView can map independently
+struct GamepadEvents {
+    bool connected = false;
+    bool dpadUp = false;          // edge + repeat
+    bool dpadDown = false;        // edge + repeat
+    bool dpadLeft = false;        // edge + repeat
+    bool dpadRight = false;       // edge + repeat
+    bool btnA = false;            // edge
+    bool btnB = false;            // edge
+    bool btnX = false;            // edge
+    bool btnY = false;            // edge
+    bool btnLB = false;           // edge + repeat
+    bool btnRB = false;           // edge + repeat
+    bool btnLT = false;           // edge
+    bool btnRT = false;           // edge
+    bool btnStart = false;        // edge
+    bool btnBack = false;         // edge
+    bool stickLeftStep = false;   // left stick X < -thresh (edge + repeat for page flip)
+    bool stickRightStep = false;  // left stick X > +thresh (edge + repeat for page flip)
+    double stickX = 0.0;          // Left analog [-1..1] with configurable deadzone & quadratic curve
+    double stickY = 0.0;          // Left analog [-1..1] (positive = down)
+    bool stickActive = false;     // True while stick is pushed beyond deadzone
+};
+
+class GamepadInput {
+public:
+    GamepadInput() = default;
+    ~GamepadInput();
+    GamepadInput(const GamepadInput&) = delete;
+    GamepadInput& operator=(const GamepadInput&) = delete;
+
+    void ForceRescan() { forceRescan_ = true; }
+    bool IsConnected() const { return activeSlot_ >= 0; }
+    void ResetState();
+    GamepadEvents Poll(double nowSec, bool enabled, bool windowFocused, double deadzone = 0.22);
+
+private:
+    bool EnsureLoaded();
+
+    using FnXInputGetState = unsigned long (__stdcall*)(unsigned long userIndex, void* state);
+    void* dll_ = nullptr;
+    FnXInputGetState fnGetState_ = nullptr;
+    bool loadAttempted_ = false;
+
+    int activeSlot_ = -1;
+    bool forceRescan_ = true;
+    double nextRescanSec_ = 0.0;
+    double nextPollSec_ = 0.0;
+
+    uint16_t prevButtons_ = 0;
+    bool prevLt_ = false;
+    bool prevRt_ = false;
+    // Repeat slots: 0=DpadR, 1=DpadL, 2=DpadD, 3=DpadU, 4=RB, 5=LB, 6=StickR, 7=StickL
+    double holdStartSec_[8]{};
+    double nextRepeatSec_[8]{};
+    GamepadEvents cachedEvents_;
+};
+
+} // namespace mm

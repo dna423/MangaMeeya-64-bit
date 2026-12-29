@@ -3,9 +3,11 @@
 #include "config.h"
 #include "decoder.h"
 #include "dialogs.h"
+#include "gamepad.h"
 #include "logger.h"
 #include "path_sort.h"
 #include "renderer_d3d11.h"
+#include "rotation_store.h"
 #include "scroll_physics.h"
 #include "shell_os.h"
 #include "thumb_browser.h"
@@ -261,6 +263,7 @@ enum MenuCmd : UINT {
     IDM_TWOPAGE_COVER = 1026,
     IDM_TOGGLE_OSD = 1027,
     IDM_ASSOC_EXTENSIONS = 1028,
+    IDM_ROTATE_CW = 1029,
 };
 
 constexpr UINT WM_APP_PAGE_DECODED = WM_APP + 10;
@@ -383,6 +386,12 @@ public:
     mm::HoldScrollTracker holdTracker;
     mm::ThumbStore thumbStore;
     mm::ThumbLoaderPool thumbPool;
+    mm::RotationStore rotationStore;
+    mm::GamepadInput gamepad;
+    mm::SmoothScroller padScroller;
+    double padStickVelX = 0.0;
+    double padStickVelY = 0.0;
+    bool padStickMoving = false;
 
     AppViewMode viewMode = AppViewMode::ImageView;
     std::wstring activeCacheFolder;
@@ -626,6 +635,16 @@ public:
             ? std::max(800.0, cfg.maxSpeedPxPerSec * speedScale)
             : (15000.0 * speedScale);
         thumbScroller.SetParams(tp);
+
+        // Separate controller D-Pad scroll profile (independent from keyboard/mouse!)
+        mm::ScrollPhysicsParams pp;
+        pp.curveMode = mm::ScrollCurveMode::SmoothDamped;
+        pp.dampTauSec = 0.068;
+        pp.smoothScroll = true;
+        pp.initialSpeedPxPerSec = 0.0;
+        pp.accelPxPerSec2 = cfg.padDpadAccel;
+        pp.maxSpeedPxPerSec = cfg.padDpadMaxSpeed;
+        padScroller.SetParams(pp);
     }
 
     void FlashOsd(const std::wstring& msg, double sec = 1.8) {
@@ -988,6 +1007,8 @@ public:
             if (hit) {
                 nd.pages[i].srcW = hit->width;
                 nd.pages[i].srcH = hit->height;
+                nd.pages[i].contentHash = hit->contentHash;
+                nd.pages[i].rotation = rotationStore.Get(hit->contentHash);
                 nd.pages[i].frame = std::move(hit);
                 if ((int)i == initialPage) initialCacheHit = true;
             }
@@ -1088,6 +1109,8 @@ public:
         if (pre.frame && initIdx < (int)nd.pages.size()) {
             nd.pages[initIdx].srcW = pre.frame->width;
             nd.pages[initIdx].srcH = pre.frame->height;
+            nd.pages[initIdx].contentHash = pre.frame->contentHash;
+            nd.pages[initIdx].rotation = rotationStore.Get(pre.frame->contentHash);
             nd.pages[initIdx].frame = pre.frame;
             cachePool.PutDecodedForTest(nd.pages[initIdx].pageKey, pre.frame);
             initialHit = true;
@@ -1252,6 +1275,8 @@ public:
 
             p.srcW = m.frame->width;
             p.srcH = m.frame->height;
+            p.contentHash = m.frame->contentHash;
+            p.rotation = rotationStore.Get(m.frame->contentHash);
             p.frame = m.frame;
             if (m.pageIndex == currentPage || webtoonMode) {
                 heldFrameValid = false;
@@ -1298,10 +1323,16 @@ public:
             int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
             GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
             int lw = 0, lh = 0, rw = 0, rh = 0;
-            int lsW = (lIdx >= 0) ? doc.pages[lIdx].srcW : 0;
-            int lsH = (lIdx >= 0) ? doc.pages[lIdx].srcH : 0;
-            int rsW = (rIdx >= 0) ? doc.pages[rIdx].srcW : 0;
-            int rsH = (rIdx >= 0) ? doc.pages[rIdx].srcH : 0;
+            auto effSize = [&](int idx, int& w, int& h) {
+                if (idx < 0) { w = h = 0; return; }
+                const auto& pg = doc.pages[idx];
+                bool odd = ((pg.rotation & 1u) != 0);
+                w = odd ? pg.srcH : pg.srcW;
+                h = odd ? pg.srcW : pg.srcH;
+            };
+            int lsW = 0, lsH = 0, rsW = 0, rsH = 0;
+            effSize(lIdx, lsW, lsH);
+            effSize(rIdx, rsW, rsH);
             mm::ComputeTwoPageScaledSizes(lsW, lsH, rsW, rsH, renderer.ViewportW(), renderer.ViewportH(),
                                           cfg.scaleMode, cfg.twoPageGapPx, userZoom, lw, lh, rw, rh);
             int gap = (lw > 0 && rw > 0) ? cfg.twoPageGapPx : 0;
@@ -1310,8 +1341,41 @@ public:
             return;
         }
         const auto& p = doc.pages[currentPage];
-        mm::ComputeScaledPageSize(p.srcW, p.srcH, renderer.ViewportW(), renderer.ViewportH(),
+        bool odd = ((p.rotation & 1u) != 0);
+        int sw = odd ? p.srcH : p.srcW;
+        int sh = odd ? p.srcW : p.srcH;
+        mm::ComputeScaledPageSize(sw, sh, renderer.ViewportW(), renderer.ViewportH(),
                                   cfg.scaleMode, userZoom, dstW, dstH);
+    }
+
+    void RotateCurrentPageCW() {
+        if (viewMode != AppViewMode::ImageView || doc.pages.empty() ||
+            currentPage < 0 || currentPage >= (int)doc.pages.size()) {
+            return;
+        }
+        if (webtoonMode) {
+            FlashOsd(L"Rotate disabled in Webtoon mode", 1.4);
+            return;
+        }
+        auto& pg = doc.pages[currentPage];
+        pg.rotation = (uint8_t)((pg.rotation + 1u) & 3u);
+        bool saved = false;
+        if (!pg.contentHash.empty()) {
+            saved = rotationStore.Set(pg.contentHash, pg.rotation);
+        }
+        heldFrameValid = false;
+        scroller.Cancel();
+        AnchorPageScroll();
+        ClampScroll();
+        static const wchar_t* kLabels[4] = {
+            L"Rotation reset (0\u00B0)", L"Rotated 90\u00B0 CW",
+            L"Rotated 180\u00B0", L"Rotated 270\u00B0 CW"
+        };
+        FlashOsd(kLabels[pg.rotation], 1.3);
+        mm::LogFmt(mm::LogLevel::Info, "Rotate page=%d rot=%u saved=%d hash=%s",
+                   currentPage, (unsigned)pg.rotation, saved ? 1 : 0,
+                   pg.contentHash.empty() ? "<none>" : pg.contentHash.substr(0, 12).c_str());
+        dirty = true;
     }
 
     void GetScrollBounds(double& maxX, double& maxY) const {
@@ -1621,6 +1685,7 @@ public:
         AppendMenuW(mView, MF_STRING, IDM_TWOPAGE_COVER, L"Show Cover Page Alone");
         AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(mView, MF_STRING, IDM_TOGGLE_WEBTOON, L"Webtoon Strip Mode\tW");
+        AppendMenuW(mView, MF_STRING, IDM_ROTATE_CW, L"Rotate 90\u00B0 CW\tR");
         AppendMenuW(mView, MF_STRING, IDM_TOGGLE_LINEAR, L"Linear-Light Lanczos-3\tL");
         AppendMenuW(mView, MF_STRING, IDM_TOGGLE_OSD, L"Show Archive Name Overlay");
         AppendMenuW(mView, MF_STRING, IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF / F11");
@@ -2068,6 +2133,10 @@ public:
             if (i < doc.pages.size() && doc.pages[i].frame && !doc.pages[i].frame->bgra.empty()) {
                 // Instant reuse of already-decoded pages without touching disk or 7z.dll!
                 auto small = mm::DownsampleBgraForThumb(*doc.pages[i].frame, cfg.thumbWidth, cfg.thumbHeight);
+                uint8_t rot = doc.pages[i].rotation & 3u;
+                if (rot == 1) mm::ApplyExifOrientationBGRA(small, 6);
+                else if (rot == 2) mm::ApplyExifOrientationBGRA(small, 3);
+                else if (rot == 3) mm::ApplyExifOrientationBGRA(small, 8);
                 ci.frame = std::make_shared<mm::DecodedFrame>(std::move(small));
                 skip[i] = true;
             }
@@ -2279,6 +2348,7 @@ public:
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (cfg.twoPageMode ? MF_CHECKED : 0), IDM_TOGGLE_TWOPAGE, L"Two-Page Spread\tD");
         AppendMenuW(m, MF_STRING | (webtoonMode ? MF_CHECKED : 0), IDM_TOGGLE_WEBTOON, L"Webtoon Strip Mode\tW");
+        AppendMenuW(m, MF_STRING, IDM_ROTATE_CW, L"Rotate 90\u00B0 CW\tR");
         AppendMenuW(m, MF_STRING | (cfg.linearLightLanczos ? MF_CHECKED : 0), IDM_TOGGLE_LINEAR, L"Linear-Light Lanczos-3\tL");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (cfg.scaleMode == 0 ? MF_CHECKED : 0), IDM_SCALE_ORIGINAL, L"Original Size (100%)\t1");
@@ -2432,6 +2502,9 @@ public:
                 ToggleWebtoonMode();
                 SyncMenuChecks();
                 break;
+            case IDM_ROTATE_CW:
+                RotateCurrentPageCW();
+                break;
             case IDM_TOGGLE_LINEAR:
                 cfg.linearLightLanczos = cfg.linearLightLanczos ? 0 : 1;
                 SyncMenuChecks();
@@ -2458,6 +2531,36 @@ public:
         }
     }
 
+    void ExecutePadAction(int action) {
+        switch ((mm::PadAction)action) {
+            case mm::PadAction::NextPage: StepPage(1, true); break;
+            case mm::PadAction::PrevPage: StepPage(-1, true); break;
+            case mm::PadAction::ScrollDown:
+            case mm::PadAction::ScrollUp: {
+                double vh = (double)std::max(1, renderer.ViewportH());
+                double maxX = 0.0, maxY = 0.0;
+                GetScrollBounds(maxX, maxY);
+                double step = mm::ResolveScrollStepPx(0, vh, maxY + vh, (double)cfg.padDpadScrollPct);
+                double dy = (action == (int)mm::PadAction::ScrollDown) ? step : -step;
+                webtoonPageLockedToStep = false;
+                double curTargetY = scrollY + padScroller.RemainingY();
+                double nextY = std::clamp(curTargetY + dy, 0.0, maxY);
+                padScroller.AddDelta(0.0, nextY - curTargetY, mm::GetMonotonicTimeSec(), false);
+                if (webtoonMode) SchedulePrefetch();
+                dirty = true;
+                break;
+            }
+            case mm::PadAction::NextContainer: OpenSiblingContainer(1, false, true); break;
+            case mm::PadAction::PrevContainer: OpenSiblingContainer(-1, false, true); break;
+            case mm::PadAction::DrillUp: HandleBackspace(); break;
+            case mm::PadAction::ToggleThumbs: HandleF5(); break;
+            case mm::PadAction::ToggleWebtoon: ToggleWebtoonMode(); SyncMenuChecks(); break;
+            case mm::PadAction::ToggleFullscreen: ToggleFullscreen(); break;
+            case mm::PadAction::RotateCW: RotateCurrentPageCW(); break;
+            default: break;
+        }
+    }
+
     void FrameTick() {
         double now = mm::GetMonotonicTimeSec();
         double frameDt = std::clamp(now - lastLoopTimeSec, 0.0, 0.05);
@@ -2466,6 +2569,113 @@ public:
         DrainCompletedSizes();
         DrainCompletedDecodes();
         DrainCompletedThumbs();
+
+        // Lazy XInput Gamepad polling (after Frame 1; 0% CPU when disconnected or unfocused)
+        padStickMoving = false;
+        if (!smokeTest && cfg.gamepadEnabled != 0) {
+            bool focused = (hwnd && GetForegroundWindow() == hwnd);
+            auto gp = gamepad.Poll(now, true, focused, cfg.padStickDeadzone);
+            if (gp.connected) {
+                if (viewMode != AppViewMode::ImageView) {
+                    int cols = std::max(1, thumbLayout.cols);
+                    bool hasAnchor = (thumbSelected >= 0 || thumbLastVisited >= 0);
+                    int base = (thumbSelected >= 0) ? thumbSelected : std::max(0, thumbLastVisited);
+                    if (gp.btnStart) ToggleFullscreen();
+                    if (gp.btnB) HandleBackspace();
+                    else if (gp.btnY) HandleF5();
+                    else if (gp.btnRT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(1);
+                    else if (gp.btnLT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(-1);
+                    else if (gp.btnRT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(1, false, true);
+                    else if (gp.btnLT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(-1, false, true);
+                    else if (gp.btnA) {
+                        if (thumbSelected < 0) thumbSelected = std::max(0, thumbLastVisited);
+                        OpenSelectedThumbItem();
+                    }
+                    // D-Pad & Left Stick X navigate thumbnails cleanly just like arrow keys!
+                    if (gp.dpadRight || gp.stickRightStep || gp.btnRB) SelectThumbIndex(hasAnchor ? base + 1 : 0);
+                    if (gp.dpadLeft  || gp.stickLeftStep  || gp.btnLB) SelectThumbIndex(hasAnchor ? base - 1 : 0);
+                    if (gp.dpadDown) SelectThumbIndex(hasAnchor ? base + cols : 0);
+                    if (gp.dpadUp)   SelectThumbIndex(hasAnchor ? base - cols : 0);
+
+                    double targetVY = gp.stickY * cfg.padStickMaxSpeed;
+                    double maxDv = std::max(100.0, cfg.padStickAccel) * frameDt;
+                    if (padStickVelY < targetVY) padStickVelY = std::min(targetVY, padStickVelY + maxDv);
+                    else padStickVelY = std::max(targetVY, padStickVelY - maxDv);
+                    padStickVelX = 0.0;
+                    if (std::fabs(padStickVelY) > 1.0) {
+                        padStickMoving = true;
+                        double maxY = std::max(0.0, (double)thumbLayout.totalH - (double)renderer.ViewportH());
+                        thumbScroller.Cancel();
+                        thumbScrollY = std::clamp(thumbScrollY + padStickVelY * frameDt, 0.0, maxY);
+                        int vs = 0, ve = 0;
+                        GetVisibleThumbRange(vs, ve);
+                        int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
+                        if (vs != lastThumbVisStart || ve != lastThumbVisEnd || focusIdx != lastThumbFocusIdx) {
+                            thumbPool.Reprioritize(thumbViewGen, vs, ve);
+                            ScheduleThumbArchivePreloads();
+                        }
+                        dirty = true;
+                    }
+                } else {
+                    auto runBtn = [&](bool fired, int action) {
+                        if (fired && action != (int)mm::PadAction::None) ExecutePadAction(action);
+                    };
+                    runBtn(gp.btnA, cfg.padBtnA);
+                    runBtn(gp.btnB, cfg.padBtnB);
+                    runBtn(gp.btnX, cfg.padBtnX);
+                    runBtn(gp.btnY, cfg.padBtnY);
+                    runBtn(gp.btnLB, cfg.padBtnLB);
+                    runBtn(gp.btnRB, cfg.padBtnRB);
+                    runBtn(gp.btnLT, cfg.padBtnLT);
+                    runBtn(gp.btnRT, cfg.padBtnRT);
+                    runBtn(gp.btnStart, cfg.padBtnStart);
+                    runBtn(gp.btnBack, cfg.padBtnBack);
+                    runBtn(gp.dpadUp, cfg.padDpadUp);
+                    runBtn(gp.dpadDown, cfg.padDpadDown);
+                    runBtn(gp.dpadLeft, cfg.padDpadLeft);
+                    runBtn(gp.dpadRight, cfg.padDpadRight);
+
+                    if (cfg.padStickXMode == 0) {
+                        if (gp.stickRightStep) StepPage(1, true);
+                        if (gp.stickLeftStep) StepPage(-1, true);
+                    }
+
+                    // Smooth velocity-ramped analog stick scroll (runs at full 144Hz VSync!)
+                    double targetVY = gp.stickY * cfg.padStickMaxSpeed;
+                    double targetVX = (cfg.padStickXMode == 1) ? (gp.stickX * cfg.padStickMaxSpeed) : 0.0;
+                    double maxDv = std::max(100.0, cfg.padStickAccel) * frameDt;
+                    if (padStickVelY < targetVY) padStickVelY = std::min(targetVY, padStickVelY + maxDv);
+                    else padStickVelY = std::max(targetVY, padStickVelY - maxDv);
+                    if (padStickVelX < targetVX) padStickVelX = std::min(targetVX, padStickVelX + maxDv);
+                    else padStickVelX = std::max(targetVX, padStickVelX - maxDv);
+
+                    if (std::fabs(padStickVelX) > 1.0 || std::fabs(padStickVelY) > 1.0) {
+                        padStickMoving = true;
+                        webtoonPageLockedToStep = false;
+                        scroller.Cancel();
+                        padScroller.Cancel();
+                        scrollX += padStickVelX * frameDt;
+                        scrollY += padStickVelY * frameDt;
+                        ClampScroll();
+                        if (webtoonMode) SchedulePrefetch();
+                        dirty = true;
+                    }
+                }
+            } else {
+                padStickVelX = padStickVelY = 0.0;
+            }
+        } else {
+            padStickVelX = padStickVelY = 0.0;
+        }
+
+        if (viewMode == AppViewMode::ImageView && padScroller.IsActive()) {
+            auto pr = padScroller.Tick(now);
+            scrollX += pr.dx;
+            scrollY += pr.dy;
+            ClampScroll();
+            if (webtoonMode) SchedulePrefetch();
+            dirty = true;
+        }
 
         if (interactiveZoom && now >= zoomSettleDeadlineSec) {
             interactiveZoom = false;
@@ -2595,8 +2805,16 @@ public:
                     } else {
                         if (lp.frame || rp.frame) heldFrameValid = false;
                         int lw = 0, lh = 0, rw = 0, rh = 0;
+                        auto effSize = [](const mm::PageInput& pg, int& w, int& h) {
+                            bool odd = ((pg.rotation & 1u) != 0);
+                            w = odd ? pg.srcH : pg.srcW;
+                            h = odd ? pg.srcW : pg.srcH;
+                        };
+                        int lsW = 0, lsH = 0, rsW = 0, rsH = 0;
+                        effSize(lp, lsW, lsH);
+                        effSize(rp, rsW, rsH);
                         mm::ComputeTwoPageScaledSizes(
-                            lp.srcW, lp.srcH, rp.srcW, rp.srcH,
+                            lsW, lsH, rsW, rsH,
                             renderer.ViewportW(), renderer.ViewportH(),
                             cfg.scaleMode, cfg.twoPageGapPx, userZoom,
                             lw, lh, rw, rh);
@@ -3170,8 +3388,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (mm::MatchesKeybind(c.kbScaleOrig, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_SCALE_ORIGINAL); return 0; }
             if (mm::MatchesKeybind(c.kbScaleFitW, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_SCALE_FITWIDTH); return 0; }
             if (mm::MatchesKeybind(c.kbScaleFitWin, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_SCALE_FITWIN); return 0; }
+            if (mm::MatchesKeybind(c.kbRotateCW, vk, ctrlDown, shiftDown, altDown)) { app->RotateCurrentPageCW(); return 0; }
             return 0;
         }
+
+        case WM_DEVICECHANGE:
+            app->gamepad.ForceRescan();
+            break;
 
         case WM_KEYUP: {
             uint32_t vk = (uint32_t)wp;
@@ -3227,6 +3450,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     app.exeDir = GetExeDirW();
     app.configPath = mm::GetDefaultConfigPath(app.exeDir);
     mm::LoadConfigIni(app.configPath, app.cfg);
+    app.rotationStore.Load(mm::GetDefaultRotationStorePath(app.exeDir, app.cfg.portableCache != 0));
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -3449,6 +3673,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                     preload->isCmyk = img.isCmyk;
                     preload->hasIcc = img.hasIcc;
                     frame = std::make_shared<mm::DecodedFrame>(std::move(img.frames[0]));
+                    frame->contentHash = mm::ComputeSha256Hex(rawBytes.data(), rawBytes.size());
                 }
             }
 
@@ -3676,8 +3901,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         }
         if (!running) break;
 
-        if (!app.dirty && !app.scroller.IsActive() && !app.thumbScroller.IsActive() && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.smokeTest) {
-            DWORD waitMs = app.HasPendingOsdTimer(mm::GetMonotonicTimeSec()) ? 50u : 16u;
+        if (!app.dirty && !app.scroller.IsActive() && !app.padScroller.IsActive() && !app.thumbScroller.IsActive() &&
+            !app.padStickMoving && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.smokeTest) {
+            DWORD waitMs = app.gamepad.IsConnected() ? 8u : 16u;
             MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
         }
         app.FrameTick();

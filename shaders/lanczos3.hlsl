@@ -5,8 +5,9 @@ SamplerState g_sampPoint : register(s0);
 SamplerState g_sampLinear : register(s1);
 
 cbuffer QuadCB : register(b0) {
-    float4 g_ndcRect; // x0, y0, x1, y1 in NDC (-1..1)
-    float4 g_uvRect;  // u0, v0, u1, v1
+    float4 g_ndcRect;    // x0, y0, x1, y1 in NDC (-1..1)
+    float4 g_uvRect;     // u0, v0, u1, v1
+    float4 g_quadParams; // x = quarter-turns CW (0..3)
 };
 
 cbuffer ResampleCB : register(b0) {
@@ -41,8 +42,13 @@ VSOut VSQuad(uint vid : SV_VertexID) {
     float2 corner = float2(vid & 1, (vid >> 1) & 1);
     float x = lerp(g_ndcRect.x, g_ndcRect.z, corner.x);
     float y = lerp(g_ndcRect.y, g_ndcRect.w, corner.y);
-    float u = lerp(g_uvRect.x, g_uvRect.z, corner.x);
-    float v = lerp(g_uvRect.y, g_uvRect.w, corner.y);
+    float2 tc = corner;
+    int rot = int(g_quadParams.x + 0.5);
+    if (rot == 1)      tc = float2(corner.y, 1.0 - corner.x);
+    else if (rot == 2) tc = float2(1.0 - corner.x, 1.0 - corner.y);
+    else if (rot == 3) tc = float2(1.0 - corner.y, corner.x);
+    float u = lerp(g_uvRect.x, g_uvRect.z, tc.x);
+    float v = lerp(g_uvRect.y, g_uvRect.w, tc.y);
     o.pos = float4(x, y, 0.0, 1.0);
     o.uv = float2(u, v);
     return o;

@@ -116,6 +116,8 @@ add_library(mm_core STATIC
     src/cache_pool.cpp
     src/thumb_store.cpp
     src/thumb_browser.cpp
+    src/rotation_store.cpp
+    src/gamepad.cpp
     src/shell_os.cpp
 )
 

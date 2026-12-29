@@ -449,6 +449,9 @@ struct CachePool::Impl {
         }
 
         auto frame = std::make_shared<DecodedFrame>(std::move(img.frames[0]));
+        if (req.category == CacheJobCategory::ImagePage) {
+            frame->contentHash = ComputeSha256Hex(rawBytes.data(), rawBytes.size());
+        }
         {
             std::lock_guard<std::mutex> lock(mtx);
             if (req.category != CacheJobCategory::ThumbPreload ||

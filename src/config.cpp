@@ -111,6 +111,19 @@ void ClampConfig(AppConfig& c) {
     c.wtHoldToScrollEnabled = std::clamp(c.wtHoldToScrollEnabled, 0, 1);
     c.wtHoldDelayMs = std::clamp(c.wtHoldDelayMs, 0, 2000);
     c.gestureThresholdPx = std::clamp(c.gestureThresholdPx, 10, 200);
+    c.gamepadEnabled = std::clamp(c.gamepadEnabled, 0, 1);
+    c.padStickMaxSpeed = std::clamp(c.padStickMaxSpeed, 50.0, 20000.0);
+    c.padStickAccel = std::clamp(c.padStickAccel, 100.0, 100000.0);
+    c.padStickDeadzone = std::clamp(c.padStickDeadzone, 0.05, 0.55);
+    c.padStickXMode = std::clamp(c.padStickXMode, 0, 1);
+    c.padDpadScrollPct = std::clamp(c.padDpadScrollPct, 1, 200);
+    c.padDpadAccel = std::clamp(c.padDpadAccel, 100.0, 100000.0);
+    c.padDpadMaxSpeed = std::clamp(c.padDpadMaxSpeed, 0.0, 100000.0);
+    auto clampAct = [](int& a) { a = std::clamp(a, 0, (int)PadAction::RotateCW); };
+    clampAct(c.padBtnA); clampAct(c.padBtnB); clampAct(c.padBtnX); clampAct(c.padBtnY);
+    clampAct(c.padBtnLB); clampAct(c.padBtnRB); clampAct(c.padBtnLT); clampAct(c.padBtnRT);
+    clampAct(c.padBtnStart); clampAct(c.padBtnBack);
+    clampAct(c.padDpadUp); clampAct(c.padDpadDown); clampAct(c.padDpadLeft); clampAct(c.padDpadRight);
     c.thumbColumn = std::clamp(c.thumbColumn, 1, 20);
     c.thumbWidth = std::clamp(c.thumbWidth, 48, 1024);
     c.thumbHeight = std::clamp(c.thumbHeight, 48, 1024);
@@ -288,6 +301,25 @@ void ResetDefaultKeybinds(AppConfig& cfg) {
     cfg.kbImageProps    = def.kbImageProps;
     cfg.kbCopyName      = def.kbCopyName;
     cfg.kbDeleteFile    = def.kbDeleteFile;
+    cfg.kbRotateCW      = def.kbRotateCW;
+}
+
+void ResetDefaultControllerBindings(AppConfig& cfg) {
+    AppConfig def;
+    cfg.padStickMaxSpeed = def.padStickMaxSpeed;
+    cfg.padStickAccel = def.padStickAccel;
+    cfg.padStickDeadzone = def.padStickDeadzone;
+    cfg.padStickXMode = def.padStickXMode;
+    cfg.padDpadScrollPct = def.padDpadScrollPct;
+    cfg.padDpadAccel = def.padDpadAccel;
+    cfg.padDpadMaxSpeed = def.padDpadMaxSpeed;
+    cfg.padBtnA = def.padBtnA; cfg.padBtnB = def.padBtnB;
+    cfg.padBtnX = def.padBtnX; cfg.padBtnY = def.padBtnY;
+    cfg.padBtnLB = def.padBtnLB; cfg.padBtnRB = def.padBtnRB;
+    cfg.padBtnLT = def.padBtnLT; cfg.padBtnRT = def.padBtnRT;
+    cfg.padBtnStart = def.padBtnStart; cfg.padBtnBack = def.padBtnBack;
+    cfg.padDpadUp = def.padDpadUp; cfg.padDpadDown = def.padDpadDown;
+    cfg.padDpadLeft = def.padDpadLeft; cfg.padDpadRight = def.padDpadRight;
 }
 
 // 3. Public API
@@ -358,6 +390,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "holdDelayMs" && ParseInt(val, iv)) cfg.holdDelayMs = iv;
             else if (key == "mangaHoldSpeedPxPerSec" && ParseDouble(val, dv)) cfg.mangaHoldSpeedPxPerSec = dv;
             else if (key == "gestureThresholdPx" && ParseInt(val, iv)) cfg.gestureThresholdPx = iv;
+            else if (key == "gamepadEnabled" && ParseInt(val, iv)) cfg.gamepadEnabled = iv;
         } else if (section == "Webtoon") {
             if (key == "autoWebtoonRatio" && ParseDouble(val, dv)) cfg.autoWebtoonRatio = (float)dv;
             else if (key == "webtoonFitWidthPct" && ParseInt(val, iv)) cfg.webtoonFitWidthPct = iv;
@@ -415,6 +448,29 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "imageProps") cfg.kbImageProps = kb;
             else if (key == "copyName") cfg.kbCopyName = kb;
             else if (key == "deleteFile") cfg.kbDeleteFile = kb;
+            else if (key == "rotateCW") cfg.kbRotateCW = kb;
+        } else if (section == "Controller") {
+            if (key == "stickMaxSpeed" && ParseDouble(val, dv)) cfg.padStickMaxSpeed = dv;
+            else if (key == "stickAccel" && ParseDouble(val, dv)) cfg.padStickAccel = dv;
+            else if (key == "stickDeadzone" && ParseDouble(val, dv)) cfg.padStickDeadzone = dv;
+            else if (key == "stickXMode" && ParseInt(val, iv)) cfg.padStickXMode = iv;
+            else if (key == "dpadScrollPct" && ParseInt(val, iv)) cfg.padDpadScrollPct = iv;
+            else if (key == "dpadAccel" && ParseDouble(val, dv)) cfg.padDpadAccel = dv;
+            else if (key == "dpadMaxSpeed" && ParseDouble(val, dv)) cfg.padDpadMaxSpeed = dv;
+            else if (key == "btnA" && ParseInt(val, iv)) cfg.padBtnA = iv;
+            else if (key == "btnB" && ParseInt(val, iv)) cfg.padBtnB = iv;
+            else if (key == "btnX" && ParseInt(val, iv)) cfg.padBtnX = iv;
+            else if (key == "btnY" && ParseInt(val, iv)) cfg.padBtnY = iv;
+            else if (key == "btnLB" && ParseInt(val, iv)) cfg.padBtnLB = iv;
+            else if (key == "btnRB" && ParseInt(val, iv)) cfg.padBtnRB = iv;
+            else if (key == "btnLT" && ParseInt(val, iv)) cfg.padBtnLT = iv;
+            else if (key == "btnRT" && ParseInt(val, iv)) cfg.padBtnRT = iv;
+            else if (key == "btnStart" && ParseInt(val, iv)) cfg.padBtnStart = iv;
+            else if (key == "btnBack" && ParseInt(val, iv)) cfg.padBtnBack = iv;
+            else if (key == "dpadUp" && ParseInt(val, iv)) cfg.padDpadUp = iv;
+            else if (key == "dpadDown" && ParseInt(val, iv)) cfg.padDpadDown = iv;
+            else if (key == "dpadLeft" && ParseInt(val, iv)) cfg.padDpadLeft = iv;
+            else if (key == "dpadRight" && ParseInt(val, iv)) cfg.padDpadRight = iv;
         }
     }
     ClampConfig(cfg);
@@ -464,6 +520,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "holdDelayMs=%d\r\n"
         "mangaHoldSpeedPxPerSec=%.1f\r\n"
         "gestureThresholdPx=%d\r\n"
+        "gamepadEnabled=%d\r\n"
         "\r\n[Webtoon]\r\n"
         "autoWebtoonRatio=%.2f\r\n"
         "webtoonFitWidthPct=%d\r\n"
@@ -519,7 +576,30 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "scaleFitWin=%s\r\n"
         "imageProps=%s\r\n"
         "copyName=%s\r\n"
-        "deleteFile=%s\r\n",
+        "deleteFile=%s\r\n"
+        "rotateCW=%s\r\n"
+        "\r\n[Controller]\r\n"
+        "stickMaxSpeed=%.1f\r\n"
+        "stickAccel=%.1f\r\n"
+        "stickDeadzone=%.2f\r\n"
+        "stickXMode=%d\r\n"
+        "dpadScrollPct=%d\r\n"
+        "dpadAccel=%.1f\r\n"
+        "dpadMaxSpeed=%.1f\r\n"
+        "btnA=%d\r\n"
+        "btnB=%d\r\n"
+        "btnX=%d\r\n"
+        "btnY=%d\r\n"
+        "btnLB=%d\r\n"
+        "btnRB=%d\r\n"
+        "btnLT=%d\r\n"
+        "btnRT=%d\r\n"
+        "btnStart=%d\r\n"
+        "btnBack=%d\r\n"
+        "dpadUp=%d\r\n"
+        "dpadDown=%d\r\n"
+        "dpadLeft=%d\r\n"
+        "dpadRight=%d\r\n",
         cfg.scaleMode, cfg.origin, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
         cfg.linearLightLanczos, cfg.antiRinging, cfg.bgColorRgb & 0xFFFFFFu, cfg.startFullscreen,
         cfg.showOsd, cfg.osdFontSize, cfg.scrubBarEdge, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
@@ -528,7 +608,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         cfg.scrollUnit, cfg.keyBoardHScrollSpeed, cfg.keyBoardVScrollSpeed,
         cfg.mouseWheelHScrollSpeed, cfg.mouseWheelVScrollSpeed,
         cfg.holdToScrollEnabled, cfg.holdDelayMs, cfg.mangaHoldSpeedPxPerSec,
-        cfg.gestureThresholdPx,
+        cfg.gestureThresholdPx, cfg.gamepadEnabled,
         cfg.autoWebtoonRatio, cfg.webtoonFitWidthPct, cfg.webtoonScrollStepPct,
         cfg.webtoonWheelStepPct, cfg.webtoonHoldSpeedPxPerSec, cfg.webtoonGapPx,
         cfg.wtSmoothScroll, cfg.wtSmoothScrollAccel, cfg.wtMaxSpeedPxPerSec,
@@ -559,7 +639,14 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         FormatKeybind(cfg.kbScaleFitWin).c_str(),
         FormatKeybind(cfg.kbImageProps).c_str(),
         FormatKeybind(cfg.kbCopyName).c_str(),
-        FormatKeybind(cfg.kbDeleteFile).c_str());
+        FormatKeybind(cfg.kbDeleteFile).c_str(),
+        FormatKeybind(cfg.kbRotateCW).c_str(),
+        cfg.padStickMaxSpeed, cfg.padStickAccel, cfg.padStickDeadzone, cfg.padStickXMode,
+        cfg.padDpadScrollPct, cfg.padDpadAccel, cfg.padDpadMaxSpeed,
+        cfg.padBtnA, cfg.padBtnB, cfg.padBtnX, cfg.padBtnY,
+        cfg.padBtnLB, cfg.padBtnRB, cfg.padBtnLT, cfg.padBtnRT,
+        cfg.padBtnStart, cfg.padBtnBack,
+        cfg.padDpadUp, cfg.padDpadDown, cfg.padDpadLeft, cfg.padDpadRight);
     if (n <= 0) return false;
 
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,

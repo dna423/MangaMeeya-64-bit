@@ -30,8 +30,9 @@ constexpr int kSrcCoreMaxPx = 3968;
 constexpr int kDstTileMaxPx = 4096;
 
 struct QuadCB {
-    float ndcRect[4]; // x0, y0, x1, y1
-    float uvRect[4];  // u0, v0, u1, v1
+    float ndcRect[4];    // x0, y0, x1, y1
+    float uvRect[4];     // u0, v0, u1, v1
+    float quadParams[4]; // x = quarter-turns CW (0..3)
 };
 
 struct ResampleCB {
@@ -204,6 +205,12 @@ struct RendererD3D11::Impl {
     ComPtr<IDWriteFactory> dwriteFactory;
     ComPtr<IDWriteTextFormat> osdFormat;
     int osdFormatFontPx = 0;
+    ComPtr<IDWriteTextLayout> cachedOsdLayout;
+    std::wstring cachedOsdText;
+    int cachedOsdFontPx = 0;
+    float cachedOsdMaxW = 0.0f;
+    float cachedOsdBoxW = 0.0f;
+    float cachedOsdBoxH = 0.0f;
     ComPtr<IDWriteTextFormat> thumbFormat;
     ComPtr<IDWriteTextFormat> badgeFormat;
     ComPtr<IDWriteInlineObject> thumbTrimSign;
@@ -837,7 +844,7 @@ struct RendererD3D11::Impl {
         return (fit != tileCache.end()) ? &fit->second : nullptr;
     }
 
-    void DrawQuad(ID3D11ShaderResourceView* srv, float x0, float y0, float x1, float y1, bool bilinear) {
+    void DrawQuad(ID3D11ShaderResourceView* srv, float x0, float y0, float x1, float y1, bool bilinear, int rotQuarters = 0) {
         if (vpW <= 0 || vpH <= 0) return;
         QuadCB cb{};
         // Pixel coords -> NDC (-1..1, Y flipped)
@@ -847,6 +854,7 @@ struct RendererD3D11::Impl {
         cb.ndcRect[3] = 1.0f - (y1 / (float)vpH) * 2.0f;
         cb.uvRect[0] = 0.0f; cb.uvRect[1] = 0.0f;
         cb.uvRect[2] = 1.0f; cb.uvRect[3] = 1.0f;
+        cb.quadParams[0] = (float)(rotQuarters & 3);
         UpdateCb(quadCb.Get(), &cb, sizeof(cb));
 
         ctx->IASetInputLayout(nullptr);
@@ -901,6 +909,7 @@ struct RendererD3D11::Impl {
         int clamped = std::clamp(px, 11, 36);
         if (!dwriteFactory || (osdFormat && osdFormatFontPx == clamped)) return;
         osdFormat.Reset();
+        cachedOsdLayout.Reset();
         if (SUCCEEDED(dwriteFactory->CreateTextFormat(
                 L"Yu Gothic UI", nullptr,
                 DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
@@ -915,17 +924,27 @@ struct RendererD3D11::Impl {
         if (!osdFormat) return;
         float padX = 12.0f, padY = 6.0f;
         float maxLayoutW = std::max(160.0f, (float)vpW - 44.0f);
-        ComPtr<IDWriteTextLayout> layout;
-        if (SUCCEEDED(dwriteFactory->CreateTextLayout(
-                text.c_str(), (UINT32)text.size(), osdFormat.Get(), maxLayoutW, 120.0f, &layout)) && layout) {
-            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            DWRITE_TEXT_METRICS tm{};
-            layout->GetMetrics(&tm);
-            float boxW = std::min(maxLayoutW + padX * 2.0f, std::max(60.0f, tm.widthIncludingTrailingWhitespace + padX * 2.0f));
-            float boxH = std::max(28.0f, tm.height + padY * 2.0f);
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 10.0f + boxW, 10.0f + boxH), 6.0f, 6.0f);
+        if (!cachedOsdLayout || cachedOsdText != text || cachedOsdFontPx != osdFormatFontPx ||
+            std::fabs(cachedOsdMaxW - maxLayoutW) > 1.0f) {
+            cachedOsdLayout.Reset();
+            cachedOsdText = text;
+            cachedOsdFontPx = osdFormatFontPx;
+            cachedOsdMaxW = maxLayoutW;
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(dwriteFactory->CreateTextLayout(
+                    text.c_str(), (UINT32)text.size(), osdFormat.Get(), maxLayoutW, 120.0f, &layout)) && layout) {
+                layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                DWRITE_TEXT_METRICS tm{};
+                layout->GetMetrics(&tm);
+                cachedOsdBoxW = std::min(maxLayoutW + padX * 2.0f, std::max(60.0f, tm.widthIncludingTrailingWhitespace + padX * 2.0f));
+                cachedOsdBoxH = std::max(28.0f, tm.height + padY * 2.0f);
+                cachedOsdLayout = layout;
+            }
+        }
+        if (cachedOsdLayout) {
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 10.0f + cachedOsdBoxW, 10.0f + cachedOsdBoxH), 6.0f, 6.0f);
             d2dRt->FillRoundedRectangle(rr, d2dBgBrush.Get());
-            d2dRt->DrawTextLayout(D2D1::Point2F(10.0f + padX, 10.0f + padY), layout.Get(), d2dFgBrush.Get(),
+            d2dRt->DrawTextLayout(D2D1::Point2F(10.0f + padX, 10.0f + padY), cachedOsdLayout.Get(), d2dFgBrush.Get(),
                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
         } else {
             float estW = std::min(maxLayoutW, (float)text.size() * 11.0f + padX * 2.0f);
@@ -1156,6 +1175,7 @@ struct RendererD3D11::Impl {
     struct PreparedDraw {
         ComPtr<ID3D11ShaderResourceView> srv;
         float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        int rotQuarters = 0;
     };
 
     void SampleBackBufferForDiag() {
@@ -1342,25 +1362,44 @@ bool RendererD3D11::RenderSinglePage(
     // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
     std::vector<Impl::PreparedDraw> draws;
     if (page.frame && !page.frame->bgra.empty() && dstW > 0 && dstH > 0) {
+        int rot = (int)(page.rotation & 3u);
+        bool odd = (rot == 1 || rot == 3);
+        int preW = odd ? dstH : dstW;
+        int preH = odd ? dstW : dstH;
         double drawX0 = (dstW < impl_->vpW) ? std::floor((impl_->vpW - dstW) * 0.5) : -std::floor(scrollX);
         double drawY0 = (dstH < impl_->vpH) ? std::floor((impl_->vpH - dstH) * 0.5) : -std::floor(scrollY);
 
-        auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, dstW, dstH);
+        auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, preW, preH);
         for (const auto& s : slices) {
-            float ty0 = (float)(drawY0 + s.dstY0);
-            float ty1 = ty0 + (float)s.dstH;
-            if (ty1 < 0.0f || ty0 > (float)impl_->vpH) continue;
+            float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+            if (rot == 0) {
+                tx0 = (float)drawX0; tx1 = (float)(drawX0 + dstW);
+                ty0 = (float)(drawY0 + s.dstY0); ty1 = ty0 + (float)s.dstH;
+            } else if (rot == 1) {
+                tx0 = (float)(drawX0 + dstW - (s.dstY0 + s.dstH));
+                tx1 = (float)(drawX0 + dstW - s.dstY0);
+                ty0 = (float)drawY0; ty1 = (float)(drawY0 + dstH);
+            } else if (rot == 2) {
+                tx0 = (float)drawX0; tx1 = (float)(drawX0 + dstW);
+                ty0 = (float)(drawY0 + dstH - (s.dstY0 + s.dstH));
+                ty1 = (float)(drawY0 + dstH - s.dstY0);
+            } else {
+                tx0 = (float)(drawX0 + s.dstY0);
+                tx1 = (float)(drawX0 + s.dstY0 + s.dstH);
+                ty0 = (float)drawY0; ty1 = (float)(drawY0 + dstH);
+            }
+            if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) continue;
 
-            CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, dstW, dstH, s, (int)slices.size(), settings);
+            CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
             if (!ct || !ct->srv) continue;
-            draws.push_back({ ct->srv, (float)drawX0, ty0, (float)(drawX0 + dstW), ty1 });
+            draws.push_back({ ct->srv, tx0, ty0, tx1, ty1, rot });
         }
     }
 
     // Phase B: Bind backBufferRtv + full viewport + clear, THEN draw cached quads.
     impl_->BeginBackBuffer(settings.bgColorRgb);
     for (const auto& d : draws) {
-        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom);
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom, d.rotQuarters);
     }
 
     impl_->DrawOsd(osdText, settings.osdFontSize);
@@ -1397,14 +1436,33 @@ bool RendererD3D11::RenderTwoPageSpread(
     std::vector<Impl::PreparedDraw> draws;
     auto collectOne = [&](const PageInput& pg, int dw, int dh, double px0, double py0) {
         if (!pg.frame || dw <= 0 || dh <= 0) return;
-        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, dw, dh);
+        int rot = (int)(pg.rotation & 3u);
+        bool odd = (rot == 1 || rot == 3);
+        int preW = odd ? dh : dw;
+        int preH = odd ? dw : dh;
+        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, preW, preH);
         for (const auto& s : slices) {
-            float ty0 = (float)(py0 + s.dstY0);
-            float ty1 = ty0 + (float)s.dstH;
-            if (ty1 < 0.0f || ty0 > (float)impl_->vpH) continue;
-            CachedTile* ct = impl_->GetOrBuildTile(pg, nullptr, nullptr, dw, dh, s, (int)slices.size(), settings);
+            float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+            if (rot == 0) {
+                tx0 = (float)px0; tx1 = (float)(px0 + dw);
+                ty0 = (float)(py0 + s.dstY0); ty1 = ty0 + (float)s.dstH;
+            } else if (rot == 1) {
+                tx0 = (float)(px0 + dw - (s.dstY0 + s.dstH));
+                tx1 = (float)(px0 + dw - s.dstY0);
+                ty0 = (float)py0; ty1 = (float)(py0 + dh);
+            } else if (rot == 2) {
+                tx0 = (float)px0; tx1 = (float)(px0 + dw);
+                ty0 = (float)(py0 + dh - (s.dstY0 + s.dstH));
+                ty1 = (float)(py0 + dh - s.dstY0);
+            } else {
+                tx0 = (float)(px0 + s.dstY0);
+                tx1 = (float)(px0 + s.dstY0 + s.dstH);
+                ty0 = (float)py0; ty1 = (float)(py0 + dh);
+            }
+            if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) continue;
+            CachedTile* ct = impl_->GetOrBuildTile(pg, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
             if (!ct || !ct->srv) continue;
-            draws.push_back({ ct->srv, (float)px0, ty0, (float)(px0 + dw), ty1 });
+            draws.push_back({ ct->srv, tx0, ty0, tx1, ty1, rot });
         }
     };
 
@@ -1420,7 +1478,7 @@ bool RendererD3D11::RenderTwoPageSpread(
 
     impl_->BeginBackBuffer(settings.bgColorRgb);
     for (const auto& d : draws) {
-        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom);
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom, d.rotQuarters);
     }
     impl_->DrawOsd(osdText, settings.osdFontSize);
     return impl_->PresentFrame(outDeviceLost);
@@ -1651,6 +1709,78 @@ bool RendererD3D11::ResampleToBgraForTest(
         }
         impl_->ctx->Unmap(staging.Get(), 0);
     }
+    return true;
+}
+
+bool RendererD3D11::RotateQuadToBgraForTest(
+    const DecodedFrame& src,
+    int rotQuarters,
+    std::vector<uint8_t>& outBgra,
+    int& outW,
+    int& outH,
+    std::string& errOut)
+{
+    if (!impl_->device) { errOut = "renderer not initialized"; return false; }
+    if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) { errOut = "invalid src"; return false; }
+    int rot = rotQuarters & 3;
+    bool odd = (rot == 1 || rot == 3);
+    outW = odd ? src.height : src.width;
+    outH = odd ? src.width : src.height;
+
+    ComPtr<ID3D11Texture2D> srcTex, dstTex, staging;
+    ComPtr<ID3D11ShaderResourceView> srcSrv, dstSrv;
+    ComPtr<ID3D11RenderTargetView> dstRtv;
+    if (!impl_->CreateTex2D(src.width, src.height, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE,
+                            src.bgra.data(), src.stride, srcTex, srcSrv)) {
+        errOut = "src tex failed";
+        return false;
+    }
+    if (!impl_->CreateTex2D(outW, outH, DXGI_FORMAT_B8G8R8A8_UNORM,
+                            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                            nullptr, 0, dstTex, dstSrv, &dstRtv)) {
+        errOut = "dst tex failed";
+        return false;
+    }
+
+    int oldW = impl_->vpW, oldH = impl_->vpH;
+    impl_->vpW = outW;
+    impl_->vpH = outH;
+    D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)outW, (float)outH, 0.0f, 1.0f };
+    impl_->ctx->RSSetViewports(1, &vp);
+    impl_->ctx->RSSetState(impl_->rsNoCull.Get());
+    impl_->ctx->OMSetBlendState(impl_->bsOpaque.Get(), nullptr, 0xFFFFFFFF);
+    impl_->ctx->OMSetRenderTargets(1, dstRtv.GetAddressOf(), nullptr);
+    impl_->DrawQuad(srcSrv.Get(), 0.0f, 0.0f, (float)outW, (float)outH, false, rot);
+    impl_->vpW = oldW;
+    impl_->vpH = oldH;
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = (UINT)outW;
+    sd.Height = (UINT)outH;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(impl_->device->CreateTexture2D(&sd, nullptr, &staging))) {
+        errOut = "staging tex failed";
+        return false;
+    }
+    impl_->ctx->CopyResource(staging.Get(), dstTex.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(impl_->ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) {
+        errOut = "Map failed";
+        return false;
+    }
+    size_t rowBytes = (size_t)outW * 4u;
+    outBgra.resize(rowBytes * (size_t)outH);
+    for (int y = 0; y < outH; y++) {
+        std::memcpy(outBgra.data() + (size_t)y * rowBytes,
+                    (const uint8_t*)m.pData + (size_t)y * (size_t)m.RowPitch,
+                    rowBytes);
+    }
+    impl_->ctx->Unmap(staging.Get(), 0);
     return true;
 }
 

@@ -2,7 +2,7 @@
 
 An unofficial, clean-room, **minimalist** **64-bit native C++20 + Direct3D 11** manga and webtoon reader for Windows 10/11 — inspired by classic **MangaMeeya**. Not affiliated with or endorsed by the original MangaMeeya author.
 
-> **Minimalist Version Notice:** This is intentionally a **bare-bones, stripped-down** reimplementation focused purely on fast reading, smooth scrolling, webtoons, and the thumbnail grid. It does **not** include classic MangaMeeya's extra features — no sidebars (FolderTree / BookList / BookRack / FileView), bookmarks/playlists, table of contents, AviSynth scripting, Susie `.spi` plugins, print engine, HTTP downloader, image editor/undo stack, or gamepad support. If you rely on those, stick with original MangaMeeya.
+> **Minimalist Version Notice:** This is intentionally a **bare-bones, stripped-down** reimplementation focused purely on fast reading, smooth scrolling, webtoons, and the thumbnail grid. It does **not** include classic MangaMeeya's extra features — no sidebars (FolderTree / BookList / BookRack / FileView), bookmarks/playlists, table of contents, AviSynth scripting, Susie `.spi` plugins, print engine, HTTP downloader, or image editor/undo stack. If you rely on those, stick with original MangaMeeya.
 
 > **AI-Assisted Development Disclaimer:** This project was built collaboratively with **Google Gemini** (architecture, C++20/D3D11/Win32 implementation, profiling, and testing) and directed/tested by a human user. Review the source before running or modifying if you prefer audited human-only code.
 
@@ -25,7 +25,9 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 - **GPU Linear-Light Lanczos-3 Scaling (`L`):** Precompiled DXBC shaders (zero runtime `d3dcompiler_47.dll` dependency), linear-light resampling to keep manga screentones accurate, 4-tap anti-ringing, box pre-reduction above `4×`, and real neighbor halo tiling for seamless webtoons.
 - **Two-Tier LRU Cache & Smart Eviction:** Tier-1 decoded `BGRA8` RAM cache + Tier-2 compressed bytes cache, single-pass batching for solid `.7z`/`.rar` archives, sibling edge preloading for seamless `Shift+Left` / `Shift+Right` archive hopping, folder-scoped eviction with a 15-container cap (keeping head/tail warm on older containers), flat off-screen thumbnail preload eviction (both Tier-1 and Tier-2), and `SQLite WAL` thumbnail store.
 - **Smooth Damped Scrolling & Jump/Scrub Bar:** Velocity-continuous damped scrolling with rate-matched arrow-key repeat pacing (zero 144 Hz sawtooth), independent thumbnail scroll speed, and an auto-hiding scrub/jump bar dockable to Bottom, Left, or Right (drag-to-scrub pages or `%` progress in Webtoon mode).
-- **Tabbed Settings & Editable Keybinds:** Organized into **General**, **Smooth Scroll**, **Webtoon**, **Memory**, and **Keybinds** tabs (all 22 shortcuts editable with live press-a-key capture and saved under `[Keybinds]` in `config.ini`).
+- **Non-Destructive Rotate (`R`) with Persistent Memory:** Zero-copy GPU UV rotation (`0° / 90° / 180° / 270° CW`, non-Webtoon) saved separately in `rotations.txt` by content **SHA-256** — survives clearing `thumbs.db`, renaming archives, or moving drives.
+- **Lazy XInput Gamepad Support:** Dynamically loads `xinput1_4.dll` (`xinput9_1_0.dll` fallback, zero static import) for Xbox / Steam Deck / XInput controllers. Scans empty slots only every `1.5 s` and uses `0%` CPU when disconnected or unfocused. Includes separate stick/D-Pad sensitivity & acceleration plus remappable buttons.
+- **Tabbed Settings, Editable Keybinds & Controller Tab:** Organized into **General**, **Smooth Scroll**, **Webtoon**, **Memory**, **Keybinds** (23 shortcuts with press-a-key capture), and **Controller** tabs.
 - **Fast Cold Launch (~230–260 ms to First Image):** Parallel Page 0 preload + split `D3D11CreateDevice` / `AttachWindow` init, lazy SQLite open on `ImageView` launches, and one-shot `Present(0, 0)` on Frame 1. Includes a permanent `--profile-startup` flag for benchmarking.
 - **Clean Windows Integration:**
   - Right-click Explorer context menu for **archives & folders** (`File → Register Explorer Context Menu`).
@@ -63,12 +65,28 @@ Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.0.0`)**](
 | Fullscreen | `F` / `F11` (or right-drag Up) |
 | Two-Page Spread (`RTL`/`LTR`) | `D` |
 | Webtoon Strip Mode | `W` |
+| Rotate 90° CW (saved per image hash; non-Webtoon) | `R` |
 | Original / Fit Width / Fit Window | `1` / `2` / `3` |
 | Toggle Linear-Light Lanczos-3 | `L` |
 | Image Properties | `I` |
 | Copy Archive/Folder Name | `Ctrl + C` |
 | Recycle Loose Image | `Del` |
 | Context Menu | `XButton1` / `XButton2` |
+
+### Gamepad Controls (XInput / Xbox / Steam Deck)
+
+All button mappings and stick/D-Pad speeds are customizable under **Options → Settings → Controller**. In Thumbnail View, the D-Pad always moves selection like arrow keys, `A` opens, `B` goes back, and `LT`/`RT` hop folders. *(On Steam Deck, use the right trackpad as mouse for menus.)*
+
+| Action (Image View Default) | Input |
+| --- | --- |
+| Next / Previous Page | `A` / `RB` / `D-Pad Right` / `Stick Right` — `LB` / `D-Pad Left` / `Stick Left` |
+| Prev / Next Archive or Folder | `LT` / `RT` |
+| Scroll Page / Strip | `D-Pad Up` / `D-Pad Down` or `Left Analog Stick` |
+| Back / Parent Folder Thumbnails | `B` |
+| Toggle Thumbnails | `Y` |
+| Toggle Webtoon Mode | `X` |
+| Fullscreen | `Start` |
+| Rotate 90° CW (non-Webtoon) | `Back` |
 
 ---
 

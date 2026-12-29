@@ -118,6 +118,7 @@ enum SettingsCtrlId : int {
     IDC_S_ANTIRING = 3009,
     IDC_S_SCRUB_EDGE = 3032,
     IDC_S_MULTI_INST = 3031,
+    IDC_S_GAMEPAD = 3034,
 
     // Smooth Scroll
     IDC_S_PROF_NORMAL = 3040,
@@ -152,6 +153,17 @@ enum SettingsCtrlId : int {
     IDC_S_KB_BTN_BASE = 3200,
     IDC_S_KB_CLR_BASE = 3250,
     IDC_S_KB_RESET = 3290,
+
+    // Controller
+    IDC_S_PAD_SPD = 3301,
+    IDC_S_PAD_ACCEL = 3302,
+    IDC_S_PAD_DZ = 3303,
+    IDC_S_PAD_XMODE = 3304,
+    IDC_S_PAD_DPAD_PCT = 3305,
+    IDC_S_PAD_DPAD_ACC = 3306,
+    IDC_S_PAD_DPAD_MAX = 3307,
+    IDC_S_PAD_RESET = 3308,
+    IDC_S_PAD_MAP_BASE = 3320,
 
     // Footer
     IDC_S_IMPORT = 3101,
@@ -188,9 +200,50 @@ constexpr KeybindFieldDesc kKeybindFields[] = {
     { L"Image properties",    &AppConfig::kbImageProps },
     { L"Copy archive name",   &AppConfig::kbCopyName },
     { L"Recycle loose image", &AppConfig::kbDeleteFile },
+    { L"Rotate 90\u00B0 CW",  &AppConfig::kbRotateCW },
 };
 constexpr int kKeybindCount = (int)(sizeof(kKeybindFields) / sizeof(kKeybindFields[0]));
-constexpr int kSettingsTabCount = 5;
+
+struct PadMapDesc {
+    const wchar_t* label;
+    int AppConfig::* member;
+};
+
+constexpr PadMapDesc kPadMapFields[] = {
+    { L"A",           &AppConfig::padBtnA },
+    { L"B",           &AppConfig::padBtnB },
+    { L"X",           &AppConfig::padBtnX },
+    { L"Y",           &AppConfig::padBtnY },
+    { L"LB",          &AppConfig::padBtnLB },
+    { L"RB",          &AppConfig::padBtnRB },
+    { L"LT",          &AppConfig::padBtnLT },
+    { L"RT",          &AppConfig::padBtnRT },
+    { L"Start",       &AppConfig::padBtnStart },
+    { L"Back",        &AppConfig::padBtnBack },
+    { L"D-Pad Up",    &AppConfig::padDpadUp },
+    { L"D-Pad Down",  &AppConfig::padDpadDown },
+    { L"D-Pad Left",  &AppConfig::padDpadLeft },
+    { L"D-Pad Right", &AppConfig::padDpadRight },
+};
+constexpr int kPadMapCount = (int)(sizeof(kPadMapFields) / sizeof(kPadMapFields[0]));
+
+constexpr const wchar_t* kPadActionNames[] = {
+    L"None",
+    L"Next Page",
+    L"Prev Page",
+    L"Scroll Down",
+    L"Scroll Up",
+    L"Next Zip/Folder",
+    L"Prev Zip/Folder",
+    L"Back / Parent Grid",
+    L"Toggle Thumbnails",
+    L"Toggle Webtoon",
+    L"Toggle Fullscreen",
+    L"Rotate 90\u00B0 CW",
+};
+constexpr int kPadActionCount = (int)(sizeof(kPadActionNames) / sizeof(kPadActionNames[0]));
+
+constexpr int kSettingsTabCount = 6;
 
 struct SettingsState {
     bool done = false;
@@ -339,6 +392,7 @@ void PopulateSettingsControls(HWND dlg, const AppConfig& c, bool webtoonProfile)
     SetDoubleText(dlg, IDC_S_ANTIRING, c.antiRinging, L"%.2f");
     SendDlgItemMessageW(dlg, IDC_S_SCRUB_EDGE, CB_SETCURSEL, (WPARAM)std::clamp(c.scrubBarEdge, 0, 3), 0);
     CheckDlgButton(dlg, IDC_S_MULTI_INST, c.allowMultiInstance ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_S_GAMEPAD, c.gamepadEnabled ? BST_CHECKED : BST_UNCHECKED);
 
     LoadScrollProfileControls(dlg, c, webtoonProfile);
 
@@ -356,6 +410,18 @@ void PopulateSettingsControls(HWND dlg, const AppConfig& c, bool webtoonProfile)
     SetIntText(dlg, IDC_S_VRAMMB, c.cacheVramMB);
 
     RefreshKeybindButtons(dlg, c, -1);
+
+    SetDoubleText(dlg, IDC_S_PAD_SPD, c.padStickMaxSpeed, L"%.0f");
+    SetDoubleText(dlg, IDC_S_PAD_ACCEL, c.padStickAccel, L"%.0f");
+    SetDoubleText(dlg, IDC_S_PAD_DZ, c.padStickDeadzone, L"%.2f");
+    SendDlgItemMessageW(dlg, IDC_S_PAD_XMODE, CB_SETCURSEL, (WPARAM)std::clamp(c.padStickXMode, 0, 1), 0);
+    SetIntText(dlg, IDC_S_PAD_DPAD_PCT, c.padDpadScrollPct);
+    SetDoubleText(dlg, IDC_S_PAD_DPAD_ACC, c.padDpadAccel, L"%.0f");
+    SetDoubleText(dlg, IDC_S_PAD_DPAD_MAX, c.padDpadMaxSpeed, L"%.0f");
+    for (int i = 0; i < kPadMapCount; i++) {
+        int val = std::clamp(c.*(kPadMapFields[i].member), 0, kPadActionCount - 1);
+        SendDlgItemMessageW(dlg, IDC_S_PAD_MAP_BASE + i, CB_SETCURSEL, (WPARAM)val, 0);
+    }
 }
 
 void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
@@ -373,6 +439,7 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
     int se = (int)SendDlgItemMessageW(dlg, IDC_S_SCRUB_EDGE, CB_GETCURSEL, 0, 0);
     if (se >= 0) c.scrubBarEdge = std::clamp(se, 0, 3);
     c.allowMultiInstance = IsDlgButtonChecked(dlg, IDC_S_MULTI_INST) == BST_CHECKED ? 1 : 0;
+    c.gamepadEnabled = IsDlgButtonChecked(dlg, IDC_S_GAMEPAD) == BST_CHECKED ? 1 : 0;
 
     SaveScrollProfileControls(dlg, c, webtoonProfile);
 
@@ -390,6 +457,19 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
     c.cacheDecodedMB = GetIntText(dlg, IDC_S_T1MB, c.cacheDecodedMB);
     c.cacheCompressedMB = GetIntText(dlg, IDC_S_T2MB, c.cacheCompressedMB);
     c.cacheVramMB = GetIntText(dlg, IDC_S_VRAMMB, c.cacheVramMB);
+
+    c.padStickMaxSpeed = GetDoubleText(dlg, IDC_S_PAD_SPD, c.padStickMaxSpeed);
+    c.padStickAccel = GetDoubleText(dlg, IDC_S_PAD_ACCEL, c.padStickAccel);
+    c.padStickDeadzone = GetDoubleText(dlg, IDC_S_PAD_DZ, c.padStickDeadzone);
+    int xm = (int)SendDlgItemMessageW(dlg, IDC_S_PAD_XMODE, CB_GETCURSEL, 0, 0);
+    if (xm >= 0) c.padStickXMode = std::clamp(xm, 0, 1);
+    c.padDpadScrollPct = GetIntText(dlg, IDC_S_PAD_DPAD_PCT, c.padDpadScrollPct);
+    c.padDpadAccel = GetDoubleText(dlg, IDC_S_PAD_DPAD_ACC, c.padDpadAccel);
+    c.padDpadMaxSpeed = GetDoubleText(dlg, IDC_S_PAD_DPAD_MAX, c.padDpadMaxSpeed);
+    for (int i = 0; i < kPadMapCount; i++) {
+        int sel = (int)SendDlgItemMessageW(dlg, IDC_S_PAD_MAP_BASE + i, CB_GETCURSEL, 0, 0);
+        if (sel >= 0 && sel < kPadActionCount) c.*(kPadMapFields[i].member) = sel;
+    }
 }
 
 void AddTooltipW(HWND tt, HWND dlg, HWND target, const wchar_t* text) {
@@ -513,6 +593,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         st->capturingKeyIdx = -1;
                         ResetDefaultKeybinds(st->working);
                         RefreshKeybindButtons(hwnd, st->working, -1);
+                        return 0;
+                    case IDC_S_PAD_RESET:
+                        ResetDefaultControllerBindings(st->working);
+                        SetDoubleText(hwnd, IDC_S_PAD_SPD, st->working.padStickMaxSpeed, L"%.0f");
+                        SetDoubleText(hwnd, IDC_S_PAD_ACCEL, st->working.padStickAccel, L"%.0f");
+                        SetDoubleText(hwnd, IDC_S_PAD_DZ, st->working.padStickDeadzone, L"%.2f");
+                        SendDlgItemMessageW(hwnd, IDC_S_PAD_XMODE, CB_SETCURSEL, (WPARAM)st->working.padStickXMode, 0);
+                        SetIntText(hwnd, IDC_S_PAD_DPAD_PCT, st->working.padDpadScrollPct);
+                        SetDoubleText(hwnd, IDC_S_PAD_DPAD_ACC, st->working.padDpadAccel, L"%.0f");
+                        SetDoubleText(hwnd, IDC_S_PAD_DPAD_MAX, st->working.padDpadMaxSpeed, L"%.0f");
+                        for (int i = 0; i < kPadMapCount; i++) {
+                            int val = std::clamp(st->working.*(kPadMapFields[i].member), 0, kPadActionCount - 1);
+                            SendDlgItemMessageW(hwnd, IDC_S_PAD_MAP_BASE + i, CB_SETCURSEL, (WPARAM)val, 0);
+                        }
                         return 0;
                     case IDC_S_PROF_NORMAL:
                         if (st->editingWebtoonProfile) {
@@ -682,7 +776,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         registered = true;
     }
 
-    int W = 680, H = 560;
+    int W = 680, H = 620;
     int X = 100, Y = 80;
     CenterOverOwner((HWND)hwndOwner, W, H, X, Y);
     HWND dlg = CreateWindowExW(
@@ -726,7 +820,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     st.tab = tab;
 
     const wchar_t* kTabNames[kSettingsTabCount] = {
-        L"General", L"Smooth Scroll", L"Webtoon", L"Memory", L"Keybinds"
+        L"General", L"Smooth Scroll", L"Webtoon", L"Memory", L"Keybinds", L"Controller"
     };
     for (int i = 0; i < kSettingsTabCount; i++) {
         TCITEMW tie{};
@@ -742,7 +836,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     int pw = (pageRc.right - pageRc.left) - 16;
 
     // --- Tab 0: General (Viewport & Display + Multiple Instances) ---
-    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport & Display", BS_GROUPBOX, px, py, pw, 360);
+    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport & Display", BS_GROUPBOX, px, py, pw, 396);
     int gx = px + 18, gy = py + 30;
     AddTabCtrl(st, 0, font, L"STATIC", L"Scale mode:", 0, gx, gy, 130, 20);
     HWND cbScale = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_SCALE);
@@ -932,8 +1026,8 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
 
     int colW = (pw - 18) / 2;
     for (int i = 0; i < kKeybindCount; i++) {
-        int col = i / 11;
-        int row = i % 11;
+        int col = i / 12;
+        int row = i % 12;
         int bx = px + 4 + col * (colW + 14);
         int by = py + 38 + row * 31;
         AddTabCtrl(st, 4, font, L"STATIC", kKeybindFields[i].label, 0, bx, by + 3, 146, 20);
@@ -942,6 +1036,56 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         AddTabCtrl(st, 4, font, L"BUTTON", L"x", BS_PUSHBUTTON | WS_TABSTOP,
                    bx + 268, by, 24, 24, IDC_S_KB_CLR_BASE + i);
     }
+
+    // --- Tab 5: Controller (XInput physics + remappable buttons) ---
+    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings & Sensitivity", BS_GROUPBOX, px, py, pw, 152);
+    int cx = px + 14, cy = py + 24;
+    AddTabCtrl(st, 5, font, L"BUTTON", L"Enable XInput Gamepad", BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, 220, 22, IDC_S_GAMEPAD);
+    AddTabHelpBadge(st, 5, bold, cx + 226, cy + 1,
+                    L"Dynamically loads xinput1_4.dll for Xbox / Steam Deck / XInput controllers. Uses 0% CPU when disconnected or unfocused.");
+    AddTabCtrl(st, 5, font, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
+               px + pw - 140, cy - 2, 126, 26, IDC_S_PAD_RESET);
+
+    cy += 32;
+    AddTabCtrl(st, 5, font, L"STATIC", L"Stick max speed (px/s):", 0, cx, cy + 2, 152, 20);
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 156, cy - 1, 76, 24, IDC_S_PAD_SPD);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Stick accel (px/s^2):", 0, cx + 260, cy + 2, 134, 20);
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 400, cy - 1, 86, 24, IDC_S_PAD_ACCEL);
+
+    cy += 32;
+    AddTabCtrl(st, 5, font, L"STATIC", L"Stick deadzone (0.05-0.55):", 0, cx, cy + 2, 168, 20);
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 172, cy - 1, 60, 24, IDC_S_PAD_DZ);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Left stick X:", 0, cx + 260, cy + 2, 96, 20);
+    HWND cbStickX = AddTabCtrl(st, 5, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, cx + 358, cy - 2, 174, 100, IDC_S_PAD_XMODE);
+    SendMessageW(cbStickX, CB_ADDSTRING, 0, (LPARAM)L"Prev / Next Page");
+    SendMessageW(cbStickX, CB_ADDSTRING, 0, (LPARAM)L"Pan Horizontal");
+
+    cy += 32;
+    AddTabCtrl(st, 5, font, L"STATIC", L"D-Pad step (%):", 0, cx, cy + 2, 112, 20);
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 114, cy - 1, 56, 24, IDC_S_PAD_DPAD_PCT);
+    AddTabCtrl(st, 5, font, L"STATIC", L"D-Pad accel:", 0, cx + 190, cy + 2, 92, 20);
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 284, cy - 1, 84, 24, IDC_S_PAD_DPAD_ACC);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Max:", 0, cx + 388, cy + 2, 38, 20);
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 428, cy - 1, 84, 24, IDC_S_PAD_DPAD_MAX);
+
+    int my0 = py + 162;
+    AddTabCtrl(st, 5, bold, L"BUTTON", L"Button Mapping (Image View)", BS_GROUPBOX, px, my0, pw, 250);
+    int pColW = (pw - 24) / 2;
+    for (int i = 0; i < kPadMapCount; i++) {
+        int col = i / 7;
+        int row = i % 7;
+        int bx = px + 14 + col * (pColW + 8);
+        int by = my0 + 26 + row * 31;
+        AddTabCtrl(st, 5, font, L"STATIC", kPadMapFields[i].label, 0, bx, by + 3, 92, 20);
+        HWND cb = AddTabCtrl(st, 5, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP,
+                             bx + 96, by - 1, 184, 220, IDC_S_PAD_MAP_BASE + i);
+        for (int a = 0; a < kPadActionCount; a++) {
+            SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)kPadActionNames[a]);
+        }
+    }
+    AddTabCtrl(st, 5, font, L"STATIC",
+               L"Thumbnails: D-Pad always moves selection like arrow keys; A opens, B goes back, LT/RT hops folders. (Steam Deck trackpad = mouse.)",
+               0, px + 6, my0 + 256, pw - 12, 32);
 
     // Bottom buttons (always visible outside tabs)
     AddCtrl(dlg, font, L"BUTTON", L"Import INI...", BS_PUSHBUTTON | WS_TABSTOP, 12, CH - 42, 110, 30, IDC_S_IMPORT);

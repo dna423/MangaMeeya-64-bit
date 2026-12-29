@@ -11,7 +11,8 @@ namespace mm {
 // 1. Default Store Path Helper (%LOCALAPPDATA%\MangaMeeyaX64\thumbs\thumbs.db or portable)
 std::wstring GetDefaultThumbDbPath(const std::wstring& exeDir, bool portable);
 
-// 2. Deterministic SHA-256 Cache Key (Windows native BCrypt, zero OpenSSL)
+// 2. Deterministic SHA-256 Helpers (Windows native BCrypt, zero OpenSSL)
+std::string ComputeSha256Hex(const uint8_t* data, size_t len);
 std::string ComputeThumbCacheKey(
     std::wstring_view normalizedFullPath,
     uint64_t fileSize,
