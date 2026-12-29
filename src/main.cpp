@@ -3188,9 +3188,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         mm::Log(mm::LogLevel::Info, "Gesture UP -> toggle fullscreen");
                         app->ToggleFullscreen();
                     } else {
-                        if (app->viewMode == AppViewMode::ImageView && !app->doc.isArchive && !app->doc.pages.empty()) {
-                            mm::Log(mm::LogLevel::Info, "Gesture DOWN -> current folder image thumbs");
+                        if (app->viewMode == AppViewMode::ImageView && !app->doc.pages.empty()) {
+                            mm::Log(mm::LogLevel::Info, "Gesture DOWN -> current archive/folder image thumbs (F5)");
                             app->EnterArchiveThumbs();
+                        } else if (app->viewMode == AppViewMode::ArchiveThumbs) {
+                            mm::Log(mm::LogLevel::Info, "Gesture DOWN -> toggle back to image view (F5)");
+                            app->HandleF5();
                         } else {
                             mm::Log(mm::LogLevel::Info, "Gesture DOWN -> back out to parent folder thumbs");
                             app->HandleBackspace();
