@@ -1,6 +1,8 @@
 # MangaMeeyaX64 (MangaMeeya 64-bit)
 
-An unofficial, clean-room **64-bit native C++20 + Direct3D 11** manga and webtoon reader for Windows 10/11 — inspired by classic **MangaMeeya**. Not affiliated with or endorsed by the original MangaMeeya author.
+An unofficial, clean-room, **minimalist** **64-bit native C++20 + Direct3D 11** manga and webtoon reader for Windows 10/11 — inspired by classic **MangaMeeya**. Not affiliated with or endorsed by the original MangaMeeya author.
+
+> **Minimalist Version Notice:** This is intentionally a **bare-bones, stripped-down** reimplementation focused purely on fast reading, smooth scrolling, webtoons, and the thumbnail grid. It does **not** include classic MangaMeeya's extra features — no sidebars (FolderTree / BookList / BookRack / FileView), bookmarks/playlists, table of contents, AviSynth scripting, Susie `.spi` plugins, print engine, HTTP downloader, image editor/undo stack, or gamepad support. If you rely on those, stick with original MangaMeeya.
 
 > **AI-Assisted Development Disclaimer:** This project was built collaboratively with **Google Gemini** (architecture, C++20/D3D11/Win32 implementation, profiling, and testing) and directed/tested by a human user. Review the source before running or modifying if you prefer audited human-only code.
 
@@ -21,7 +23,9 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
   - **Animated GIF** (`stb_image`)
   - **BMP / TIFF / JXR** (WIC fallback)
 - **GPU Linear-Light Lanczos-3 Scaling (`L`):** Precompiled DXBC shaders (zero runtime `d3dcompiler_47.dll` dependency), linear-light resampling to keep manga screentones accurate, 4-tap anti-ringing, box pre-reduction above `4×`, and real neighbor halo tiling for seamless webtoons.
-- **Two-Tier LRU Cache & Solid Archive Preloading:** Tier-1 decoded `BGRA8` RAM cache + Tier-2 compressed bytes cache, single-pass batching for solid `.7z`/`.rar` archives, sibling edge preloading for seamless `Shift+Left` / `Shift+Right` archive hopping, and `SQLite WAL` thumbnail store.
+- **Two-Tier LRU Cache & Smart Eviction:** Tier-1 decoded `BGRA8` RAM cache + Tier-2 compressed bytes cache, single-pass batching for solid `.7z`/`.rar` archives, sibling edge preloading for seamless `Shift+Left` / `Shift+Right` archive hopping, folder-scoped eviction with a 15-container cap (keeping head/tail warm on older containers), flat off-screen thumbnail preload eviction (both Tier-1 and Tier-2), and `SQLite WAL` thumbnail store.
+- **Smooth Damped Scrolling & Jump/Scrub Bar:** Velocity-continuous damped scrolling with rate-matched arrow-key repeat pacing (zero 144 Hz sawtooth), independent thumbnail scroll speed, and an auto-hiding scrub/jump bar dockable to Bottom, Left, or Right (drag-to-scrub pages or `%` progress in Webtoon mode).
+- **Tabbed Settings & Editable Keybinds:** Organized into **General**, **Smooth Scroll**, **Webtoon**, **Memory**, and **Keybinds** tabs (all 22 shortcuts editable with live press-a-key capture and saved under `[Keybinds]` in `config.ini`).
 - **Fast Cold Launch (~230–260 ms to First Image):** Parallel Page 0 preload + split `D3D11CreateDevice` / `AttachWindow` init, lazy SQLite open on `ImageView` launches, and one-shot `Present(0, 0)` on Frame 1. Includes a permanent `--profile-startup` flag for benchmarking.
 - **Clean Windows Integration:**
   - Right-click Explorer context menu for **archives & folders** (`File → Register Explorer Context Menu`).

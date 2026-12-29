@@ -21,12 +21,30 @@ namespace mm {
 namespace {
 
 std::wstring NormalizeKeyPath(std::wstring p) {
+    if (p.rfind(L"\\\\?\\", 0) == 0) p.erase(0, 4);
     while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
     for (wchar_t& c : p) {
         if (c == L'/') c = L'\\';
         if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
     }
     return p;
+}
+
+std::wstring ParentDirOfNormKey(const std::wstring& normPath) {
+    size_t sl = normPath.find_last_of(L'\\');
+    if (sl == std::wstring::npos) return {};
+    if (sl == 2 && normPath[1] == L':') return normPath.substr(0, 3);
+    return normPath.substr(0, sl);
+}
+
+bool IsSameOrAncestorNormFolder(const std::wstring& candFolderNorm, const std::wstring& activeFolderNorm) {
+    if (candFolderNorm.empty() || activeFolderNorm.empty()) return false;
+    if (candFolderNorm == activeFolderNorm) return true;
+    // Keep non-root ancestor folders (e.g. Folder A when entering Folder A\Folder 1), never pin drive root C:\.
+    return candFolderNorm.size() > 3 &&
+           activeFolderNorm.size() > candFolderNorm.size() &&
+           activeFolderNorm.compare(0, candFolderNorm.size(), candFolderNorm) == 0 &&
+           activeFolderNorm[candFolderNorm.size()] == L'\\';
 }
 
 bool IsDirectoryFastW(const std::wstring& path) {
@@ -136,6 +154,7 @@ struct CachePool::Impl {
         bool isArchive = false;
         bool fromEnd = false;
         int count = 3;
+        int tier1MaxPages = -1;
         bool decodeToTier1 = true;
         bool speculative = false;
 
@@ -160,9 +179,20 @@ struct CachePool::Impl {
 
     uint64_t nextPageId = 1;
     uint64_t nextSeq = 1;
+    uint32_t nextFolderId = 1;
+    std::unordered_map<std::wstring, uint32_t> folderIdMap;
+    std::unordered_map<uint64_t, uint32_t> pageIdToFolderId;
+    std::unordered_map<uint64_t, std::wstring> pageIdToNormPath;
     std::unordered_map<std::wstring, uint64_t> pageIdMap;
     std::unordered_map<std::wstring, CachedArchiveMeta> archiveMetaCache;
     std::wstring lastWarmedParentDir;
+
+    struct RecentContainer {
+        std::wstring normPath;
+        std::vector<uint64_t> orderedPageIds;
+        bool middleTrimmed = false;
+    };
+    std::list<RecentContainer> recentContainers; // front = MRU (active), pos 1 = prev, 2..cap-1 = head+tail only
 
     // Tier-1 Decoded BGRA8 LRU (front = MRU, back = LRU)
     std::list<Tier1Entry> tier1List;
@@ -178,6 +208,34 @@ struct CachePool::Impl {
     std::vector<Job> queue;
     std::unordered_set<uint64_t> inFlightPages;
     std::unordered_set<std::wstring> inFlightSolidArchives;
+    bool thumbKeepFilterActive = false;
+    std::unordered_set<std::wstring> activeThumbKeepT1;
+    std::unordered_set<std::wstring> activeThumbKeepT2;
+
+    bool IsAllowedThumbPreloadLocked(const std::wstring& containerPath, bool isTier1) const {
+        if (!thumbKeepFilterActive) return true;
+        std::wstring norm = NormalizeKeyPath(containerPath);
+        if (norm.empty()) return false;
+        const auto& setRef = isTier1 ? activeThumbKeepT1 : activeThumbKeepT2;
+        if (setRef.count(norm) != 0) return true;
+        size_t pos = 0;
+        for (const auto& rc : recentContainers) {
+            if (pos >= 2) break;
+            if (rc.normPath == norm) return true;
+            pos++;
+        }
+        return false;
+    }
+
+    bool IsPageInKeepSetLocked(uint64_t pageId, const std::unordered_set<std::wstring>& keepNorms) const {
+        auto npIt = pageIdToNormPath.find(pageId);
+        if (npIt == pageIdToNormPath.end()) return false;
+        if (keepNorms.count(npIt->second) != 0 ||
+            keepNorms.count(ParentDirOfNormKey(npIt->second)) != 0) {
+            return true;
+        }
+        return false;
+    }
 
     // Stats
     uint64_t tier1Hits = 0;
@@ -203,6 +261,14 @@ struct CachePool::Impl {
         return imageGen.load(std::memory_order_acquire);
     }
 
+    uint32_t GetOrAssignFolderIdLocked(const std::wstring& normFolder) {
+        auto it = folderIdMap.find(normFolder);
+        if (it != folderIdMap.end()) return it->second;
+        uint32_t id = nextFolderId++;
+        folderIdMap.emplace(normFolder, id);
+        return id;
+    }
+
     uint64_t GetOrAssignPageIdLocked(
         const std::wstring& containerPath,
         uint64_t fileSize,
@@ -210,7 +276,8 @@ struct CachePool::Impl {
         bool isArchive,
         uint32_t rawOrPageIndex)
     {
-        std::wstring key = NormalizeKeyPath(containerPath);
+        std::wstring normPath = NormalizeKeyPath(containerPath);
+        std::wstring key = normPath;
         key.push_back(L'|');
         key += std::to_wstring(fileSize);
         key.push_back(L'|');
@@ -223,6 +290,9 @@ struct CachePool::Impl {
         auto it = pageIdMap.find(key);
         if (it != pageIdMap.end()) return it->second;
         uint64_t id = nextPageId++;
+        uint32_t fid = GetOrAssignFolderIdLocked(ParentDirOfNormKey(normPath));
+        pageIdToFolderId[id] = fid;
+        pageIdToNormPath[id] = normPath;
         pageIdMap.emplace(std::move(key), id);
         return id;
     }
@@ -380,7 +450,10 @@ struct CachePool::Impl {
         auto frame = std::make_shared<DecodedFrame>(std::move(img.frames[0]));
         {
             std::lock_guard<std::mutex> lock(mtx);
-            PutTier1Locked(req.pageId, frame);
+            if (req.category != CacheJobCategory::ThumbPreload ||
+                IsAllowedThumbPreloadLocked(req.containerPath, true)) {
+                PutTier1Locked(req.pageId, frame);
+            }
             jobsCompleted++;
         }
         if (deliverCallback && onPageReady && req.category == CacheJobCategory::ImagePage) {
@@ -446,7 +519,10 @@ struct CachePool::Impl {
             auto sp = std::make_shared<std::vector<uint8_t>>(bytes);
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                PutTier2Locked(req.pageId, sp);
+                if (req.category != CacheJobCategory::ThumbPreload ||
+                    IsAllowedThumbPreloadLocked(req.containerPath, false)) {
+                    PutTier2Locked(req.pageId, sp);
+                }
             }
             if (req.decodeToTier1 && !skipTier1DueToSpec) {
                 DecodeAndPublish(req, job.jobGen, bytes, true);
@@ -520,7 +596,9 @@ struct CachePool::Impl {
                         {
                             std::lock_guard<std::mutex> lock(mtx);
                             auto it = rawToPageId.find(extractedRawIdx);
-                            if (it != rawToPageId.end()) {
+                            if (it != rawToPageId.end() &&
+                                (req.category != CacheJobCategory::ThumbPreload ||
+                                 IsAllowedThumbPreloadLocked(req.containerPath, false))) {
                                 PutTier2Locked(it->second, sp);
                             }
                         }
@@ -590,7 +668,10 @@ struct CachePool::Impl {
         auto sp = std::make_shared<std::vector<uint8_t>>(bytes);
         {
             std::lock_guard<std::mutex> lock(mtx);
-            PutTier2Locked(req.pageId, std::move(sp));
+            if (req.category != CacheJobCategory::ThumbPreload ||
+                IsAllowedThumbPreloadLocked(req.containerPath, false)) {
+                PutTier2Locked(req.pageId, std::move(sp));
+            }
         }
         if (req.decodeToTier1 && !skipTier1DueToSpec) {
             DecodeAndPublish(req, job.jobGen, bytes, true);
@@ -609,8 +690,9 @@ struct CachePool::Impl {
             for (int i = 0; i < n; i++) {
                 const auto& e = meta->entries[i];
                 uint64_t pid = GetOrAssignPageIdLocked(job.containerPath, meta->key.fileSize, meta->key.lastWriteUtc, true, e.rawIndex);
-                if (job.decodeToTier1 && tier1Map.count(pid) != 0) continue;
-                if (!job.decodeToTier1 && (tier1Map.count(pid) != 0 || tier2Map.count(pid) != 0)) continue;
+                bool wantT1 = job.decodeToTier1 && (job.tier1MaxPages < 0 || i < job.tier1MaxPages);
+                if (wantT1 && tier1Map.count(pid) != 0) continue;
+                if (!wantT1 && (tier1Map.count(pid) != 0 || tier2Map.count(pid) != 0)) continue;
                 Job pj;
                 pj.kind = InternalKind::Page;
                 pj.category = job.category;
@@ -625,7 +707,7 @@ struct CachePool::Impl {
                 pj.req.containerMtime = meta->key.lastWriteUtc;
                 pj.req.rawIndex = e.rawIndex;
                 pj.req.priority = pj.priority;
-                pj.req.decodeToTier1 = job.decodeToTier1;
+                pj.req.decodeToTier1 = wantT1;
                 pj.req.speculative = job.speculative;
                 pj.req.category = job.category;
                 PushOrPromoteJobLocked(std::move(pj));
@@ -644,8 +726,9 @@ struct CachePool::Impl {
             if (job.jobGen != CurrentGenFor(job.category)) return;
             for (int i = 0; i < n; i++) {
                 uint64_t pid = GetOrAssignPageIdLocked(files[i], metas[i].first, metas[i].second, false, 0);
-                if (job.decodeToTier1 && tier1Map.count(pid) != 0) continue;
-                if (!job.decodeToTier1 && (tier1Map.count(pid) != 0 || tier2Map.count(pid) != 0)) continue;
+                bool wantT1 = job.decodeToTier1 && (job.tier1MaxPages < 0 || i < job.tier1MaxPages);
+                if (wantT1 && tier1Map.count(pid) != 0) continue;
+                if (!wantT1 && (tier1Map.count(pid) != 0 || tier2Map.count(pid) != 0)) continue;
                 Job pj;
                 pj.kind = InternalKind::Page;
                 pj.category = job.category;
@@ -658,7 +741,7 @@ struct CachePool::Impl {
                 pj.req.containerPath = job.containerPath;
                 pj.req.looseFilePath = files[i];
                 pj.req.priority = pj.priority;
-                pj.req.decodeToTier1 = job.decodeToTier1;
+                pj.req.decodeToTier1 = wantT1;
                 pj.req.speculative = job.speculative;
                 pj.req.category = job.category;
                 PushOrPromoteJobLocked(std::move(pj));
@@ -963,6 +1046,9 @@ uint64_t CachePool::BumpThumbPreloadGen(const std::wstring& keepContainerPath) {
     std::wstring keepNorm = keepContainerPath.empty() ? L"" : NormalizeKeyPath(keepContainerPath);
     uint64_t g = impl_->thumbPreloadGen.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->thumbKeepFilterActive = false;
+    impl_->activeThumbKeepT1.clear();
+    impl_->activeThumbKeepT2.clear();
     impl_->queue.erase(
         std::remove_if(impl_->queue.begin(), impl_->queue.end(), [&](Impl::Job& j) {
             if (j.category != CacheJobCategory::ThumbPreload) return false;
@@ -1023,7 +1109,8 @@ void CachePool::EnqueueContainerHeadPages(
     int maxPages,
     int basePriority,
     bool decodeToTier1,
-    bool speculative)
+    bool speculative,
+    int tier1MaxPages)
 {
     if (maxPages <= 0 || containerPath.empty()) return;
     std::lock_guard<std::mutex> lock(impl_->mtx);
@@ -1035,6 +1122,7 @@ void CachePool::EnqueueContainerHeadPages(
     j.containerPath = containerPath;
     j.isArchive = isArchive;
     j.count = maxPages;
+    j.tier1MaxPages = tier1MaxPages;
     j.decodeToTier1 = decodeToTier1;
     j.speculative = speculative;
     j.seq = impl_->nextSeq++;
@@ -1099,6 +1187,312 @@ void CachePool::ClearAllCaches() {
     impl_->tier2UsedBytes = 0;
     impl_->archiveMetaCache.clear();
     impl_->lastWarmedParentDir.clear();
+    impl_->pageIdMap.clear();
+    impl_->pageIdToFolderId.clear();
+    impl_->pageIdToNormPath.clear();
+    impl_->folderIdMap.clear();
+    impl_->recentContainers.clear();
+    impl_->thumbKeepFilterActive = false;
+    impl_->activeThumbKeepT1.clear();
+    impl_->activeThumbKeepT2.clear();
+}
+
+void CachePool::EvictOutsideFolder(const std::wstring& keepFolderPath) {
+    std::wstring keepNorm = NormalizeKeyPath(keepFolderPath);
+    if (keepNorm.empty()) return;
+    uint64_t t1Dropped = 0, t2Dropped = 0;
+    size_t t1BytesDropped = 0, t2BytesDropped = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx);
+        std::unordered_set<uint32_t> keepFids;
+        for (const auto& [fnorm, fid] : impl_->folderIdMap) {
+            if (IsSameOrAncestorNormFolder(fnorm, keepNorm)) keepFids.insert(fid);
+        }
+
+        auto belongsToKeep = [&](uint64_t pageId) -> bool {
+            if (keepFids.empty()) return false;
+            auto pf = impl_->pageIdToFolderId.find(pageId);
+            return pf != impl_->pageIdToFolderId.end() && keepFids.count(pf->second) != 0;
+        };
+
+        for (auto it = impl_->tier1List.begin(); it != impl_->tier1List.end(); ) {
+            if (!belongsToKeep(it->pageId)) {
+                t1BytesDropped += it->bytes;
+                impl_->tier1UsedBytes -= it->bytes;
+                impl_->tier1Map.erase(it->pageId);
+                it = impl_->tier1List.erase(it);
+                impl_->tier1Evictions++;
+                t1Dropped++;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = impl_->tier2List.begin(); it != impl_->tier2List.end(); ) {
+            if (!belongsToKeep(it->pageId)) {
+                t2BytesDropped += it->size;
+                impl_->tier2UsedBytes -= it->size;
+                impl_->tier2Map.erase(it->pageId);
+                it = impl_->tier2List.erase(it);
+                impl_->tier2Evictions++;
+                t2Dropped++;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = impl_->archiveMetaCache.begin(); it != impl_->archiveMetaCache.end(); ) {
+            if (!IsSameOrAncestorNormFolder(ParentDirOfNormKey(it->first), keepNorm)) {
+                it = impl_->archiveMetaCache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // Drop evicted containers from recentContainers so stale entries don't consume slots of the 15-zip cap
+        for (auto it = impl_->recentContainers.begin(); it != impl_->recentContainers.end(); ) {
+            if (!IsSameOrAncestorNormFolder(ParentDirOfNormKey(it->normPath), keepNorm)) {
+                it = impl_->recentContainers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // Cancel stale off-folder speculative preloads and parent thumbnail warming
+        impl_->queue.erase(
+            std::remove_if(impl_->queue.begin(), impl_->queue.end(), [&](const Impl::Job& j) {
+                if (j.category == CacheJobCategory::ParentThumbWarm) {
+                    std::wstring p = (j.kind == Impl::InternalKind::ParentList)
+                        ? NormalizeKeyPath(j.containerPath)
+                        : ParentDirOfNormKey(NormalizeKeyPath(j.thumbItem.path));
+                    return !IsSameOrAncestorNormFolder(p, keepNorm);
+                }
+                if (j.category == CacheJobCategory::ThumbPreload) {
+                    std::wstring jpath = (j.kind == Impl::InternalKind::Page) ? j.req.containerPath : j.containerPath;
+                    return !IsSameOrAncestorNormFolder(ParentDirOfNormKey(NormalizeKeyPath(jpath)), keepNorm);
+                }
+                return false;
+            }),
+            impl_->queue.end());
+        if (!impl_->lastWarmedParentDir.empty() && !IsSameOrAncestorNormFolder(impl_->lastWarmedParentDir, keepNorm)) {
+            impl_->lastWarmedParentDir.clear();
+        }
+        // Prune evicted IDs out of pageIdMap / pageIdToFolderId when not cached or in-flight
+        for (auto it = impl_->pageIdMap.begin(); it != impl_->pageIdMap.end(); ) {
+            uint64_t pid = it->second;
+            if (!belongsToKeep(pid) &&
+                impl_->tier1Map.count(pid) == 0 &&
+                impl_->tier2Map.count(pid) == 0 &&
+                impl_->inFlightPages.count(pid) == 0) {
+                impl_->pageIdToFolderId.erase(pid);
+                impl_->pageIdToNormPath.erase(pid);
+                it = impl_->pageIdMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = impl_->folderIdMap.begin(); it != impl_->folderIdMap.end(); ) {
+            if (!IsSameOrAncestorNormFolder(it->first, keepNorm)) {
+                bool anyRef = false;
+                for (const auto& [pid, fid] : impl_->pageIdToFolderId) {
+                    if (fid == it->second) { anyRef = true; break; }
+                }
+                if (!anyRef) { it = impl_->folderIdMap.erase(it); continue; }
+            }
+            ++it;
+        }
+    }
+    if (t1Dropped > 0 || t2Dropped > 0) {
+        LogFmt(LogLevel::Info,
+               "EvictOutsideFolder('%s'): dropped t1=%llu (%.1fMB) t2=%llu (%.1fMB)",
+               WideToUtf8(keepNorm).c_str(),
+               (unsigned long long)t1Dropped, t1BytesDropped / (1024.0 * 1024.0),
+               (unsigned long long)t2Dropped, t2BytesDropped / (1024.0 * 1024.0));
+    }
+}
+
+std::vector<uint64_t> CachePool::OnContainerActivated(
+    const std::wstring& containerPath,
+    const std::vector<uint64_t>& orderedPageIds,
+    size_t maxRetainedContainers)
+{
+    std::vector<uint64_t> evictedPageIds;
+    std::wstring normC = NormalizeKeyPath(containerPath);
+    if (normC.empty()) return evictedPageIds;
+
+    uint64_t t1Dropped = 0, t2Dropped = 0;
+    size_t t1BytesDropped = 0, t2BytesDropped = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx);
+        impl_->thumbKeepFilterActive = false;
+        impl_->activeThumbKeepT1.clear();
+        impl_->activeThumbKeepT2.clear();
+        // Move active container to MRU front and refresh its sorted page list (never trimmed!).
+        auto found = impl_->recentContainers.end();
+        for (auto it = impl_->recentContainers.begin(); it != impl_->recentContainers.end(); ++it) {
+            if (it->normPath == normC) { found = it; break; }
+        }
+        if (found != impl_->recentContainers.end()) {
+            found->orderedPageIds = orderedPageIds;
+            found->middleTrimmed = false;
+            impl_->recentContainers.splice(impl_->recentContainers.begin(), impl_->recentContainers, found);
+        } else {
+            impl_->recentContainers.push_front({ normC, orderedPageIds, false });
+        }
+
+        auto dropPage = [&](uint64_t pid) {
+            bool dropped = false;
+            auto t1It = impl_->tier1Map.find(pid);
+            if (t1It != impl_->tier1Map.end()) {
+                t1BytesDropped += t1It->second->bytes;
+                impl_->tier1UsedBytes -= t1It->second->bytes;
+                impl_->tier1List.erase(t1It->second);
+                impl_->tier1Map.erase(t1It);
+                impl_->tier1Evictions++;
+                t1Dropped++;
+                dropped = true;
+            }
+            auto t2It = impl_->tier2Map.find(pid);
+            if (t2It != impl_->tier2Map.end()) {
+                t2BytesDropped += t2It->second->size;
+                impl_->tier2UsedBytes -= t2It->second->size;
+                impl_->tier2List.erase(t2It->second);
+                impl_->tier2Map.erase(t2It);
+                impl_->tier2Evictions++;
+                t2Dropped++;
+                dropped = true;
+            }
+            if (dropped) evictedPageIds.push_back(pid);
+        };
+
+        // Keep pos 0 (current) & pos 1 (previous) full.
+        // For pos 2 .. maxRetainedContainers-1: trim middle pages, keeping head(0, 1) + tail(last).
+        // For pos >= maxRetainedContainers: evict all pages and drop container entry.
+        size_t pos = 0;
+        for (auto it = impl_->recentContainers.begin(); it != impl_->recentContainers.end(); ++pos) {
+            if (pos >= 2 && pos < maxRetainedContainers) {
+                if (!it->middleTrimmed && it->orderedPageIds.size() > 3) {
+                    size_t n = it->orderedPageIds.size();
+                    for (size_t i = 2; i + 1 < n; i++) {
+                        dropPage(it->orderedPageIds[i]);
+                    }
+                    it->middleTrimmed = true;
+                }
+                ++it;
+            } else if (pos >= maxRetainedContainers) {
+                for (uint64_t pid : it->orderedPageIds) {
+                    dropPage(pid);
+                }
+                it = impl_->recentContainers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (t1Dropped > 0 || t2Dropped > 0) {
+        LogFmt(LogLevel::Info,
+               "TrimContainers('%s', cap=%zu): dropped t1=%llu (%.1fMB) t2=%llu (%.1fMB)",
+               WideToUtf8(normC).c_str(), maxRetainedContainers,
+               (unsigned long long)t1Dropped, t1BytesDropped / (1024.0 * 1024.0),
+               (unsigned long long)t2Dropped, t2BytesDropped / (1024.0 * 1024.0));
+    }
+    return evictedPageIds;
+}
+
+void CachePool::TrimThumbPreloads(
+    const std::vector<std::wstring>& keepT1Paths,
+    const std::vector<std::wstring>& keepT2Paths)
+{
+    std::unordered_set<std::wstring> keepT1;
+    std::unordered_set<std::wstring> keepT2;
+    keepT1.reserve(keepT1Paths.size() + 4);
+    keepT2.reserve(keepT2Paths.size() + keepT1Paths.size() + 4);
+    for (const auto& p : keepT1Paths) {
+        if (!p.empty()) {
+            std::wstring n = NormalizeKeyPath(p);
+            keepT1.insert(n);
+            keepT2.insert(std::move(n));
+        }
+    }
+    for (const auto& p : keepT2Paths) {
+        if (!p.empty()) keepT2.insert(NormalizeKeyPath(p));
+    }
+
+    uint64_t t1Dropped = 0, t2Dropped = 0, jobsDropped = 0;
+    size_t t1BytesDropped = 0, t2BytesDropped = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx);
+        impl_->thumbKeepFilterActive = true;
+        impl_->activeThumbKeepT1 = keepT1;
+        impl_->activeThumbKeepT2 = keepT2;
+
+        // Never evict the currently active or most recently left ImageView container (pos 0..1)
+        size_t pos = 0;
+        for (const auto& rc : impl_->recentContainers) {
+            if (pos >= 2) break;
+            keepT1.insert(rc.normPath);
+            keepT2.insert(rc.normPath);
+            pos++;
+        }
+
+        for (auto it = impl_->tier1List.begin(); it != impl_->tier1List.end(); ) {
+            if (!impl_->IsPageInKeepSetLocked(it->pageId, keepT1)) {
+                t1BytesDropped += it->bytes;
+                impl_->tier1UsedBytes -= it->bytes;
+                impl_->tier1Map.erase(it->pageId);
+                it = impl_->tier1List.erase(it);
+                impl_->tier1Evictions++;
+                t1Dropped++;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = impl_->tier2List.begin(); it != impl_->tier2List.end(); ) {
+            if (!impl_->IsPageInKeepSetLocked(it->pageId, keepT2)) {
+                t2BytesDropped += it->size;
+                impl_->tier2UsedBytes -= it->size;
+                impl_->tier2Map.erase(it->pageId);
+                it = impl_->tier2List.erase(it);
+                impl_->tier2Evictions++;
+                t2Dropped++;
+            } else {
+                ++it;
+            }
+        }
+        // Drop queued off-screen ThumbPreload jobs; downgrade keepT2-only jobs from T1 decode to T2 bytes.
+        impl_->queue.erase(
+            std::remove_if(impl_->queue.begin(), impl_->queue.end(), [&](Impl::Job& j) {
+                if (j.category != CacheJobCategory::ThumbPreload) return false;
+                std::wstring jpath = (j.kind == Impl::InternalKind::Page) ? j.req.containerPath : j.containerPath;
+                std::wstring norm = NormalizeKeyPath(jpath);
+                if (keepT2.count(norm) == 0) {
+                    jobsDropped++;
+                    return true;
+                }
+                if (keepT1.count(norm) == 0) {
+                    if (j.kind == Impl::InternalKind::Page) j.req.decodeToTier1 = false;
+                    else j.decodeToTier1 = false;
+                }
+                return false;
+            }),
+            impl_->queue.end());
+    }
+    if (t1Dropped > 0 || t2Dropped > 0 || jobsDropped > 0) {
+        LogFmt(LogLevel::Info,
+               "TrimThumbPreloads(k1=%zu,k2=%zu): t1=%llu (%.1fMB) t2=%llu (%.1fMB) qdrop=%llu",
+               keepT1.size(), keepT2.size(),
+               (unsigned long long)t1Dropped, t1BytesDropped / (1024.0 * 1024.0),
+               (unsigned long long)t2Dropped, t2BytesDropped / (1024.0 * 1024.0),
+               (unsigned long long)jobsDropped);
+    }
+}
+
+void CachePool::TrimThumbPreloadTier1(const std::vector<std::wstring>& keepContainerPaths) {
+    // Legacy wrapper: preserves Tier-2 untouched when only Tier-1 trimming is requested.
+    std::vector<std::wstring> keepT2 = keepContainerPaths;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mtx);
+        for (const auto& [pid, np] : impl_->pageIdToNormPath) {
+            if (impl_->tier2Map.count(pid) != 0) keepT2.push_back(np);
+        }
+    }
+    TrimThumbPreloads(keepContainerPaths, keepT2);
 }
 
 CachePoolStats CachePool::GetStats() const {

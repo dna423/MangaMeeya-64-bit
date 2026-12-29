@@ -5,6 +5,19 @@
 
 namespace mm {
 
+// Keybind encoding: bits 0..15 = Win32 VK_* (0 = unbound), bits 16..18 = modifiers
+constexpr uint32_t kKeyModCtrl  = 0x00010000u;
+constexpr uint32_t kKeyModShift = 0x00020000u;
+constexpr uint32_t kKeyModAlt   = 0x00040000u;
+constexpr uint32_t kKeyVkMask   = 0x0000FFFFu;
+
+constexpr uint32_t MakeKeybind(uint32_t vk, bool ctrl = false, bool shift = false, bool alt = false) {
+    return (vk & kKeyVkMask) |
+           (ctrl ? kKeyModCtrl : 0u) |
+           (shift ? kKeyModShift : 0u) |
+           (alt ? kKeyModAlt : 0u);
+}
+
 // 1. Application Configuration (defaults mirror MangaMeeya.ini + v2.1 Webtoon/Scroll profile)
 struct AppConfig {
     // Viewport & Display
@@ -19,6 +32,7 @@ struct AppConfig {
     int startFullscreen = 0;              // 0 = Windowed on launch, 1 = Fullscreen
     int showOsd = 1;                      // 1 = Show readable top-left info banner in ImageView
     int osdFontSize = 18;                 // Bold DirectWrite OSD banner font size (px)
+    int scrubBarEdge = 1;                 // 0 = Off, 1 = Bottom, 2 = Left, 3 = Right
     int twoPageMode = 0;                  // 0 = Single page, 1 = Two-page spread
     int twoPageRtl = 1;                   // 1 = Manga RTL (right=first, left=second), 0 = LTR
     int twoPageCoverSingle = 1;           // 1 = Display page 0 (cover) alone before pairing 1-2, 3-4
@@ -71,6 +85,7 @@ struct AppConfig {
     int thumbWidth = 380;
     int thumbHeight = 380;
     int thumbNameMode = 2;
+    int thumbScrollSpeedPct = 12;         // Wheel step % viewport (half of legacy 25%) + scales thumb scroller speed
 
     // Pre-Cache & Memory Budgets
     int prepageForward = 3;
@@ -87,9 +102,40 @@ struct AppConfig {
     // Storage & Diagnostics
     int portableCache = 0;
     int debugLog = 0;
+
+    // Configurable Keybinds (defaults match current hardcoded layout)
+    uint32_t kbNextPage      = MakeKeybind(0x27);             // Right
+    uint32_t kbPrevPage      = MakeKeybind(0x25);             // Left
+    uint32_t kbScrollDown    = MakeKeybind(0x28);             // Down
+    uint32_t kbScrollUp      = MakeKeybind(0x26);             // Up
+    uint32_t kbNextContainer = MakeKeybind(0x27, false, true);// Shift+Right
+    uint32_t kbPrevContainer = MakeKeybind(0x25, false, true);// Shift+Left
+    uint32_t kbPageJumpFwd   = MakeKeybind(0x22);             // PgDn
+    uint32_t kbPageJumpBack  = MakeKeybind(0x21);             // PgUp
+    uint32_t kbFirstPage     = MakeKeybind(0x24);             // Home
+    uint32_t kbLastPage      = MakeKeybind(0x23);             // End
+    uint32_t kbDrillUp       = MakeKeybind(0x08);             // Back
+    uint32_t kbToggleThumbs  = MakeKeybind(0x74);             // F5
+    uint32_t kbFullscreen    = MakeKeybind('F');              // F
+    uint32_t kbToggleWebtoon = MakeKeybind('W');              // W
+    uint32_t kbToggleTwoPage = MakeKeybind('D');              // D
+    uint32_t kbToggleLinear  = MakeKeybind('L');              // L
+    uint32_t kbScaleOrig     = MakeKeybind('1');              // 1
+    uint32_t kbScaleFitW     = MakeKeybind('2');              // 2
+    uint32_t kbScaleFitWin   = MakeKeybind('3');              // 3
+    uint32_t kbImageProps    = MakeKeybind('I');              // I
+    uint32_t kbCopyName      = MakeKeybind('C', true);        // Ctrl+C
+    uint32_t kbDeleteFile    = MakeKeybind(0x2E);             // Delete
 };
 
-// 2. Load / Save & Legacy MangaMeeya.ini Import
+// 2. Keybind Helpers
+std::string FormatKeybind(uint32_t kb);
+std::wstring FormatKeybindW(uint32_t kb);
+uint32_t ParseKeybind(const std::string& text);
+bool MatchesKeybind(uint32_t kb, uint32_t vk, bool ctrl, bool shift, bool alt);
+void ResetDefaultKeybinds(AppConfig& cfg);
+
+// 3. Load / Save & Legacy MangaMeeya.ini Import
 std::wstring GetDefaultConfigPath(const std::wstring& exeDir);
 bool LoadConfigIni(const std::wstring& path, AppConfig& cfg);
 bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg);

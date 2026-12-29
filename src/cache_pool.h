@@ -127,13 +127,15 @@ public:
     void Enqueue(const CachedPageRequest& req);
 
     // Convenience: enqueue first N pages of an archive or folder (for FolderThumbs pre-warming).
+    // tier1MaxPages: -1 = all maxPages decode to Tier-1; >=0 = only first tier1MaxPages decode to Tier-1, rest stay Tier-2.
     void EnqueueContainerHeadPages(
         const std::wstring& containerPath,
         bool isArchive,
         int maxPages,
         int basePriority,
         bool decodeToTier1,
-        bool speculative);
+        bool speculative,
+        int tier1MaxPages = -1);
 
     // Convenience: enqueue edge page(s) of a sibling container (next[0..count-1] or prev[last]).
     void EnqueueSiblingEdges(
@@ -147,6 +149,23 @@ public:
     void ScheduleParentFolderThumbWarm(const std::wstring& parentFolderPath, int thumbMaxDim);
 
     void ClearAllCaches();
+    // Drops Tier-1, Tier-2, archive metadata, and speculative preload jobs outside keepFolderPath
+    // (preserves non-root ancestor folders so entering Folder A\Folder 1 keeps Folder A warm).
+    void EvictOutsideFolder(const std::wstring& keepFolderPath);
+    // Records an opened container's ordered page IDs (MRU). Keeps current + previous container full,
+    // trims containers #3..maxRetained to head(2) + tail(1), and evicts containers past maxRetained.
+    // Returns evicted page IDs so RendererD3D11 can drop matching VRAM tiles.
+    std::vector<uint64_t> OnContainerActivated(
+        const std::wstring& containerPath,
+        const std::vector<uint64_t>& orderedPageIds,
+        size_t maxRetainedContainers = 15);
+    // Evicts Tier-1 decoded pages outside keepT1Paths AND Tier-2 compressed pages outside
+    // keepT2Paths (plus recent containers pos 0..1), cancels queued off-screen ThumbPreload jobs,
+    // and blocks in-flight workers from re-inserting scrolled-past pages while in FolderThumbs.
+    void TrimThumbPreloads(
+        const std::vector<std::wstring>& keepT1Paths,
+        const std::vector<std::wstring>& keepT2Paths);
+    void TrimThumbPreloadTier1(const std::vector<std::wstring>& keepContainerPaths);
     CachePoolStats GetStats() const;
 
 private:

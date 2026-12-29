@@ -377,6 +377,7 @@ public:
     mm::ThumbLoaderPool thumbPool;
 
     AppViewMode viewMode = AppViewMode::ImageView;
+    std::wstring activeCacheFolder;
     std::wstring thumbFolderPath;
     std::vector<mm::ThumbItem> thumbItems;
     std::vector<mm::ThumbCellInput> thumbCells;
@@ -392,6 +393,9 @@ public:
     std::deque<ThumbResultMsg> thumbCompleted;
     std::unordered_set<std::wstring> thumbPreloadedT1;
     std::unordered_set<std::wstring> thumbPreloadedT2;
+    int lastThumbVisStart = -1;
+    int lastThumbVisEnd = -1;
+    int lastThumbFocusIdx = -1;
     int thumbHits = 0;
     int thumbMisses = 0;
     double thumbEnterTimeSec = 0.0;
@@ -410,6 +414,7 @@ public:
     int currentPage = 0;
     bool webtoonMode = false;
     bool webtoonAutoTriggered = false;
+    bool webtoonPageLockedToStep = false; // Prevents FrameTick midY sync from snapping past short (<vh/2) pages after StepPage
     double userZoom = 1.0;
     double scrollX = 0.0;
     double scrollY = 0.0;
@@ -443,6 +448,14 @@ public:
     POINT leftDragLast{};
     bool rightDown = false;
     POINT rightDownPt{};
+
+    // Hybrid MangaDex/MangaMeeya scrub bar state
+    bool scrubVisible = false;
+    bool scrubHovering = false;
+    bool scrubDragging = false;
+    int scrubHoverPage = -1;
+    double scrubHoverPct = 0.0;
+    bool mouseLeaveTracked = false;
 
     // OSD flash & 5-second archive-name banner
     std::wstring osdFlashText;
@@ -568,6 +581,8 @@ public:
 
     void ApplyScrollConfig() {
         mm::ScrollPhysicsParams p;
+        p.curveMode = mm::ScrollCurveMode::SmoothDamped;
+        p.dampTauSec = 0.068;
         if (webtoonMode) {
             p.smoothScroll = (cfg.wtSmoothScroll != 0);
             p.initialSpeedPxPerSec = cfg.smoothScrollSpeed;
@@ -580,6 +595,19 @@ public:
             p.maxSpeedPxPerSec = cfg.maxSpeedPxPerSec;
         }
         scroller.SetParams(p);
+
+        // Separate thumbnail scroll profile (silky damped glide; default thumbScrollSpeedPct=12 = half of old 25%/turbo speed)
+        mm::ScrollPhysicsParams tp;
+        tp.curveMode = mm::ScrollCurveMode::SmoothDamped;
+        tp.dampTauSec = 0.088;
+        tp.smoothScroll = (cfg.smoothScroll != 0);
+        tp.initialSpeedPxPerSec = 0.0;
+        double speedScale = std::clamp((double)cfg.thumbScrollSpeedPct / 24.0, 0.1, 4.0);
+        tp.accelPxPerSec2 = std::max(2000.0, cfg.smoothScrollAccel * speedScale);
+        tp.maxSpeedPxPerSec = (cfg.maxSpeedPxPerSec > 0.0)
+            ? std::max(800.0, cfg.maxSpeedPxPerSec * speedScale)
+            : (15000.0 * speedScale);
+        thumbScroller.SetParams(tp);
     }
 
     void FlashOsd(const std::wstring& msg, double sec = 1.8) {
@@ -588,7 +616,7 @@ public:
         dirty = true;
     }
 
-    void QueuePage(int idx, int priority) {
+    void QueuePage(int idx, int priority, bool speculative = false) {
         if (idx < 0 || idx >= (int)doc.pages.size()) return;
         if (doc.pages[idx].frame) return;
         mm::CachedPageRequest req;
@@ -603,7 +631,7 @@ public:
         else req.looseFilePath = doc.filePaths[idx];
         req.priority = priority;
         req.decodeToTier1 = true;
-        req.speculative = false;
+        req.speculative = speculative;
         req.category = mm::CacheJobCategory::ImagePage;
         cachePool.Enqueue(req);
     }
@@ -675,13 +703,21 @@ public:
                 }
             }
             if (cfg.autoRead != 0) {
-                if (firstVis >= 0) {
-                    for (int d = 1; d <= 3; d++) QueuePage(lastVis + d, mm::kPrioCurrentPrefetch + d);
-                    QueuePage(firstVis - 1, mm::kPrioCurrentPrefetch + 4);
-                } else {
-                    QueuePage(0, mm::kPrioCurrentPage);
+                int anchorLo = (firstVis >= 0) ? firstVis : std::clamp(currentPage, 0, (int)doc.pages.size() - 1);
+                int anchorHi = (lastVis >= 0) ? lastVis : anchorLo;
+                if (firstVis < 0) QueuePage(anchorLo, mm::kPrioCurrentPage, false);
+                for (int d = 1; d <= 3; d++) QueuePage(anchorHi + d, mm::kPrioCurrentPrefetch + d, false);
+                QueuePage(anchorLo - 1, mm::kPrioCurrentPrefetch + 4, false);
+                // Prefetch all remaining webtoon pages outward so scrubber % settles to exact strip height
+                // (speculative=true keeps Tier-1 capped at 75% of cacheDecodedMB on gigantic archives).
+                int nPages = (int)doc.pages.size();
+                for (int d = 1; d < nPages; d++) {
+                    int fwd = anchorHi + 3 + d;
+                    int bwd = anchorLo - 1 - d;
+                    if (fwd < nPages) QueuePage(fwd, mm::kPrioCurrentPrefetch + 10 + d, true);
+                    if (bwd >= 0) QueuePage(bwd, mm::kPrioCurrentPrefetch + 12 + d, true);
                 }
-                if (!doc.nextSiblingPath.empty() && lastVis >= (int)doc.pages.size() - 3) {
+                if (!doc.nextSiblingPath.empty() && anchorHi >= nPages - 3) {
                     cachePool.EnqueueSiblingEdges(doc.gen, doc.nextSiblingPath, false, 2, mm::kPrioBoundaryEdge);
                 }
             }
@@ -693,11 +729,55 @@ public:
         int vs = 0, ve = 0;
         GetVisibleThumbRange(vs, ve);
         int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
+
+        // Strictly bound BOTH Tier-1 decoded covers (vs-2..ve+2) AND Tier-2 compressed bytes (vs-10..ve+15)
+        // so scrolling a 127+ archive folder top->bottom->top stays flat with zero zombie re-insertions!
+        int keepT1Lo = std::max(0, vs - 2);
+        int keepT1Hi = std::min((int)thumbItems.size() - 1, ve + 2);
+        int nearLo = std::max(0, vs - 10);
+        int nearHi = std::min((int)thumbItems.size() - 1, ve + 15);
+        std::vector<std::wstring> keepT1Paths;
+        std::vector<std::wstring> keepT2Paths;
+        keepT1Paths.reserve((size_t)(keepT1Hi - keepT1Lo + 2));
+        keepT2Paths.reserve((size_t)(nearHi - nearLo + 2));
+        std::unordered_set<std::wstring> keepT1Set;
+        std::unordered_set<std::wstring> keepT2Set;
+        for (int i = keepT1Lo; i <= keepT1Hi; i++) {
+            if (thumbItems[i].kind == mm::ThumbItemKind::Archive) {
+                keepT1Paths.push_back(thumbItems[i].path);
+                keepT1Set.insert(thumbItems[i].path);
+            }
+        }
+        for (int i = nearLo; i <= nearHi; i++) {
+            if (thumbItems[i].kind == mm::ThumbItemKind::Archive) {
+                keepT2Paths.push_back(thumbItems[i].path);
+                keepT2Set.insert(thumbItems[i].path);
+            }
+        }
+        if (focusIdx >= 0 && focusIdx < (int)thumbItems.size() && thumbItems[focusIdx].kind == mm::ThumbItemKind::Archive) {
+            if (keepT1Set.insert(thumbItems[focusIdx].path).second) {
+                keepT1Paths.push_back(thumbItems[focusIdx].path);
+            }
+            if (keepT2Set.insert(thumbItems[focusIdx].path).second) {
+                keepT2Paths.push_back(thumbItems[focusIdx].path);
+            }
+        }
+        cachePool.TrimThumbPreloads(keepT1Paths, keepT2Paths);
+        for (auto it = thumbPreloadedT1.begin(); it != thumbPreloadedT1.end(); ) {
+            if (keepT1Set.count(*it) == 0) it = thumbPreloadedT1.erase(it);
+            else ++it;
+        }
+        for (auto it = thumbPreloadedT2.begin(); it != thumbPreloadedT2.end(); ) {
+            if (keepT2Set.count(*it) == 0) it = thumbPreloadedT2.erase(it);
+            else ++it;
+        }
+
         if (focusIdx >= 0 && focusIdx < (int)thumbItems.size()) {
             const auto& fi = thumbItems[focusIdx];
             if (fi.kind == mm::ThumbItemKind::Archive) {
+                // Hover: cover page 0 in Tier-1 + remaining pages in cheap Tier-2 (prevents sweep blowups!)
                 cachePool.EnqueueContainerHeadPages(fi.path, true, cfg.thumbPreloadPages,
-                                                    mm::kPrioThumbHovered, true, false);
+                                                    mm::kPrioThumbHovered, true, true, 1);
                 thumbPreloadedT1.insert(fi.path);
             }
         }
@@ -707,11 +787,10 @@ public:
             if (thumbPreloadedT1.count(it.path) != 0) continue;
             thumbPreloadedT1.insert(it.path);
             int dist = (focusIdx >= 0) ? std::abs(i - focusIdx) : (i - vs);
+            // Decode cover page 0 only into Tier-1; keep pages 1..N-1 in cheap Tier-2 compressed bytes!
             cachePool.EnqueueContainerHeadPages(it.path, true, cfg.thumbPreloadPages,
-                                                mm::kPrioThumbVisible + dist, true, true);
+                                                mm::kPrioThumbVisible + dist, true, true, 1);
         }
-        int nearLo = std::max(0, vs - 10);
-        int nearHi = std::min((int)thumbItems.size() - 1, ve + 15);
         for (int i = nearLo; i <= nearHi; i++) {
             if (i >= vs && i <= ve) continue;
             const auto& it = thumbItems[i];
@@ -722,6 +801,9 @@ public:
             cachePool.EnqueueContainerHeadPages(it.path, true, cfg.thumbPreloadPages,
                                                 mm::kPrioThumbNearbyT2 + dist, false, true);
         }
+        lastThumbVisStart = vs;
+        lastThumbVisEnd = ve;
+        lastThumbFocusIdx = focusIdx;
     }
 
     int GetWebtoonTargetW() const {
@@ -827,6 +909,7 @@ public:
         nd.gen = newGen;
         nd.sourcePath = containerPath;
         nd.parentDir = GetParentDirW(containerPath);
+        SwitchActiveCacheFolder(nd.parentDir);
         nd.displayTitle = GetLeafNameW(containerPath);
         nd.isArchive = targetIsArc;
         nd.arcFileSize = preArcSize;
@@ -868,6 +951,16 @@ public:
                 nd.pages[i].pageKey = cachePool.GetOrAssignPageId(nd.filePaths[i], fsz, mt, false, 0);
                 nd.pages[i].pageIndex = (int)i;
             }
+        }
+
+        // Notify cache pool of active container's sorted page list (keeps current+prev full,
+        // trims #3..15 to head(2)+tail(1), and evicts >15 containers + matching VRAM tiles).
+        {
+            std::vector<uint64_t> ordIds;
+            ordIds.reserve(nd.pages.size());
+            for (const auto& pg : nd.pages) ordIds.push_back(pg.pageKey);
+            auto evictedIds = cachePool.OnContainerActivated(containerPath, ordIds, 15);
+            if (!evictedIds.empty()) renderer.EvictPageKeys(evictedIds);
         }
 
         // Synchronous Tier-1 cache attach for 0 ms frame-1 display!
@@ -941,6 +1034,7 @@ public:
         nd.gen = newGen;
         nd.sourcePath = pre.containerPath;
         nd.parentDir = pre.parentDir;
+        SwitchActiveCacheFolder(nd.parentDir);
         nd.displayTitle = GetLeafNameW(pre.containerPath);
         nd.isArchive = pre.isArchive;
         nd.arcFileSize = pre.arcFileSize;
@@ -980,12 +1074,20 @@ public:
             cachePool.PutDecodedForTest(nd.pages[initIdx].pageKey, pre.frame);
             initialHit = true;
         }
+        {
+            std::vector<uint64_t> ordIds;
+            ordIds.reserve(nd.pages.size());
+            for (const auto& pg : nd.pages) ordIds.push_back(pg.pageKey);
+            auto evictedIds = cachePool.OnContainerActivated(pre.containerPath, ordIds, 15);
+            if (!evictedIds.empty()) renderer.EvictPageKeys(evictedIds);
+        }
 
         doc = std::move(nd);
         currentPage = initIdx;
         scrollX = scrollY = 0.0;
         userZoom = 1.0;
         webtoonAutoTriggered = false;
+        webtoonPageLockedToStep = false;
         heldFrameValid = false;
 
         if (initialHit && doc.pages[currentPage].frame) {
@@ -1100,7 +1202,9 @@ public:
             } else if (webtoonMode) {
                 // Zero-jump anchor: shift scrollY if a page above current scrollY changed from estimate -> real height!
                 doc.totalStripH = mm::ComputeWebtoonLayout(doc.pages, GetWebtoonTargetW(), cfg.webtoonGapPx, 1.4, doc.webtoonLayout);
-                if (hadItem && m.pageIndex < (int)doc.webtoonLayout.size()) {
+                if (webtoonPageLockedToStep && currentPage >= 0 && currentPage < (int)doc.webtoonLayout.size()) {
+                    scrollY = (double)doc.webtoonLayout[currentPage].yTop;
+                } else if (hadItem && m.pageIndex < (int)doc.webtoonLayout.size()) {
                     int64_t newScaledH = doc.webtoonLayout[m.pageIndex].scaledH;
                     if (oldYTop + oldScaledH <= (int64_t)std::floor(scrollY) + 1) {
                         scrollY += (double)(newScaledH - oldScaledH);
@@ -1213,7 +1317,9 @@ public:
         scroller.Cancel();
         if (webtoonMode && currentPage < (int)doc.webtoonLayout.size()) {
             scrollY = (double)doc.webtoonLayout[currentPage].yTop;
+            webtoonPageLockedToStep = true;
         } else {
+            webtoonPageLockedToStep = false;
             AnchorPageScroll();
         }
         ClampScroll();
@@ -1223,7 +1329,8 @@ public:
         dirty = true;
     }
 
-    void IssueScrollStep(double dx, double dy) {
+    void IssueScrollStep(double dx, double dy, bool isKeyRepeat = false) {
+        webtoonPageLockedToStep = false;
         double maxX = 0.0, maxY = 0.0;
         GetScrollBounds(maxX, maxY);
         double curTargetX = scrollX + scroller.RemainingX();
@@ -1234,13 +1341,114 @@ public:
         double applyDX = clampedTargetX - curTargetX;
         double applyDY = clampedTargetY - curTargetY;
 
-        auto res = scroller.AddDelta(applyDX, applyDY, mm::GetMonotonicTimeSec());
-        if (!cfg.smoothScroll) {
+        auto res = scroller.AddDelta(applyDX, applyDY, mm::GetMonotonicTimeSec(), isKeyRepeat);
+        if (!scroller.Params().smoothScroll) {
             scrollX += res.dx;
             scrollY += res.dy;
             ClampScroll();
         }
         dirty = true;
+    }
+
+    bool IsInScrubRevealZone(int mx, int my) const {
+        if (cfg.scrubBarEdge == 0 || viewMode != AppViewMode::ImageView || doc.pages.empty()) return false;
+        int vw = std::max(1, renderer.ViewportW());
+        int vh = std::max(1, renderer.ViewportH());
+        constexpr int kZonePx = 64;
+        if (cfg.scrubBarEdge == 1) return my >= vh - kZonePx;
+        if (cfg.scrubBarEdge == 2) return mx <= kZonePx;
+        if (cfg.scrubBarEdge == 3) return mx >= vw - kZonePx;
+        return false;
+    }
+
+    bool HitTestScrubBar(int mx, int my, double& outFrac, int& outPage, bool clampToTrack = false) const {
+        outFrac = 0.0;
+        outPage = 0;
+        if (cfg.scrubBarEdge == 0 || viewMode != AppViewMode::ImageView || doc.pages.empty()) return false;
+        auto r = mm::ComputeScrubBarRects(renderer.ViewportW(), renderer.ViewportH(), cfg.scrubBarEdge);
+        if (!clampToTrack) {
+            if (mx < (int)r.barX - 4 || mx > (int)(r.barX + r.barW) + 4 ||
+                my < (int)r.barY - 4 || my > (int)(r.barY + r.barH) + 4) {
+                return false;
+            }
+        }
+        float frac = r.vertical
+            ? ((float)my - r.trackY) / std::max(1.0f, r.trackH)
+            : ((float)mx - r.trackX) / std::max(1.0f, r.trackW);
+        frac = std::clamp(frac, 0.0f, 1.0f);
+        outFrac = (double)frac;
+        int n = (int)doc.pages.size();
+        outPage = std::clamp((int)std::floor(frac * (double)n), 0, std::max(0, n - 1));
+        return true;
+    }
+
+    std::wstring FormatScrubTooltip(int pageIdx, double pct) const {
+        if (webtoonMode) {
+            return std::to_wstring((int)std::lround(std::clamp(pct, 0.0, 1.0) * 100.0)) + L"%";
+        }
+        int n = (int)doc.pages.size();
+        int idx = std::clamp(pageIdx, 0, std::max(0, n - 1));
+        std::wstring label = std::to_wstring(idx + 1) + L"/" + std::to_wstring(n);
+        std::wstring fn;
+        if (doc.isArchive && idx < (int)doc.arcEntries.size()) fn = doc.arcEntries[idx].foldedFile;
+        else if (!doc.isArchive && idx < (int)doc.filePaths.size()) fn = GetLeafNameW(doc.filePaths[idx]);
+        if (!fn.empty()) label += L" : " + fn;
+        return label;
+    }
+
+    void ApplyScrubAtCursor(int mx, int my) {
+        if (doc.pages.empty()) return;
+        double frac = 0.0;
+        int page = 0;
+        HitTestScrubBar(mx, my, frac, page, true);
+        scrubHoverPct = frac;
+        scrubHoverPage = page;
+        if (webtoonMode) {
+            webtoonPageLockedToStep = false;
+            double maxX = 0.0, maxY = 0.0;
+            GetScrollBounds(maxX, maxY);
+            scroller.Cancel();
+            scrollY = std::clamp(frac * maxY, 0.0, maxY);
+            SchedulePrefetch();
+            dirty = true;
+        } else if (page != currentPage) {
+            if (!doc.pages[page].frame) SnapshotHeldFrame();
+            currentPage = page;
+            if (doc.pages[currentPage].frame) heldFrameValid = false;
+            scroller.Cancel();
+            AnchorPageScroll();
+            ClampScroll();
+            SchedulePrefetch();
+            UpdateWindowTitle();
+            dirty = true;
+        } else {
+            dirty = true;
+        }
+    }
+
+    mm::ScrubBarState BuildScrubBarState() const {
+        mm::ScrubBarState st;
+        if (cfg.scrubBarEdge == 0 || viewMode != AppViewMode::ImageView || doc.pages.empty()) return st;
+        st.visible = scrubVisible || scrubDragging;
+        if (!st.visible) return st;
+        st.edge = cfg.scrubBarEdge;
+        st.webtoonMode = webtoonMode;
+        st.currentPage = currentPage;
+        st.totalPages = (int)doc.pages.size();
+        if (webtoonMode) {
+            double maxX = 0.0, maxY = 0.0;
+            GetScrollBounds(maxX, maxY);
+            st.webtoonPct = (maxY > 1.0) ? std::clamp(scrollY / maxY, 0.0, 1.0) : 0.0;
+        }
+        st.hovering = scrubHovering;
+        st.hoverPage = scrubHoverPage;
+        st.hoverPct = scrubHoverPct;
+        st.dragging = scrubDragging;
+        if (scrubHovering || scrubDragging) {
+            st.tooltipText = FormatScrubTooltip(scrubHoverPage >= 0 ? scrubHoverPage : currentPage,
+                                                scrubDragging ? (webtoonMode ? st.webtoonPct : scrubHoverPct) : scrubHoverPct);
+        }
+        return st;
     }
 
     void ToggleWebtoonMode() {
@@ -1653,6 +1861,39 @@ public:
         }
     }
 
+    static bool IsSameOrAncestorKey(const std::wstring& candNorm, const std::wstring& activeNorm) {
+        if (candNorm.empty() || activeNorm.empty()) return false;
+        if (candNorm == activeNorm) return true;
+        return candNorm.size() > 3 &&
+               activeNorm.size() > candNorm.size() &&
+               activeNorm.compare(0, candNorm.size(), candNorm) == 0 &&
+               activeNorm[candNorm.size()] == L'\\';
+    }
+
+    void SwitchActiveCacheFolder(const std::wstring& folderPath) {
+        if (folderPath.empty()) return;
+        std::wstring nextNorm = NormalizeFolderKey(folderPath);
+        if (!activeCacheFolder.empty() && activeCacheFolder != nextNorm) {
+            bool enteringSubfolder = IsSameOrAncestorKey(activeCacheFolder, nextNorm);
+            cachePool.EvictOutsideFolder(folderPath);
+            archive.EvictOutsideFolder(folderPath);
+            // Keep parent VRAM tiles when drilling into a subfolder (Folder A -> Folder A\Folder 1).
+            if (!enteringSubfolder) {
+                renderer.InvalidateAllVramTiles();
+            }
+            if (!thumbFolderPath.empty() && !IsSameOrAncestorKey(NormalizeFolderKey(thumbFolderPath), nextNorm)) {
+                thumbCells.clear();
+                thumbItems.clear();
+                thumbPreloadedT1.clear();
+                thumbPreloadedT2.clear();
+                lastThumbVisStart = lastThumbVisEnd = lastThumbFocusIdx = -1;
+            }
+            mm::LogFmt(mm::LogLevel::Info, "Switched active cache folder -> '%s' (sub=%d)",
+                       mm::WideToUtf8(nextNorm).c_str(), enteringSubfolder ? 1 : 0);
+        }
+        activeCacheFolder = std::move(nextNorm);
+    }
+
     void EnterFolderThumbs(const std::wstring& folderPath, const std::wstring& selectChildPath) {
         if (folderPath.empty()) return;
         EnsureThumbStoreOpen();
@@ -1666,8 +1907,10 @@ public:
         cachePool.BumpImageGen();
         cachePool.BumpThumbPreloadGen();
         cachePool.CancelParentWarm();
+        SwitchActiveCacheFolder(folderPath);
         thumbPreloadedT1.clear();
         thumbPreloadedT2.clear();
+        lastThumbVisStart = lastThumbVisEnd = lastThumbFocusIdx = -1;
         {
             std::lock_guard<std::mutex> lock(thumbResMtx);
             thumbCompleted.clear();
@@ -1735,6 +1978,7 @@ public:
         cachePool.BumpThumbPreloadGen();
         thumbPreloadedT1.clear();
         thumbPreloadedT2.clear();
+        lastThumbVisStart = lastThumbVisEnd = lastThumbFocusIdx = -1;
         {
             std::lock_guard<std::mutex> lock(thumbResMtx);
             thumbCompleted.clear();
@@ -2004,7 +2248,6 @@ public:
                 if (mm::PickOpenIniFile(hwnd, p)) {
                     if (mm::LoadConfigIni(p, cfg)) {
                         ApplyScrollConfig();
-                        thumbScroller.SetParams(scroller.Params());
                         cachePool.UpdateConfig(MakeCacheConfig());
                         mm::SaveConfigIni(configPath, cfg);
                         SyncMenuChecks();
@@ -2029,7 +2272,6 @@ public:
                     std::string summary;
                     if (mm::ImportLegacyMangaMeeyaIni(p, cfg, summary)) {
                         ApplyScrollConfig();
-                        thumbScroller.SetParams(scroller.Params());
                         mm::SaveConfigIni(configPath, cfg);
                         SyncMenuChecks();
                         dirty = true;
@@ -2069,7 +2311,6 @@ public:
             case IDM_SETTINGS_DLG:
                 if (mm::ShowSettingsDialog(hwnd, cfg, configPath)) {
                     ApplyScrollConfig();
-                    thumbScroller.SetParams(scroller.Params());
                     cachePool.UpdateConfig(MakeCacheConfig());
                     if (viewMode != AppViewMode::ImageView) RecomputeThumbLayout();
                     else if (webtoonMode) RecomputeWebtoonLayout(true);
@@ -2168,8 +2409,11 @@ public:
                 ClampThumbScroll();
                 int vs = 0, ve = 0;
                 GetVisibleThumbRange(vs, ve);
-                thumbPool.Reprioritize(thumbViewGen, vs, ve);
-                ScheduleThumbArchivePreloads();
+                int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
+                if (vs != lastThumbVisStart || ve != lastThumbVisEnd || focusIdx != lastThumbFocusIdx) {
+                    thumbPool.Reprioritize(thumbViewGen, vs, ve);
+                    ScheduleThumbArchivePreloads();
+                }
                 dirty = true;
             }
         } else if (scroller.IsActive()) {
@@ -2177,15 +2421,19 @@ public:
             scrollX += r.dx;
             scrollY += r.dy;
             ClampScroll();
+            if (webtoonMode) SchedulePrefetch();
             dirty = true;
         }
 
         bool activeHoldEnabled = webtoonMode ? (cfg.wtHoldToScrollEnabled != 0) : (cfg.holdToScrollEnabled != 0);
         if (viewMode == AppViewMode::ImageView && activeHoldEnabled && holdTracker.IsAnyHeld()) {
             double spd = webtoonMode ? cfg.webtoonHoldSpeedPxPerSec : cfg.mangaHoldSpeedPxPerSec;
+            double maxSpd = webtoonMode ? cfg.wtMaxSpeedPxPerSec : cfg.maxSpeedPxPerSec;
+            if (maxSpd > 0.0) spd = std::min(spd, maxSpd);
             double delayMs = (double)(webtoonMode ? cfg.wtHoldDelayMs : cfg.holdDelayMs);
             auto hr = holdTracker.Tick(now, frameDt, delayMs, spd);
             if (hr.holding) {
+                webtoonPageLockedToStep = false;
                 scroller.Cancel();
                 scrollX += hr.dx;
                 scrollY += hr.dy;
@@ -2216,6 +2464,7 @@ public:
             bool devLost = false;
             const std::wstring& osd = osdNow;
             bool usedHeldFrame = false;
+            renderer.SetScrubBarState(BuildScrubBarState());
             bool profMeasureUpload = (profileStartup && !profFirstImageLogged && viewMode == AppViewMode::ImageView &&
                                       !doc.pages.empty() && doc.pages[currentPage].frame != nullptr);
             double profRenderT0 = profMeasureUpload ? mm::GetMonotonicTimeSec() : 0.0;
@@ -2236,12 +2485,15 @@ public:
                 } else {
                     if (anyCurrent) heldFrameValid = false;
                     renderer.RenderWebtoonStrip(doc.pages, doc.webtoonLayout, GetWebtoonTargetW(), scrollY, rs, osd, devLost);
-                    // Keep currentPage synced with viewport center in Webtoon Mode
-                    int64_t midY = (int64_t)scrollY + renderer.ViewportH() / 2;
-                    for (const auto& it : doc.webtoonLayout) {
-                        if (midY >= it.yTop && midY < it.yTop + it.scaledH) {
-                            currentPage = it.pageIndex;
-                            break;
+                    // Keep currentPage synced with viewport center during free scrolling
+                    // (skip when StepPage just jumped to yTop[target] so short <vh/2 pages don't trap Left!).
+                    if (!webtoonPageLockedToStep) {
+                        int64_t midY = (int64_t)scrollY + renderer.ViewportH() / 2;
+                        for (const auto& it : doc.webtoonLayout) {
+                            if (midY >= it.yTop && midY < it.yTop + it.scaledH) {
+                                currentPage = it.pageIndex;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2442,12 +2694,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KILLFOCUS:
             app->holdTracker.ResetAll();
             app->leftDragging = false;
+            app->scrubDragging = false;
+            return 0;
+
+        case WM_CAPTURECHANGED:
+            app->scrubDragging = false;
+            return 0;
+
+        case WM_MOUSELEAVE:
+            app->mouseLeaveTracked = false;
+            if (!app->scrubDragging && (app->scrubVisible || app->scrubHovering)) {
+                app->scrubVisible = false;
+                app->scrubHovering = false;
+                app->dirty = true;
+            }
             return 0;
 
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
                 app->holdTracker.ResetAll();
                 app->leftDragging = false;
+                app->scrubDragging = false;
             }
             return 0;
 
@@ -2491,6 +2758,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            if (app->viewMode == AppViewMode::ImageView && app->scrubVisible) {
+                double frac = 0.0;
+                int pg = 0;
+                if (app->HitTestScrubBar(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), frac, pg, false)) {
+                    app->scrubDragging = true;
+                    app->scrubHovering = true;
+                    app->ApplyScrubAtCursor(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                    SetCapture(hwnd);
+                    return 0;
+                }
+            }
             app->leftDragging = true;
             app->leftMoved = false;
             app->leftDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
@@ -2514,9 +2792,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
 
-        case WM_MOUSEMOVE:
+        case WM_MOUSEMOVE: {
+            int mx = GET_X_LPARAM(lp);
+            int my = GET_Y_LPARAM(lp);
+            if (!app->mouseLeaveTracked) {
+                TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                app->mouseLeaveTracked = true;
+            }
             if (app->fullscreen && app->mainMenu && !app->inMenuLoop) {
-                int my = GET_Y_LPARAM(lp);
                 if (my <= 6 && !app->fsMenuShown) {
                     SetMenu(hwnd, app->mainMenu);
                     app->fsMenuShown = true;
@@ -2526,7 +2810,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             if (app->viewMode != AppViewMode::ImageView) {
-                int hit = mm::HitTestThumbGrid(app->thumbLayout, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), app->thumbScrollY);
+                app->scrubVisible = false;
+                app->scrubHovering = false;
+                int hit = mm::HitTestThumbGrid(app->thumbLayout, (float)mx, (float)my, app->thumbScrollY);
                 if (hit != app->thumbSelected) {
                     app->thumbSelected = hit;
                     app->SyncThumbSelectionFlags();
@@ -2536,33 +2822,59 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
+            if (app->scrubDragging) {
+                app->ApplyScrubAtCursor(mx, my);
+                return 0;
+            }
+            {
+                bool shouldShow = app->IsInScrubRevealZone(mx, my);
+                double frac = 0.0;
+                int pg = -1;
+                bool overBar = (shouldShow || app->scrubVisible) && app->HitTestScrubBar(mx, my, frac, pg, false);
+                if (overBar) shouldShow = true;
+                if (shouldShow != app->scrubVisible || overBar != app->scrubHovering ||
+                    (overBar && (pg != app->scrubHoverPage || std::fabs(frac - app->scrubHoverPct) > 0.002))) {
+                    app->scrubVisible = shouldShow;
+                    app->scrubHovering = overBar;
+                    if (overBar) {
+                        app->scrubHoverPage = pg;
+                        app->scrubHoverPct = frac;
+                    }
+                    app->dirty = true;
+                }
+            }
             if (app->leftDragging) {
-                int x = GET_X_LPARAM(lp);
-                int y = GET_Y_LPARAM(lp);
-                if (!app->leftMoved && (std::abs(x - app->leftDownPt.x) >= 6 || std::abs(y - app->leftDownPt.y) >= 6)) {
+                if (!app->leftMoved && (std::abs(mx - app->leftDownPt.x) >= 6 || std::abs(my - app->leftDownPt.y) >= 6)) {
                     app->leftMoved = true;
                 }
                 if (app->leftMoved) {
+                    app->webtoonPageLockedToStep = false;
                     app->scroller.Cancel();
-                    app->scrollX -= (double)(x - app->leftDragLast.x);
-                    app->scrollY -= (double)(y - app->leftDragLast.y);
+                    app->scrollX -= (double)(mx - app->leftDragLast.x);
+                    app->scrollY -= (double)(my - app->leftDragLast.y);
                     app->ClampScroll();
                     if (app->webtoonMode) app->SchedulePrefetch();
                     app->dirty = true;
                 }
-                app->leftDragLast = { x, y };
+                app->leftDragLast = { mx, my };
             }
             return 0;
+        }
 
         case WM_LBUTTONUP:
+            if (app->scrubDragging) {
+                app->scrubDragging = false;
+                ReleaseCapture();
+                app->dirty = true;
+                return 0;
+            }
             if (app->leftDragging) {
                 bool wasMoved = app->leftMoved;
                 app->leftDragging = false;
                 app->leftMoved = false;
                 ReleaseCapture();
-                if (!wasMoved && app->viewMode == AppViewMode::ImageView &&
-                    (mm::GetMonotonicTimeSec() - app->lastThumbOpenTimeSec) >= 0.45) {
-                    // Instant 0 ms left-click -> next page (no double-click timer/race!)
+                if (!wasMoved && app->viewMode == AppViewMode::ImageView) {
+                    // Instant 0 ms left-click -> next page (thumbnail click returns early in WM_LBUTTONDOWN)
                     app->StepPage(1, true);
                 }
             }
@@ -2615,7 +2927,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->viewMode != AppViewMode::ImageView) {
                 double maxY = std::max(0.0, (double)app->thumbLayout.totalH - (double)app->renderer.ViewportH());
                 double curTY = app->thumbScrollY + app->thumbScroller.RemainingY();
-                double step = std::max(90.0, (double)app->renderer.ViewportH() * 0.25);
+                double step = std::max(60.0, (double)app->renderer.ViewportH() * ((double)app->cfg.thumbScrollSpeedPct / 100.0));
                 double nextTY = std::clamp(curTY - notches * step, 0.0, maxY);
                 app->thumbScroller.AddDelta(0.0, nextTY - curTY, mm::GetMonotonicTimeSec());
                 app->dirty = true;
@@ -2646,13 +2958,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
 
         case WM_KEYDOWN: {
+            uint32_t vk = (uint32_t)wp;
             bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-            if (ctrlDown && wp == 'C') { app->CopyCurrentName(false); return 0; }
-            if (wp == VK_DELETE) { app->DeleteCurrentTarget(); return 0; }
-            if (wp == 'I') { app->ShowCurrentImageProperties(); return 0; }
-            if (wp == VK_BACK) { app->HandleBackspace(); return 0; }
-            if (wp == VK_F5) { app->HandleF5(); return 0; }
-            if (wp == 'F' || wp == VK_F11) { app->ToggleFullscreen(); return 0; }
+            bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            const auto& c = app->cfg;
+
+            if (mm::MatchesKeybind(c.kbCopyName, vk, ctrlDown, shiftDown, altDown)) { app->CopyCurrentName(false); return 0; }
+            if (mm::MatchesKeybind(c.kbDeleteFile, vk, ctrlDown, shiftDown, altDown)) { app->DeleteCurrentTarget(); return 0; }
+            if (mm::MatchesKeybind(c.kbImageProps, vk, ctrlDown, shiftDown, altDown)) { app->ShowCurrentImageProperties(); return 0; }
+            if (mm::MatchesKeybind(c.kbDrillUp, vk, ctrlDown, shiftDown, altDown)) { app->HandleBackspace(); return 0; }
+            if (mm::MatchesKeybind(c.kbToggleThumbs, vk, ctrlDown, shiftDown, altDown)) { app->HandleF5(); return 0; }
+            if (mm::MatchesKeybind(c.kbFullscreen, vk, ctrlDown, shiftDown, altDown) || wp == VK_F11) { app->ToggleFullscreen(); return 0; }
             if (wp == VK_ESCAPE) {
                 if (app->fullscreen) app->ToggleFullscreen();
                 else if (app->viewMode == AppViewMode::ArchiveThumbs) {
@@ -2662,14 +2979,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             if (app->viewMode != AppViewMode::ImageView) {
-                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                // Ctrl+Left/Right intentionally unbound per user request (Shift+Left/Right handles seamless folder hopping)
-                if (app->viewMode == AppViewMode::FolderThumbs && shift && (wp == VK_LEFT || wp == VK_RIGHT)) {
+                if (app->viewMode == AppViewMode::FolderThumbs && shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)) {
                     int delta = (wp == VK_RIGHT) ? 1 : -1;
                     app->HopSiblingFolderInThumbs(delta);
                     return 0;
-                } else if (app->viewMode == AppViewMode::ArchiveThumbs && shift && (wp == VK_LEFT || wp == VK_RIGHT)) {
-                    app->OpenSiblingContainer(wp == VK_RIGHT ? 1 : -1, false, true);
+                } else if (app->viewMode == AppViewMode::ArchiveThumbs &&
+                           (mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown) ||
+                            mm::MatchesKeybind(c.kbPrevContainer, vk, ctrlDown, shiftDown, altDown) ||
+                            (shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)))) {
+                    bool isNext = mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown) || wp == VK_RIGHT;
+                    app->OpenSiblingContainer(isNext ? 1 : -1, false, true);
                     return 0;
                 }
 
@@ -2699,57 +3018,61 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->GetScrollBounds(maxX, maxY);
             double contentW = maxX + vw;
             double contentH = maxY + vh;
-            int activeUnit = app->webtoonMode ? app->cfg.wtScrollUnit : app->cfg.scrollUnit;
-            double vPct = app->webtoonMode ? (double)app->cfg.webtoonScrollStepPct : (double)app->cfg.keyBoardVScrollSpeed;
-            double hPct = app->webtoonMode ? (double)app->cfg.wtKeyBoardHScrollSpeed : (double)app->cfg.keyBoardHScrollSpeed;
+            int activeUnit = app->webtoonMode ? c.wtScrollUnit : c.scrollUnit;
+            double vPct = app->webtoonMode ? (double)c.webtoonScrollStepPct : (double)c.keyBoardVScrollSpeed;
+            double hPct = app->webtoonMode ? (double)c.wtKeyBoardHScrollSpeed : (double)c.keyBoardHScrollSpeed;
             double vStep = mm::ResolveScrollStepPx(activeUnit, vh, contentH, vPct);
             double hStep = mm::ResolveScrollStepPx(activeUnit, vw, contentW, hPct);
+            bool holdOn = app->webtoonMode ? (c.wtHoldToScrollEnabled != 0) : (c.holdToScrollEnabled != 0);
 
-            if (wp == VK_DOWN || wp == VK_UP || wp == VK_LEFT || wp == VK_RIGHT) {
-                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                if (shift && (wp == VK_RIGHT || wp == VK_LEFT)) {
-                    // CMD7=1063 (Shift+Right) = next container, CMD8=1061 (Shift+Left) = prev container
-                    app->OpenSiblingContainer(wp == VK_RIGHT ? 1 : -1, false, true);
-                    return 0;
-                }
-
-                mm::HoldDir dir = (wp == VK_DOWN) ? mm::HoldDir::Down :
-                                  (wp == VK_UP) ? mm::HoldDir::Up :
-                                  (wp == VK_LEFT) ? mm::HoldDir::Left : mm::HoldDir::Right;
-                bool holdOn = app->webtoonMode ? (app->cfg.wtHoldToScrollEnabled != 0) : (app->cfg.holdToScrollEnabled != 0);
-                if (holdOn) {
-                    if (!app->holdTracker.OnKeyDown(dir, now, isRepeat)) return 0;
-                }
-                if (wp == VK_DOWN) {
-                    // Strictly scroll within current page; never auto-flip on reaching bottom!
-                    app->IssueScrollStep(0.0, vStep);
-                } else if (wp == VK_UP) {
-                    app->IssueScrollStep(0.0, -vStep);
-                } else if (wp == VK_RIGHT || wp == VK_LEFT) {
-                    bool isRight = (wp == VK_RIGHT);
-                    bool canPanX = (!app->webtoonMode && maxX > 1.0);
-                    bool atEdge = isRight ? (app->scrollX >= maxX - 1.0) : (app->scrollX <= 1.0);
-                    if (!canPanX || atEdge) {
-                        // Match MangaMeeya.ini (CMD3=39 Right=next, CMD4=37 Left=prev) + continuous browsing
-                        app->StepPage(isRight ? 1 : -1, true);
-                    } else {
-                        app->IssueScrollStep(isRight ? hStep : -hStep, 0.0);
-                    }
+            if (mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown)) {
+                app->OpenSiblingContainer(1, false, true);
+                return 0;
+            }
+            if (mm::MatchesKeybind(c.kbPrevContainer, vk, ctrlDown, shiftDown, altDown)) {
+                app->OpenSiblingContainer(-1, false, true);
+                return 0;
+            }
+            if (mm::MatchesKeybind(c.kbScrollDown, vk, ctrlDown, shiftDown, altDown)) {
+                if (holdOn && !app->holdTracker.OnKeyDown(mm::HoldDir::Down, now, isRepeat)) return 0;
+                app->IssueScrollStep(0.0, vStep, isRepeat);
+                if (app->webtoonMode) app->SchedulePrefetch();
+                return 0;
+            }
+            if (mm::MatchesKeybind(c.kbScrollUp, vk, ctrlDown, shiftDown, altDown)) {
+                if (holdOn && !app->holdTracker.OnKeyDown(mm::HoldDir::Up, now, isRepeat)) return 0;
+                app->IssueScrollStep(0.0, -vStep, isRepeat);
+                if (app->webtoonMode) app->SchedulePrefetch();
+                return 0;
+            }
+            bool matchNext = mm::MatchesKeybind(c.kbNextPage, vk, ctrlDown, shiftDown, altDown);
+            bool matchPrev = mm::MatchesKeybind(c.kbPrevPage, vk, ctrlDown, shiftDown, altDown);
+            if (matchNext || matchPrev) {
+                bool canPanX = (!app->webtoonMode && maxX > 1.0);
+                bool atEdge = matchNext ? (app->scrollX >= maxX - 1.0) : (app->scrollX <= 1.0);
+                if (!canPanX || atEdge) {
+                    // Always allow holding Left/Right to scrub pages (even when wtHoldToScrollEnabled=1!).
+                    app->StepPage(matchNext ? 1 : -1, true);
+                } else {
+                    mm::HoldDir dir = matchNext ? mm::HoldDir::Right : mm::HoldDir::Left;
+                    if (holdOn && !app->holdTracker.OnKeyDown(dir, now, isRepeat)) return 0;
+                    app->IssueScrollStep(matchNext ? hStep : -hStep, 0.0, isRepeat);
                 }
                 if (app->webtoonMode) app->SchedulePrefetch();
                 return 0;
             }
-            if (wp == VK_SPACE || wp == VK_NEXT) {
+            if (mm::MatchesKeybind(c.kbPageJumpFwd, vk, ctrlDown, shiftDown, altDown) ||
+                (!ctrlDown && !shiftDown && !altDown && wp == VK_SPACE)) {
                 if (app->webtoonMode) app->IssueScrollStep(0.0, vh * 0.9);
                 else app->StepPage(1, true);
                 return 0;
             }
-            if (wp == VK_PRIOR) {
+            if (mm::MatchesKeybind(c.kbPageJumpBack, vk, ctrlDown, shiftDown, altDown)) {
                 if (app->webtoonMode) app->IssueScrollStep(0.0, -vh * 0.9);
                 else app->StepPage(-1, true);
                 return 0;
             }
-            if (wp == VK_HOME) {
+            if (mm::MatchesKeybind(c.kbFirstPage, vk, ctrlDown, shiftDown, altDown)) {
                 app->scroller.Cancel();
                 app->currentPage = 0;
                 app->scrollY = 0.0;
@@ -2758,7 +3081,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->dirty = true;
                 return 0;
             }
-            if (wp == VK_END) {
+            if (mm::MatchesKeybind(c.kbLastPage, vk, ctrlDown, shiftDown, altDown)) {
                 app->scroller.Cancel();
                 if (app->webtoonMode) {
                     app->GetScrollBounds(maxX, maxY);
@@ -2771,21 +3094,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->dirty = true;
                 return 0;
             }
-            if (wp == 'W') { app->ToggleWebtoonMode(); app->SyncMenuChecks(); return 0; }
-            if (wp == 'D') { app->HandleCommand(IDM_TOGGLE_TWOPAGE); return 0; }
-            if (wp == 'L') { app->HandleCommand(IDM_TOGGLE_LINEAR); return 0; }
-            if (wp == '1') { app->HandleCommand(IDM_SCALE_ORIGINAL); return 0; }
-            if (wp == '2') { app->HandleCommand(IDM_SCALE_FITWIDTH); return 0; }
-            if (wp == '3') { app->HandleCommand(IDM_SCALE_FITWIN); return 0; }
+            if (mm::MatchesKeybind(c.kbToggleWebtoon, vk, ctrlDown, shiftDown, altDown)) { app->ToggleWebtoonMode(); app->SyncMenuChecks(); return 0; }
+            if (mm::MatchesKeybind(c.kbToggleTwoPage, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_TOGGLE_TWOPAGE); return 0; }
+            if (mm::MatchesKeybind(c.kbToggleLinear, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_TOGGLE_LINEAR); return 0; }
+            if (mm::MatchesKeybind(c.kbScaleOrig, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_SCALE_ORIGINAL); return 0; }
+            if (mm::MatchesKeybind(c.kbScaleFitW, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_SCALE_FITWIDTH); return 0; }
+            if (mm::MatchesKeybind(c.kbScaleFitWin, vk, ctrlDown, shiftDown, altDown)) { app->HandleCommand(IDM_SCALE_FITWIN); return 0; }
             return 0;
         }
 
-        case WM_KEYUP:
-            if (wp == VK_DOWN) app->holdTracker.OnKeyUp(mm::HoldDir::Down);
-            else if (wp == VK_UP) app->holdTracker.OnKeyUp(mm::HoldDir::Up);
-            else if (wp == VK_LEFT) app->holdTracker.OnKeyUp(mm::HoldDir::Left);
-            else if (wp == VK_RIGHT) app->holdTracker.OnKeyUp(mm::HoldDir::Right);
+        case WM_KEYUP: {
+            uint32_t vk = (uint32_t)wp;
+            const auto& c = app->cfg;
+            if (vk == (c.kbScrollDown & mm::kKeyVkMask) || vk == VK_DOWN) { app->holdTracker.OnKeyUp(mm::HoldDir::Down); app->scroller.NotifyKeyUp(); app->thumbScroller.NotifyKeyUp(); }
+            if (vk == (c.kbScrollUp & mm::kKeyVkMask)   || vk == VK_UP)   { app->holdTracker.OnKeyUp(mm::HoldDir::Up); app->scroller.NotifyKeyUp(); app->thumbScroller.NotifyKeyUp(); }
+            if (vk == (c.kbPrevPage & mm::kKeyVkMask)   || vk == VK_LEFT) { app->holdTracker.OnKeyUp(mm::HoldDir::Left); app->scroller.NotifyKeyUp(); app->thumbScroller.NotifyKeyUp(); }
+            if (vk == (c.kbNextPage & mm::kKeyVkMask)   || vk == VK_RIGHT){ app->holdTracker.OnKeyUp(mm::HoldDir::Right); app->scroller.NotifyKeyUp(); app->thumbScroller.NotifyKeyUp(); }
             return 0;
+        }
 
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -2944,7 +3270,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     if (app.profileStartup) profMark("single_instance_check");
     app.ApplyScrollConfig();
-    app.thumbScroller.SetParams(app.scroller.Params());
 
     // Step 2: Launch Page 0 preload worker in parallel when opening directly into ImageView
     auto preload = std::make_shared<EarlyPreloadState>();

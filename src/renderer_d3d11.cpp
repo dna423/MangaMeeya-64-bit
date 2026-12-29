@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 using Microsoft::WRL::ComPtr;
 
@@ -220,6 +221,13 @@ struct RendererD3D11::Impl {
     ComPtr<ID2D1SolidColorBrush> d2dBadgeZipBrush;
     ComPtr<ID2D1SolidColorBrush> d2dBadgeDirBrush;
     ComPtr<ID2D1SolidColorBrush> d2dMutedBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dScrubBgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dScrubTrackBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dScrubFillBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dScrubHoverBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dScrubDividerBrush;
+    ComPtr<IDWriteTextFormat> scrubFormat;
+    ScrubBarState scrubState;
     D2DAbiStatus d2dStatus;
 
     struct CachedThumbTex {
@@ -231,7 +239,7 @@ struct RendererD3D11::Impl {
     };
     std::unordered_map<uint64_t, CachedThumbTex> thumbTexCache;
     size_t thumbVramUsedBytes = 0;
-    static constexpr size_t kThumbVramBudget = 256ULL * 1024 * 1024;
+    static constexpr size_t kThumbVramBudget = 64ULL * 1024 * 1024;
 
     std::unordered_map<TileKey, CachedTile, TileKeyHash> tileCache;
     size_t vramUsedBytes = 0;
@@ -266,6 +274,11 @@ struct RendererD3D11::Impl {
         d2dBadgeZipBrush.Reset();
         d2dBadgeDirBrush.Reset();
         d2dMutedBrush.Reset();
+        d2dScrubBgBrush.Reset();
+        d2dScrubTrackBrush.Reset();
+        d2dScrubFillBrush.Reset();
+        d2dScrubHoverBrush.Reset();
+        d2dScrubDividerBrush.Reset();
         d2dRt.Reset();
         backBufferRtv.Reset();
     }
@@ -289,6 +302,7 @@ struct RendererD3D11::Impl {
         psLanczosH.Reset();
         psLanczosV.Reset();
         thumbTrimSign.Reset();
+        scrubFormat.Reset();
         badgeFormat.Reset();
         thumbFormat.Reset();
         osdFormat.Reset();
@@ -350,6 +364,14 @@ struct RendererD3D11::Impl {
                     badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                     badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 }
+                if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+                    L"Yu Gothic UI", nullptr,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    13.0f, L"ja-jp", &scrubFormat)) && scrubFormat) {
+                    scrubFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    scrubFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    scrubFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                }
             }
         }
         QueryPerformanceCounter(&q3);
@@ -374,6 +396,11 @@ struct RendererD3D11::Impl {
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.15f, 0.47f, 0.78f, 0.92f), &d2dBadgeZipBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.75f, 0.52f, 0.12f, 0.92f), &d2dBadgeDirBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.65f, 0.68f, 0.72f, 0.85f), &d2dMutedBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.86f), &d2dScrubBgBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.24f, 0.26f, 0.30f, 0.92f), &d2dScrubTrackBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.00f), &d2dScrubFillBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.55f, 0.85f, 0.99f, 0.65f), &d2dScrubHoverBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.95f), &d2dScrubDividerBrush);
                     QueryPerformanceCounter(&q4);
 
                     if (!d2dStatus.tested) {
@@ -910,14 +937,201 @@ struct RendererD3D11::Impl {
         }
     }
 
+    void DrawScrubBarInline() {
+        if (!scrubState.visible || scrubState.edge == 0 || scrubState.totalPages <= 0) return;
+        if (!d2dRt || !d2dScrubBgBrush || !d2dScrubTrackBrush || !d2dScrubFillBrush || !d2dFgBrush || !scrubFormat) return;
+
+        auto r = ComputeScrubBarRects(vpW, vpH, scrubState.edge);
+        if (r.barW < 24.0f || r.barH < 24.0f) return;
+
+        // Outer full-edge bar container (flush to the window edge, zero corner gaps)
+        D2D1_RECT_F barRect = D2D1::RectF(r.barX, r.barY, r.barX + r.barW, r.barY + r.barH);
+        d2dRt->FillRectangle(barRect, d2dScrubBgBrush.Get());
+        // Subtle inner edge divider line separating the docked bar from the page
+        if (!r.vertical) {
+            d2dRt->DrawLine(D2D1::Point2F(r.barX, r.barY), D2D1::Point2F(r.barX + r.barW, r.barY),
+                            d2dScrubTrackBrush.Get(), 1.0f);
+        } else if (scrubState.edge == 2) {
+            d2dRt->DrawLine(D2D1::Point2F(r.barX + r.barW, r.barY), D2D1::Point2F(r.barX + r.barW, r.barY + r.barH),
+                            d2dScrubTrackBrush.Get(), 1.0f);
+        } else {
+            d2dRt->DrawLine(D2D1::Point2F(r.barX, r.barY), D2D1::Point2F(r.barX, r.barY + r.barH),
+                            d2dScrubTrackBrush.Get(), 1.0f);
+        }
+
+        // Track background pill
+        float tRad = std::min(8.0f, r.vertical ? (r.trackW * 0.5f) : (r.trackH * 0.5f));
+        D2D1_RECT_F trRect = D2D1::RectF(r.trackX, r.trackY, r.trackX + r.trackW, r.trackY + r.trackH);
+        d2dRt->FillRoundedRectangle(D2D1::RoundedRect(trRect, tRad, tRad), d2dScrubTrackBrush.Get());
+
+        float anchorX = r.trackX + r.trackW * 0.5f;
+        float anchorY = r.trackY + r.trackH * 0.5f;
+
+        if (scrubState.webtoonMode) {
+            // Continuous % slider (MangaDex vertical-read parity: no page boundaries!)
+            float pct = (float)std::clamp(scrubState.webtoonPct, 0.0, 1.0);
+            if (!r.vertical) {
+                float fillX = r.trackX + r.trackW * pct;
+                if (fillX > r.trackX + 2.0f) {
+                    D2D1_RECT_F fr = D2D1::RectF(r.trackX, r.trackY, fillX, r.trackY + r.trackH);
+                    d2dRt->FillRoundedRectangle(D2D1::RoundedRect(fr, tRad, tRad), d2dScrubFillBrush.Get());
+                }
+                float knobX = std::clamp(fillX, r.trackX + tRad, r.trackX + r.trackW - tRad);
+                d2dRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, r.trackY + r.trackH * 0.5f), tRad + 3.0f, tRad + 3.0f),
+                                   d2dScrubFillBrush.Get());
+                int pInt = (int)std::lround(pct * 100.0f);
+                std::wstring pctTxt = std::to_wstring(pInt) + L"%";
+                D2D1_RECT_F lr = D2D1::RectF(r.barX + 4.0f, r.barY, r.trackX - 4.0f, r.barY + r.barH);
+                d2dRt->DrawText(pctTxt.c_str(), (UINT32)pctTxt.size(), scrubFormat.Get(), lr, d2dFgBrush.Get(),
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                float tipFrac = (scrubState.hovering || scrubState.dragging) ? (float)std::clamp(scrubState.hoverPct, 0.0, 1.0) : pct;
+                anchorX = r.trackX + r.trackW * tipFrac;
+                anchorY = r.barY;
+            } else {
+                float fillY = r.trackY + r.trackH * pct;
+                if (fillY > r.trackY + 2.0f) {
+                    D2D1_RECT_F fr = D2D1::RectF(r.trackX, r.trackY, r.trackX + r.trackW, fillY);
+                    d2dRt->FillRoundedRectangle(D2D1::RoundedRect(fr, tRad, tRad), d2dScrubFillBrush.Get());
+                }
+                float knobY = std::clamp(fillY, r.trackY + tRad, r.trackY + r.trackH - tRad);
+                d2dRt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.trackX + r.trackW * 0.5f, knobY), tRad + 3.0f, tRad + 3.0f),
+                                   d2dScrubFillBrush.Get());
+                int pInt = (int)std::lround(pct * 100.0f);
+                std::wstring pctTxt = std::to_wstring(pInt) + L"%";
+                D2D1_RECT_F lr = D2D1::RectF(r.barX, r.barY + 4.0f, r.barX + r.barW, r.trackY - 4.0f);
+                d2dRt->DrawText(pctTxt.c_str(), (UINT32)pctTxt.size(), scrubFormat.Get(), lr, d2dFgBrush.Get(),
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                float tipFrac = (scrubState.hovering || scrubState.dragging) ? (float)std::clamp(scrubState.hoverPct, 0.0, 1.0) : pct;
+                anchorY = r.trackY + r.trackH * tipFrac;
+                anchorX = (scrubState.edge == 2) ? (r.barX + r.barW) : r.barX;
+            }
+        } else {
+            // Discrete segmented page bar (MangaDex parity: rounded segments + cyan active pill + end numbers!)
+            int n = std::max(1, scrubState.totalPages);
+            int cur = std::clamp(scrubState.currentPage, 0, n - 1);
+            float trackLen = r.vertical ? r.trackH : r.trackW;
+            float segLen = trackLen / (float)n;
+
+            auto segRect = [&](int idx) -> D2D1_RECT_F {
+                if (!r.vertical) {
+                    float sx0 = r.trackX + idx * segLen;
+                    return D2D1::RectF(sx0, r.trackY, sx0 + segLen, r.trackY + r.trackH);
+                }
+                float sy0 = r.trackY + idx * segLen;
+                return D2D1::RectF(r.trackX, sy0, r.trackX + r.trackW, sy0 + segLen);
+            };
+
+            // Optional hover segment preview highlight
+            if (scrubState.hovering && scrubState.hoverPage >= 0 && scrubState.hoverPage < n && scrubState.hoverPage != cur) {
+                D2D1_RECT_F hr = segRect(scrubState.hoverPage);
+                d2dRt->FillRoundedRectangle(D2D1::RoundedRect(hr, tRad * 0.7f, tRad * 0.7f), d2dScrubHoverBrush.Get());
+            }
+
+            // Active page pill
+            D2D1_RECT_F ar = segRect(cur);
+            float minPill = 10.0f;
+            if (!r.vertical && (ar.right - ar.left) < minPill) {
+                float mid = (ar.left + ar.right) * 0.5f;
+                ar.left = std::clamp(mid - minPill * 0.5f, r.trackX, r.trackX + r.trackW - minPill);
+                ar.right = ar.left + minPill;
+            } else if (r.vertical && (ar.bottom - ar.top) < minPill) {
+                float mid = (ar.top + ar.bottom) * 0.5f;
+                ar.top = std::clamp(mid - minPill * 0.5f, r.trackY, r.trackY + r.trackH - minPill);
+                ar.bottom = ar.top + minPill;
+            }
+            d2dRt->FillRoundedRectangle(D2D1::RoundedRect(ar, tRad, tRad), d2dScrubFillBrush.Get());
+
+            // Crisp thin dividers between segments (skip when segments < 6 px so track stays clean)
+            if (segLen >= 6.0f && d2dScrubDividerBrush) {
+                for (int i = 1; i < n; i++) {
+                    if (!r.vertical) {
+                        float dx = r.trackX + i * segLen;
+                        d2dRt->DrawLine(D2D1::Point2F(dx, r.trackY), D2D1::Point2F(dx, r.trackY + r.trackH),
+                                        d2dScrubDividerBrush.Get(), 1.5f);
+                    } else {
+                        float dy = r.trackY + i * segLen;
+                        d2dRt->DrawLine(D2D1::Point2F(r.trackX, dy), D2D1::Point2F(r.trackX + r.trackW, dy),
+                                        d2dScrubDividerBrush.Get(), 1.5f);
+                    }
+                }
+            }
+
+            // Start/end page labels ("1" ... "47")
+            std::wstring sFirst = std::to_wstring(cur + 1);
+            std::wstring sLast = std::to_wstring(n);
+            if (!r.vertical) {
+                D2D1_RECT_F l1 = D2D1::RectF(r.barX + 4.0f, r.barY, r.trackX - 4.0f, r.barY + r.barH);
+                D2D1_RECT_F l2 = D2D1::RectF(r.trackX + r.trackW + 4.0f, r.barY, r.barX + r.barW - 4.0f, r.barY + r.barH);
+                d2dRt->DrawText(sFirst.c_str(), (UINT32)sFirst.size(), scrubFormat.Get(), l1, d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                d2dRt->DrawText(sLast.c_str(), (UINT32)sLast.size(), scrubFormat.Get(), l2, d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                int tipIdx = (scrubState.hovering && scrubState.hoverPage >= 0) ? scrubState.hoverPage : cur;
+                anchorX = r.trackX + ((float)tipIdx + 0.5f) * segLen;
+                anchorY = r.barY;
+            } else {
+                D2D1_RECT_F l1 = D2D1::RectF(r.barX, r.barY + 4.0f, r.barX + r.barW, r.trackY - 4.0f);
+                D2D1_RECT_F l2 = D2D1::RectF(r.barX, r.trackY + r.trackH + 4.0f, r.barX + r.barW, r.barY + r.barH - 4.0f);
+                d2dRt->DrawText(sFirst.c_str(), (UINT32)sFirst.size(), scrubFormat.Get(), l1, d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                d2dRt->DrawText(sLast.c_str(), (UINT32)sLast.size(), scrubFormat.Get(), l2, d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                int tipIdx = (scrubState.hovering && scrubState.hoverPage >= 0) ? scrubState.hoverPage : cur;
+                anchorY = r.trackY + ((float)tipIdx + 0.5f) * segLen;
+                anchorX = (scrubState.edge == 2) ? (r.barX + r.barW) : r.barX;
+            }
+        }
+
+        // Floating tooltip preview ("22/36 : 22.jpg" or "14%") while hovering or dragging
+        if ((scrubState.hovering || scrubState.dragging) && !scrubState.tooltipText.empty() && dwriteFactory) {
+            float maxTipW = std::min(480.0f, (float)vpW - 40.0f);
+            ComPtr<IDWriteTextLayout> tl;
+            float tipW = 92.0f, tipH = 34.0f;
+            if (SUCCEEDED(dwriteFactory->CreateTextLayout(
+                    scrubState.tooltipText.c_str(), (UINT32)scrubState.tooltipText.size(),
+                    scrubFormat.Get(), maxTipW, 40.0f, &tl)) && tl) {
+                tl->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                tl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                tl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                DWRITE_TEXT_METRICS tm{};
+                tl->GetMetrics(&tm);
+                tipW = std::clamp(tm.widthIncludingTrailingWhitespace + 26.0f, 64.0f, maxTipW + 26.0f);
+                tipH = std::max(34.0f, tm.height + 14.0f);
+                // Match layout box exactly to the drawn pill rect so horizontal & vertical centering are pixel-perfect!
+                tl->SetMaxWidth(tipW);
+                tl->SetMaxHeight(tipH);
+            }
+            float tx = 0.0f, ty = 0.0f;
+            if (!r.vertical) {
+                tx = std::clamp(anchorX - tipW * 0.5f, 10.0f, (float)vpW - tipW - 10.0f);
+                ty = std::max(10.0f, anchorY - tipH - 10.0f);
+            } else if (scrubState.edge == 2) {
+                tx = anchorX + 10.0f;
+                ty = std::clamp(anchorY - tipH * 0.5f, 10.0f, (float)vpH - tipH - 10.0f);
+            } else {
+                tx = anchorX - tipW - 10.0f;
+                ty = std::clamp(anchorY - tipH * 0.5f, 10.0f, (float)vpH - tipH - 10.0f);
+            }
+            D2D1_ROUNDED_RECT tr = D2D1::RoundedRect(D2D1::RectF(tx, ty, tx + tipW, ty + tipH), 7.0f, 7.0f);
+            d2dRt->FillRoundedRectangle(tr, d2dScrubBgBrush.Get());
+            d2dRt->DrawRoundedRectangle(tr, d2dScrubFillBrush.Get(), 1.4f);
+            if (tl) {
+                d2dRt->DrawTextLayout(D2D1::Point2F(tx, ty), tl.Get(), d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            } else {
+                d2dRt->DrawText(scrubState.tooltipText.c_str(), (UINT32)scrubState.tooltipText.size(),
+                                scrubFormat.Get(), D2D1::RectF(tx, ty, tx + tipW, ty + tipH),
+                                d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+    }
+
     void DrawOsd(const std::wstring& text, int fontPx = 18) {
-        if (text.empty() || !d2dRt || !d2dBgBrush || !d2dFgBrush) return;
+        bool hasOsd = (!text.empty() && d2dBgBrush && d2dFgBrush);
+        bool hasScrub = (scrubState.visible && scrubState.edge != 0 && scrubState.totalPages > 0);
+        if ((!hasOsd && !hasScrub) || !d2dRt) return;
         // Mandatory review rule: unbind D3D11 RTVs before Direct2D BeginDraw()/EndDraw()!
         ID3D11RenderTargetView* nullRtv = nullptr;
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
 
         d2dRt->BeginDraw();
-        DrawOsdInline(text, fontPx);
+        if (hasOsd) DrawOsdInline(text, fontPx);
+        if (hasScrub) DrawScrubBarInline();
         HRESULT hrEnd = d2dRt->EndDraw();
         if (FAILED(hrEnd)) {
             LogFmt(LogLevel::Warn, "d2dRt->EndDraw failed: hr=0x%08lX", (unsigned long)hrEnd);
@@ -1041,8 +1255,55 @@ bool RendererD3D11::GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& o
     return true;
 }
 
+void RendererD3D11::SetScrubBarState(const ScrubBarState& state) {
+    if (impl_) impl_->scrubState = state;
+}
+
+ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge) {
+    ScrubBarRects out{};
+    if (edge == 1) {
+        // Full-width docked bottom bar (double track height: 24 px inside 54 px bar)
+        out.barX = 0.0f;
+        out.barW = std::max(120.0f, (float)vpW);
+        out.barH = 54.0f;
+        out.barY = (float)vpH - out.barH;
+        float labelPad = 56.0f;
+        out.trackX = out.barX + labelPad;
+        out.trackW = std::max(40.0f, out.barW - labelPad * 2.0f);
+        out.trackH = 24.0f;
+        out.trackY = out.barY + (out.barH - out.trackH) * 0.5f;
+        out.vertical = false;
+    } else if (edge == 2 || edge == 3) {
+        // Full-height docked left or right vertical bar (double track width: 24 px inside 54 px bar)
+        out.barW = 54.0f;
+        out.barH = std::max(120.0f, (float)vpH);
+        out.barX = (edge == 2) ? 0.0f : ((float)vpW - out.barW);
+        out.barY = 0.0f;
+        float labelPad = 36.0f;
+        out.trackW = 24.0f;
+        out.trackX = out.barX + (out.barW - out.trackW) * 0.5f;
+        out.trackY = out.barY + labelPad;
+        out.trackH = std::max(40.0f, out.barH - labelPad * 2.0f);
+        out.vertical = true;
+    }
+    return out;
+}
+
 void RendererD3D11::InvalidateAllVramTiles() {
     impl_->ClearTileCache();
+}
+
+void RendererD3D11::EvictPageKeys(const std::vector<uint64_t>& pageKeys) {
+    if (!impl_ || pageKeys.empty() || impl_->tileCache.empty()) return;
+    std::unordered_set<uint64_t> dropSet(pageKeys.begin(), pageKeys.end());
+    for (auto it = impl_->tileCache.begin(); it != impl_->tileCache.end(); ) {
+        if (dropSet.count(it->first.pageKey) != 0) {
+            impl_->vramUsedBytes -= it->second.vramBytes;
+            it = impl_->tileCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void RendererD3D11::Resize(int width, int height) {

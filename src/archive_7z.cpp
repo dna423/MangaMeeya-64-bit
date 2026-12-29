@@ -405,7 +405,37 @@ struct ArchiveSlot {
     std::string formatName;
     std::vector<PooledHandle> handles;
     size_t activeCheckouts = 0;
+    uint64_t lastUsedSeq = 0;
 };
+
+constexpr size_t kMaxIdleArchiveSlots = 24;
+
+std::wstring NormalizeArcPathForFolderMatch(std::wstring p) {
+    if (p.rfind(L"\\\\?\\", 0) == 0) p.erase(0, 4);
+    for (wchar_t& c : p) {
+        if (c == L'/') c = L'\\';
+        else if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    }
+    while (p.size() > 3 && p.back() == L'\\') p.pop_back();
+    return p;
+}
+
+std::wstring ParentDirNormArc(const std::wstring& normPath) {
+    size_t sl = normPath.find_last_of(L'\\');
+    if (sl == std::wstring::npos) return {};
+    if (sl == 2 && normPath[1] == L':') return normPath.substr(0, 3);
+    return normPath.substr(0, sl);
+}
+
+bool IsSameOrAncestorArcFolder(const std::wstring& candFolderNorm, const std::wstring& activeFolderNorm) {
+    if (candFolderNorm.empty() || activeFolderNorm.empty()) return false;
+    if (candFolderNorm == activeFolderNorm) return true;
+    // Keep non-root ancestor folders (e.g. Folder A when entering Folder A\Folder 1), never pin drive root C:\.
+    return candFolderNorm.size() > 3 &&
+           activeFolderNorm.size() > candFolderNorm.size() &&
+           activeFolderNorm.compare(0, candFolderNorm.size(), candFolderNorm) == 0 &&
+           activeFolderNorm[candFolderNorm.size()] == L'\\';
+}
 
 } // namespace
 
@@ -420,6 +450,7 @@ struct ArchiveEngine::Impl {
     std::mutex mutex;
     std::condition_variable cv;
     std::unordered_map<std::wstring, ArchiveSlot> pool;
+    uint64_t nextUseSeq = 1;
 
     ~Impl() {
         EvictAll();
@@ -611,6 +642,7 @@ struct ArchiveEngine::Impl {
                 if (!slot.handles[i].inUse) {
                     slot.handles[i].inUse = true;
                     slot.activeCheckouts++;
+                    slot.lastUsedSeq = nextUseSeq++;
                     lease.arc = slot.handles[i].arc;
                     lease.isSolid = slot.isSolid;
                     lease.formatName = slot.formatName;
@@ -653,6 +685,7 @@ struct ArchiveEngine::Impl {
             size_t idx = slot2.handles.size();
             slot2.handles.push_back(std::move(ph));
             slot2.activeCheckouts++;
+            slot2.lastUsedSeq = nextUseSeq++;
 
             lease.arc = fresh;
             lease.isSolid = solid;
@@ -664,19 +697,75 @@ struct ArchiveEngine::Impl {
 
     void ReleaseHandle(const Lease& lease) {
         if (!lease.arc) return;
-        std::lock_guard<std::mutex> lock(mutex);
-        auto it = pool.find(lease.key.canonicalPath);
-        if (it == pool.end()) {
-            lease.arc->Close();
-            lease.arc->Release();
-            return;
+        std::vector<IInArchive*> toClose;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = pool.find(lease.key.canonicalPath);
+            if (it == pool.end()) {
+                toClose.push_back(lease.arc);
+            } else {
+                auto& slot = it->second;
+                if (lease.handleIdx < slot.handles.size() && slot.handles[lease.handleIdx].arc == lease.arc) {
+                    slot.handles[lease.handleIdx].inUse = false;
+                }
+                if (slot.activeCheckouts > 0) slot.activeCheckouts--;
+                slot.lastUsedSeq = nextUseSeq++;
+
+                // Enforce LRU cap on idle archive handles so rapid browsing never leaks hundreds of 7z handles/buffers.
+                size_t idleCount = 0;
+                for (const auto& [k, s] : pool) {
+                    if (s.activeCheckouts == 0 && !s.evicting) idleCount++;
+                }
+                while (idleCount > kMaxIdleArchiveSlots) {
+                    auto oldestIt = pool.end();
+                    for (auto pit = pool.begin(); pit != pool.end(); ++pit) {
+                        if (pit->second.activeCheckouts > 0 || pit->second.evicting) continue;
+                        if (oldestIt == pool.end() || pit->second.lastUsedSeq < oldestIt->second.lastUsedSeq) {
+                            oldestIt = pit;
+                        }
+                    }
+                    if (oldestIt == pool.end()) break;
+                    for (auto& h : oldestIt->second.handles) {
+                        if (h.arc) toClose.push_back(h.arc);
+                    }
+                    pool.erase(oldestIt);
+                    idleCount--;
+                }
+                cv.notify_all();
+            }
         }
-        auto& slot = it->second;
-        if (lease.handleIdx < slot.handles.size() && slot.handles[lease.handleIdx].arc == lease.arc) {
-            slot.handles[lease.handleIdx].inUse = false;
+        for (auto* a : toClose) {
+            a->Close();
+            a->Release();
         }
-        if (slot.activeCheckouts > 0) slot.activeCheckouts--;
-        cv.notify_all();
+    }
+
+    void EvictOutsideFolder(const std::wstring& keepFolderPath) {
+        std::wstring keepNorm = NormalizeArcPathForFolderMatch(keepFolderPath);
+        std::vector<IInArchive*> toClose;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = pool.begin(); it != pool.end(); ) {
+                if (it->second.activeCheckouts > 0 || it->second.evicting) {
+                    ++it;
+                    continue;
+                }
+                std::wstring parentNorm = ParentDirNormArc(NormalizeArcPathForFolderMatch(it->first));
+                if (!IsSameOrAncestorArcFolder(parentNorm, keepNorm)) {
+                    for (auto& h : it->second.handles) {
+                        if (h.arc) toClose.push_back(h.arc);
+                    }
+                    it = pool.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            cv.notify_all();
+        }
+        for (auto* a : toClose) {
+            a->Close();
+            a->Release();
+        }
     }
 
     void EvictArchive(const std::wstring& path) {
@@ -897,6 +986,10 @@ bool ArchiveEngine::ExtractBatch(
 
 void ArchiveEngine::EvictArchive(const std::wstring& archivePath) {
     impl_->EvictArchive(archivePath);
+}
+
+void ArchiveEngine::EvictOutsideFolder(const std::wstring& keepFolderPath) {
+    impl_->EvictOutsideFolder(keepFolderPath);
 }
 
 void ArchiveEngine::EvictAll() {

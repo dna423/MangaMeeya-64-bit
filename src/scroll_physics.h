@@ -4,13 +4,20 @@
 
 namespace mm {
 
-// 1. Exact MangaMeeya7 Smooth-Scroll Physics (FUN_00495bd0 + FUN_004959e0)
+// 1. Scroll Physics (Exact MangaMeeya7 FUN_00495bd0/9e0 + SmoothDamped anti-stutter mode)
+enum class ScrollCurveMode : uint8_t {
+    MangaMeeyaExact = 0, // Exact FUN_00495bd0 + FUN_004959e0 analytic curve
+    SmoothDamped = 1,    // Velocity-continuous damped glide + rate-matched key-repeat pacing
+};
+
 struct ScrollPhysicsParams {
     bool smoothScroll = true;
+    ScrollCurveMode curveMode = ScrollCurveMode::MangaMeeyaExact;
     double initialSpeedPxPerSec = 0.0;    // SmoothScrollSpeed = 0
     double accelPxPerSec2 = 30000.0;      // SmoothScrollAccel = 30000
-    double maxSpeedPxPerSec = 30000.0;    // 120px / 4ms w/ timeBeginPeriod(1); 0 = uncapped
+    double maxSpeedPxPerSec = 30000.0;    // 0 = uncapped
     double maxFrameDtSec = 0.05;          // Prevents window-drag teleport
+    double dampTauSec = 0.068;            // Exponential ease-out time constant for SmoothDamped
 };
 
 struct ScrollTickResult {
@@ -27,7 +34,11 @@ public:
 
     // Queues a scroll delta (already clamped against scroll bounds by caller).
     // Returns immediate delta if smoothScroll is disabled.
-    ScrollTickResult AddDelta(double dx, double dy, double nowSec);
+    // Set isKeyRepeat=true for WM_KEYDOWN auto-repeats (bit 30) to pace smoothly without starvation.
+    ScrollTickResult AddDelta(double dx, double dy, double nowSec, bool isKeyRepeat = false);
+
+    // Call on WM_KEYUP so SmoothDamped key-repeat holds stop cleanly with minimal tail glide.
+    void NotifyKeyUp();
 
     // Advances physics to nowSec. Returns pixel delta to apply this frame.
     ScrollTickResult Tick(double nowSec);
@@ -48,6 +59,19 @@ private:
     double targetY_ = 0.0;
     double doneX_ = 0.0;
     double doneY_ = 0.0;
+    // Momentum carryover for MangaMeeyaExact mode
+    double lastFinishTimeSec_ = -1.0;
+    double lastSpeedPxPerSec_ = 0.0;
+    double lastDirX_ = 0.0;
+    double lastDirY_ = 0.0;
+    // State for SmoothDamped mode (velocity-continuous glide + key-repeat supply-rate pacing)
+    double vel_ = 0.0;
+    bool holdActive_ = false;
+    double holdCapPxPerSec_ = 0.0;
+    double holdExpireSec_ = -1.0;
+    double lastRepeatTimeSec_ = -1.0;
+    double repDtEmaSec_ = 0.042;
+    double lastRepeatStep_ = 0.0;
 };
 
 // 2. ScrollUnit Resolver (verified against SCROLLINFO offsets in FUN_004a8ef0 / FUN_00473f60)

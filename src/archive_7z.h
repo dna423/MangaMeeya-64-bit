@@ -83,6 +83,8 @@ public:
 
     // Explicitly closes and evicts all pooled 7z.dll handles for an archive (call before Del/IFileOperation!).
     void EvictArchive(const std::wstring& archivePath);
+    // Closes idle pooled 7z.dll handles whose canonical path is outside keepFolderPath.
+    void EvictOutsideFolder(const std::wstring& keepFolderPath);
     void EvictAll();
 
 private:

@@ -34,6 +34,28 @@ struct RenderSettings {
     int osdFontSize = 18;
 };
 
+struct ScrubBarState {
+    bool visible = false;
+    int edge = 1;                // 1 = Bottom, 2 = Left, 3 = Right
+    bool webtoonMode = false;
+    int currentPage = 0;
+    int totalPages = 0;
+    double webtoonPct = 0.0;     // 0.0 .. 1.0
+    bool hovering = false;
+    int hoverPage = -1;
+    double hoverPct = 0.0;
+    bool dragging = false;
+    std::wstring tooltipText;
+};
+
+struct ScrubBarRects {
+    float barX = 0, barY = 0, barW = 0, barH = 0;
+    float trackX = 0, trackY = 0, trackW = 0, trackH = 0;
+    bool vertical = false;
+};
+
+ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge);
+
 struct D2DAbiStatus {
     bool tested = false;
     bool getSizeOk = false;
@@ -100,6 +122,8 @@ public:
     bool RecreateDevice(std::string& errOut);
     // Diagnostic hook to simulate device loss and verify clean recovery.
     void InvalidateAllVramTiles();
+    // Drops cached VRAM tiles belonging to the specified page keys (e.g. trimmed middle pages).
+    void EvictPageKeys(const std::vector<uint64_t>& pageKeys);
 
     D2DAbiStatus GetD2DAbiStatus() const;
 
@@ -167,6 +191,7 @@ public:
     // Diagnostic hook: captures backbuffer center + bottom-right RGB right before Present().
     void SetDiagCaptureEnabled(bool enabled);
     bool GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& outCornerRgb) const;
+    void SetScrubBarState(const ScrubBarState& state);
 
 private:
     struct Impl;

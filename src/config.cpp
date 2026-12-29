@@ -78,6 +78,7 @@ void ClampConfig(AppConfig& c) {
     c.antiRinging = std::clamp(c.antiRinging, 0.0f, 1.0f);
     c.showOsd = std::clamp(c.showOsd, 0, 1);
     c.osdFontSize = std::clamp(c.osdFontSize, 11, 36);
+    c.scrubBarEdge = std::clamp(c.scrubBarEdge, 0, 3);
     c.twoPageMode = std::clamp(c.twoPageMode, 0, 1);
     c.twoPageRtl = std::clamp(c.twoPageRtl, 0, 1);
     c.twoPageCoverSingle = std::clamp(c.twoPageCoverSingle, 0, 1);
@@ -113,12 +114,100 @@ void ClampConfig(AppConfig& c) {
     c.thumbColumn = std::clamp(c.thumbColumn, 1, 20);
     c.thumbWidth = std::clamp(c.thumbWidth, 48, 1024);
     c.thumbHeight = std::clamp(c.thumbHeight, 48, 1024);
+    c.thumbScrollSpeedPct = std::clamp(c.thumbScrollSpeedPct, 2, 100);
     c.cacheDecodedMB = std::clamp(c.cacheDecodedMB, 64, 16384);
     c.cacheVramMB = std::clamp(c.cacheVramMB, 64, 8192);
     c.cacheCompressedMB = std::clamp(c.cacheCompressedMB, 32, 8192);
     c.thumbPreloadPages = std::clamp(c.thumbPreloadPages, 0, 10);
     c.warmParentThumbs = std::clamp(c.warmParentThumbs, 0, 1);
     c.solidSinglePassMaxMB = std::clamp(c.solidSinglePassMaxMB, 16, 1024);
+}
+
+struct KeyNameEntry {
+    uint32_t vk;
+    const char* name;
+};
+
+constexpr KeyNameEntry kKeyNames[] = {
+    { VK_BACK, "Back" },
+    { VK_TAB, "Tab" },
+    { VK_RETURN, "Enter" },
+    { VK_SPACE, "Space" },
+    { VK_PRIOR, "PgUp" },
+    { VK_NEXT, "PgDn" },
+    { VK_END, "End" },
+    { VK_HOME, "Home" },
+    { VK_LEFT, "Left" },
+    { VK_UP, "Up" },
+    { VK_RIGHT, "Right" },
+    { VK_DOWN, "Down" },
+    { VK_INSERT, "Insert" },
+    { VK_DELETE, "Delete" },
+    { VK_ESCAPE, "Esc" },
+    { VK_OEM_PLUS, "=" },
+    { VK_OEM_MINUS, "-" },
+    { VK_OEM_COMMA, "," },
+    { VK_OEM_PERIOD, "." },
+    { VK_OEM_4, "[" },
+    { VK_OEM_6, "]" },
+    { VK_OEM_2, "/" },
+    { VK_OEM_5, "\\" },
+    { VK_OEM_1, ";" },
+    { VK_OEM_7, "'" },
+    { VK_OEM_3, "`" },
+};
+
+std::string ToLowerAscii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+    }
+    return s;
+}
+
+uint32_t ParseSingleKeyName(const std::string& tok) {
+    std::string low = ToLowerAscii(Trim(tok));
+    if (low.empty() || low == "none" || low == "unbound") return 0;
+    if (low.size() == 1) {
+        char c = low[0];
+        if (c >= 'a' && c <= 'z') return (uint32_t)(c - 32);
+        if (c >= '0' && c <= '9') return (uint32_t)c;
+    }
+    if (low.size() >= 2 && low[0] == 'f') {
+        int fn = 0;
+        if (ParseInt(low.substr(1), fn) && fn >= 1 && fn <= 24) {
+            return (uint32_t)(VK_F1 + fn - 1);
+        }
+    }
+    if (low.rfind("vk", 0) == 0) {
+        char* end = nullptr;
+        unsigned long hex = std::strtoul(low.c_str() + 2, &end, 16);
+        if (end != low.c_str() + 2 && hex > 0 && hex < 256) return (uint32_t)hex;
+    }
+    for (const auto& e : kKeyNames) {
+        if (low == ToLowerAscii(e.name)) return e.vk;
+    }
+    if (low == "backspace") return VK_BACK;
+    if (low == "del") return VK_DELETE;
+    if (low == "pageup") return VK_PRIOR;
+    if (low == "pagedown") return VK_NEXT;
+    if (low == "return") return VK_RETURN;
+    return 0;
+}
+
+std::string VkToString(uint32_t vk) {
+    if (vk == 0) return "None";
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        return std::string(1, (char)vk);
+    }
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        return "F" + std::to_string((int)(vk - VK_F1 + 1));
+    }
+    for (const auto& e : kKeyNames) {
+        if (e.vk == vk) return e.name;
+    }
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "VK%02X", (unsigned)(vk & 0xFFu));
+    return buf;
 }
 
 uint32_t Win32BgrToRgb(int colorref) {
@@ -131,7 +220,77 @@ uint32_t Win32BgrToRgb(int colorref) {
 
 } // namespace
 
-// 2. Public API
+// 2. Keybind Helpers
+std::string FormatKeybind(uint32_t kb) {
+    uint32_t vk = kb & kKeyVkMask;
+    if (vk == 0) return "None";
+    std::string out;
+    if (kb & kKeyModCtrl)  out += "Ctrl+";
+    if (kb & kKeyModShift) out += "Shift+";
+    if (kb & kKeyModAlt)   out += "Alt+";
+    out += VkToString(vk);
+    return out;
+}
+
+std::wstring FormatKeybindW(uint32_t kb) {
+    return Utf8ToWide(FormatKeybind(kb));
+}
+
+uint32_t ParseKeybind(const std::string& text) {
+    std::string s = Trim(text);
+    if (s.empty()) return 0;
+    bool ctrl = false, shift = false, alt = false;
+    uint32_t vk = 0;
+    size_t pos = 0;
+    while (pos <= s.size()) {
+        size_t plus = s.find('+', pos);
+        std::string tok = Trim((plus == std::string::npos) ? s.substr(pos) : s.substr(pos, plus - pos));
+        std::string low = ToLowerAscii(tok);
+        if (low == "ctrl" || low == "control") ctrl = true;
+        else if (low == "shift") shift = true;
+        else if (low == "alt" || low == "menu") alt = true;
+        else if (!tok.empty()) vk = ParseSingleKeyName(tok);
+        if (plus == std::string::npos) break;
+        pos = plus + 1;
+    }
+    return (vk == 0) ? 0u : MakeKeybind(vk, ctrl, shift, alt);
+}
+
+bool MatchesKeybind(uint32_t kb, uint32_t vk, bool ctrl, bool shift, bool alt) {
+    uint32_t targetVk = kb & kKeyVkMask;
+    if (targetVk == 0 || targetVk != (vk & kKeyVkMask)) return false;
+    return (((kb & kKeyModCtrl) != 0) == ctrl) &&
+           (((kb & kKeyModShift) != 0) == shift) &&
+           (((kb & kKeyModAlt) != 0) == alt);
+}
+
+void ResetDefaultKeybinds(AppConfig& cfg) {
+    AppConfig def;
+    cfg.kbNextPage      = def.kbNextPage;
+    cfg.kbPrevPage      = def.kbPrevPage;
+    cfg.kbScrollDown    = def.kbScrollDown;
+    cfg.kbScrollUp      = def.kbScrollUp;
+    cfg.kbNextContainer = def.kbNextContainer;
+    cfg.kbPrevContainer = def.kbPrevContainer;
+    cfg.kbPageJumpFwd   = def.kbPageJumpFwd;
+    cfg.kbPageJumpBack  = def.kbPageJumpBack;
+    cfg.kbFirstPage     = def.kbFirstPage;
+    cfg.kbLastPage      = def.kbLastPage;
+    cfg.kbDrillUp       = def.kbDrillUp;
+    cfg.kbToggleThumbs  = def.kbToggleThumbs;
+    cfg.kbFullscreen    = def.kbFullscreen;
+    cfg.kbToggleWebtoon = def.kbToggleWebtoon;
+    cfg.kbToggleTwoPage = def.kbToggleTwoPage;
+    cfg.kbToggleLinear  = def.kbToggleLinear;
+    cfg.kbScaleOrig     = def.kbScaleOrig;
+    cfg.kbScaleFitW     = def.kbScaleFitW;
+    cfg.kbScaleFitWin   = def.kbScaleFitWin;
+    cfg.kbImageProps    = def.kbImageProps;
+    cfg.kbCopyName      = def.kbCopyName;
+    cfg.kbDeleteFile    = def.kbDeleteFile;
+}
+
+// 3. Public API
 std::wstring GetDefaultConfigPath(const std::wstring& exeDir) {
     if (exeDir.empty()) return L"config.ini";
     return exeDir + L"\\config.ini";
@@ -173,6 +332,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             } else if (key == "startFullscreen" && ParseInt(val, iv)) cfg.startFullscreen = iv;
             else if (key == "showOsd" && ParseInt(val, iv)) cfg.showOsd = iv;
             else if (key == "osdFontSize" && ParseInt(val, iv)) cfg.osdFontSize = iv;
+            else if (key == "scrubBarEdge" && ParseInt(val, iv)) cfg.scrubBarEdge = iv;
             else if (key == "twoPageMode" && ParseInt(val, iv)) cfg.twoPageMode = iv;
             else if (key == "twoPageRtl" && ParseInt(val, iv)) cfg.twoPageRtl = iv;
             else if (key == "twoPageCoverSingle" && ParseInt(val, iv)) cfg.twoPageCoverSingle = iv;
@@ -217,6 +377,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "thumbWidth" && ParseInt(val, iv)) cfg.thumbWidth = iv;
             else if (key == "thumbHeight" && ParseInt(val, iv)) cfg.thumbHeight = iv;
             else if (key == "thumbNameMode" && ParseInt(val, iv)) cfg.thumbNameMode = iv;
+            else if (key == "thumbScrollSpeedPct" && ParseInt(val, iv)) cfg.thumbScrollSpeedPct = iv;
         } else if (section == "Cache") {
             if (key == "prepageForward" && ParseInt(val, iv)) cfg.prepageForward = iv;
             else if (key == "prepageBackward" && ParseInt(val, iv)) cfg.prepageBackward = iv;
@@ -230,6 +391,30 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "solidSinglePassMaxMB" && ParseInt(val, iv)) cfg.solidSinglePassMaxMB = iv;
             else if (key == "portableCache" && ParseInt(val, iv)) cfg.portableCache = iv;
             else if (key == "debugLog" && ParseInt(val, iv)) cfg.debugLog = iv;
+        } else if (section == "Keybinds") {
+            uint32_t kb = ParseKeybind(val);
+            if (key == "nextPage") cfg.kbNextPage = kb;
+            else if (key == "prevPage") cfg.kbPrevPage = kb;
+            else if (key == "scrollDown") cfg.kbScrollDown = kb;
+            else if (key == "scrollUp") cfg.kbScrollUp = kb;
+            else if (key == "nextContainer") cfg.kbNextContainer = kb;
+            else if (key == "prevContainer") cfg.kbPrevContainer = kb;
+            else if (key == "pageJumpFwd") cfg.kbPageJumpFwd = kb;
+            else if (key == "pageJumpBack") cfg.kbPageJumpBack = kb;
+            else if (key == "firstPage") cfg.kbFirstPage = kb;
+            else if (key == "lastPage") cfg.kbLastPage = kb;
+            else if (key == "drillUp") cfg.kbDrillUp = kb;
+            else if (key == "toggleThumbs") cfg.kbToggleThumbs = kb;
+            else if (key == "fullscreen") cfg.kbFullscreen = kb;
+            else if (key == "toggleWebtoon") cfg.kbToggleWebtoon = kb;
+            else if (key == "toggleTwoPage") cfg.kbToggleTwoPage = kb;
+            else if (key == "toggleLinear") cfg.kbToggleLinear = kb;
+            else if (key == "scaleOrig") cfg.kbScaleOrig = kb;
+            else if (key == "scaleFitW") cfg.kbScaleFitW = kb;
+            else if (key == "scaleFitWin") cfg.kbScaleFitWin = kb;
+            else if (key == "imageProps") cfg.kbImageProps = kb;
+            else if (key == "copyName") cfg.kbCopyName = kb;
+            else if (key == "deleteFile") cfg.kbDeleteFile = kb;
         }
     }
     ClampConfig(cfg);
@@ -237,7 +422,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
 }
 
 bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
-    char buf[4096]{};
+    char buf[6144]{};
     int n = std::snprintf(
         buf, sizeof(buf),
         "; MangaMeeyaX64 configuration\r\n"
@@ -253,6 +438,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "startFullscreen=%d\r\n"
         "showOsd=%d\r\n"
         "osdFontSize=%d\r\n"
+        "scrubBarEdge=%d\r\n"
         "twoPageMode=%d\r\n"
         "twoPageRtl=%d\r\n"
         "twoPageCoverSingle=%d\r\n"
@@ -297,6 +483,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "thumbWidth=%d\r\n"
         "thumbHeight=%d\r\n"
         "thumbNameMode=%d\r\n"
+        "thumbScrollSpeedPct=%d\r\n"
         "\r\n[Cache]\r\n"
         "prepageForward=%d\r\n"
         "prepageBackward=%d\r\n"
@@ -309,10 +496,33 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "warmParentThumbs=%d\r\n"
         "solidSinglePassMaxMB=%d\r\n"
         "portableCache=%d\r\n"
-        "debugLog=%d\r\n",
+        "debugLog=%d\r\n"
+        "\r\n[Keybinds]\r\n"
+        "nextPage=%s\r\n"
+        "prevPage=%s\r\n"
+        "scrollDown=%s\r\n"
+        "scrollUp=%s\r\n"
+        "nextContainer=%s\r\n"
+        "prevContainer=%s\r\n"
+        "pageJumpFwd=%s\r\n"
+        "pageJumpBack=%s\r\n"
+        "firstPage=%s\r\n"
+        "lastPage=%s\r\n"
+        "drillUp=%s\r\n"
+        "toggleThumbs=%s\r\n"
+        "fullscreen=%s\r\n"
+        "toggleWebtoon=%s\r\n"
+        "toggleTwoPage=%s\r\n"
+        "toggleLinear=%s\r\n"
+        "scaleOrig=%s\r\n"
+        "scaleFitW=%s\r\n"
+        "scaleFitWin=%s\r\n"
+        "imageProps=%s\r\n"
+        "copyName=%s\r\n"
+        "deleteFile=%s\r\n",
         cfg.scaleMode, cfg.origin, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
         cfg.linearLightLanczos, cfg.antiRinging, cfg.bgColorRgb & 0xFFFFFFu, cfg.startFullscreen,
-        cfg.showOsd, cfg.osdFontSize, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
+        cfg.showOsd, cfg.osdFontSize, cfg.scrubBarEdge, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
         cfg.winX, cfg.winY, cfg.winW, cfg.winH, cfg.winMaximized, cfg.allowMultiInstance,
         cfg.smoothScroll, cfg.smoothScrollSpeed, cfg.smoothScrollAccel, cfg.maxSpeedPxPerSec,
         cfg.scrollUnit, cfg.keyBoardHScrollSpeed, cfg.keyBoardVScrollSpeed,
@@ -323,11 +533,33 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         cfg.webtoonWheelStepPct, cfg.webtoonHoldSpeedPxPerSec, cfg.webtoonGapPx,
         cfg.wtSmoothScroll, cfg.wtSmoothScrollAccel, cfg.wtMaxSpeedPxPerSec,
         cfg.wtScrollUnit, cfg.wtKeyBoardHScrollSpeed, cfg.wtHoldToScrollEnabled, cfg.wtHoldDelayMs,
-        cfg.thumbColumn, cfg.thumbWidth, cfg.thumbHeight, cfg.thumbNameMode,
+        cfg.thumbColumn, cfg.thumbWidth, cfg.thumbHeight, cfg.thumbNameMode, cfg.thumbScrollSpeedPct,
         cfg.prepageForward, cfg.prepageBackward, cfg.prepageDebounceMs,
         cfg.cacheDecodedMB, cfg.cacheVramMB, cfg.cacheCompressedMB, cfg.maxDecodeEdge,
         cfg.thumbPreloadPages, cfg.warmParentThumbs, cfg.solidSinglePassMaxMB,
-        cfg.portableCache, cfg.debugLog);
+        cfg.portableCache, cfg.debugLog,
+        FormatKeybind(cfg.kbNextPage).c_str(),
+        FormatKeybind(cfg.kbPrevPage).c_str(),
+        FormatKeybind(cfg.kbScrollDown).c_str(),
+        FormatKeybind(cfg.kbScrollUp).c_str(),
+        FormatKeybind(cfg.kbNextContainer).c_str(),
+        FormatKeybind(cfg.kbPrevContainer).c_str(),
+        FormatKeybind(cfg.kbPageJumpFwd).c_str(),
+        FormatKeybind(cfg.kbPageJumpBack).c_str(),
+        FormatKeybind(cfg.kbFirstPage).c_str(),
+        FormatKeybind(cfg.kbLastPage).c_str(),
+        FormatKeybind(cfg.kbDrillUp).c_str(),
+        FormatKeybind(cfg.kbToggleThumbs).c_str(),
+        FormatKeybind(cfg.kbFullscreen).c_str(),
+        FormatKeybind(cfg.kbToggleWebtoon).c_str(),
+        FormatKeybind(cfg.kbToggleTwoPage).c_str(),
+        FormatKeybind(cfg.kbToggleLinear).c_str(),
+        FormatKeybind(cfg.kbScaleOrig).c_str(),
+        FormatKeybind(cfg.kbScaleFitW).c_str(),
+        FormatKeybind(cfg.kbScaleFitWin).c_str(),
+        FormatKeybind(cfg.kbImageProps).c_str(),
+        FormatKeybind(cfg.kbCopyName).c_str(),
+        FormatKeybind(cfg.kbDeleteFile).c_str());
     if (n <= 0) return false;
 
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,

@@ -1,6 +1,7 @@
 #include "dialogs.h"
 #include "path_sort.h"
 #include "shell_os.h"
+#include <algorithm>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -101,8 +102,11 @@ void AddLvRow(HWND lv, int row, const wchar_t* key, const std::wstring& val) {
     SendMessageW(lv, LVM_SETITEMTEXTW, (WPARAM)row, (LPARAM)&sub);
 }
 
-// 3. Settings Dialog
+// 3. Settings Dialog (5-Tab Layout: General, Smooth Scroll, Webtoon, Memory, Keybinds)
 enum SettingsCtrlId : int {
+    IDC_S_TAB = 3000,
+
+    // General
     IDC_S_SCALE = 3001,
     IDC_S_ORIGIN = 3002,
     IDC_S_TWOPAGE = 3003,
@@ -112,7 +116,12 @@ enum SettingsCtrlId : int {
     IDC_S_OSD_FONT = 3007,
     IDC_S_LINEAR = 3008,
     IDC_S_ANTIRING = 3009,
+    IDC_S_SCRUB_EDGE = 3032,
+    IDC_S_MULTI_INST = 3031,
 
+    // Smooth Scroll
+    IDC_S_PROF_NORMAL = 3040,
+    IDC_S_PROF_WEBTOON = 3041,
     IDC_S_SMOOTH = 3010,
     IDC_S_ACCEL = 3011,
     IDC_S_MAXSPD = 3012,
@@ -122,34 +131,77 @@ enum SettingsCtrlId : int {
     IDC_S_WHEELV = 3016,
     IDC_S_HOLDEN = 3017,
     IDC_S_HOLDDELAY = 3018,
-    IDC_S_PROF_NORMAL = 3040,
-    IDC_S_PROF_WEBTOON = 3041,
+    IDC_S_HOLDSPD = 3042,
 
+    // Webtoon
     IDC_S_WTRATIO = 3019,
     IDC_S_WTWIDTH = 3020,
     IDC_S_WTGAP = 3023,
 
+    // Memory / Thumbnails
     IDC_S_THCOLS = 3024,
     IDC_S_THSIZE = 3025,
+    IDC_S_THSCROLL = 3033,
     IDC_S_THPRELOAD = 3026,
     IDC_S_WARMPARENT = 3027,
     IDC_S_T1MB = 3028,
     IDC_S_T2MB = 3029,
     IDC_S_VRAMMB = 3030,
-    IDC_S_MULTI_INST = 3031,
 
+    // Keybinds
+    IDC_S_KB_BTN_BASE = 3200,
+    IDC_S_KB_CLR_BASE = 3250,
+    IDC_S_KB_RESET = 3290,
+
+    // Footer
     IDC_S_IMPORT = 3101,
     IDC_S_EXPORT = 3102,
     IDC_S_OK = 3103,
     IDC_S_CANCEL = 3104,
 };
 
+struct KeybindFieldDesc {
+    const wchar_t* label;
+    uint32_t AppConfig::* member;
+};
+
+constexpr KeybindFieldDesc kKeybindFields[] = {
+    { L"Next page / pan R",   &AppConfig::kbNextPage },
+    { L"Prev page / pan L",   &AppConfig::kbPrevPage },
+    { L"Scroll down",         &AppConfig::kbScrollDown },
+    { L"Scroll up",           &AppConfig::kbScrollUp },
+    { L"Next zip / folder",   &AppConfig::kbNextContainer },
+    { L"Prev zip / folder",   &AppConfig::kbPrevContainer },
+    { L"Page jump forward",   &AppConfig::kbPageJumpFwd },
+    { L"Page jump back",      &AppConfig::kbPageJumpBack },
+    { L"First page",          &AppConfig::kbFirstPage },
+    { L"Last page",           &AppConfig::kbLastPage },
+    { L"Back / parent grid",  &AppConfig::kbDrillUp },
+    { L"Toggle thumbnails",   &AppConfig::kbToggleThumbs },
+    { L"Toggle fullscreen",   &AppConfig::kbFullscreen },
+    { L"Toggle Webtoon",      &AppConfig::kbToggleWebtoon },
+    { L"Two-page spread",     &AppConfig::kbToggleTwoPage },
+    { L"Linear Lanczos-3",    &AppConfig::kbToggleLinear },
+    { L"Scale: Original",     &AppConfig::kbScaleOrig },
+    { L"Scale: Fit Width",    &AppConfig::kbScaleFitW },
+    { L"Scale: Fit Window",   &AppConfig::kbScaleFitWin },
+    { L"Image properties",    &AppConfig::kbImageProps },
+    { L"Copy archive name",   &AppConfig::kbCopyName },
+    { L"Recycle loose image", &AppConfig::kbDeleteFile },
+};
+constexpr int kKeybindCount = (int)(sizeof(kKeybindFields) / sizeof(kKeybindFields[0]));
+constexpr int kSettingsTabCount = 5;
+
 struct SettingsState {
     bool done = false;
     bool accepted = false;
     bool editingWebtoonProfile = false;
+    int activeTab = 0;
+    int capturingKeyIdx = -1;
     HWND hwnd = nullptr;
+    HWND tab = nullptr;
     HWND tooltip = nullptr;
+    std::vector<HWND> tabCtrls[kSettingsTabCount];
     AppConfig working;
     std::wstring configPath;
 };
@@ -186,6 +238,31 @@ double GetDoubleText(HWND dlg, int id, double fallback) {
     return (end == s.c_str()) ? fallback : v;
 }
 
+void RefreshKeybindButtons(HWND dlg, const AppConfig& c, int capturingIdx) {
+    for (int i = 0; i < kKeybindCount; i++) {
+        std::wstring txt = (i == capturingIdx)
+            ? L"Press key..."
+            : FormatKeybindW(c.*(kKeybindFields[i].member));
+        SetDlgItemTextW(dlg, IDC_S_KB_BTN_BASE + i, txt.c_str());
+    }
+}
+
+void SwitchSettingsTab(SettingsState& st, int newTab) {
+    newTab = std::clamp(newTab, 0, kSettingsTabCount - 1);
+    if (st.capturingKeyIdx >= 0) {
+        st.capturingKeyIdx = -1;
+        RefreshKeybindButtons(st.hwnd, st.working, -1);
+    }
+    st.activeTab = newTab;
+    for (int t = 0; t < kSettingsTabCount; t++) {
+        int sw = (t == newTab) ? SW_SHOW : SW_HIDE;
+        for (HWND h : st.tabCtrls[t]) {
+            if (h) ShowWindow(h, sw);
+        }
+    }
+    if (st.hwnd) InvalidateRect(st.hwnd, nullptr, TRUE);
+}
+
 void LoadScrollProfileControls(HWND dlg, const AppConfig& c, bool webtoon) {
     CheckDlgButton(dlg, IDC_S_PROF_NORMAL, !webtoon ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dlg, IDC_S_PROF_WEBTOON, webtoon ? BST_CHECKED : BST_UNCHECKED);
@@ -199,6 +276,7 @@ void LoadScrollProfileControls(HWND dlg, const AppConfig& c, bool webtoon) {
         SetIntText(dlg, IDC_S_WHEELV, c.mouseWheelVScrollSpeed);
         CheckDlgButton(dlg, IDC_S_HOLDEN, c.holdToScrollEnabled ? BST_CHECKED : BST_UNCHECKED);
         SetIntText(dlg, IDC_S_HOLDDELAY, c.holdDelayMs);
+        SetDoubleText(dlg, IDC_S_HOLDSPD, c.mangaHoldSpeedPxPerSec, L"%.0f");
     } else {
         CheckDlgButton(dlg, IDC_S_SMOOTH, c.wtSmoothScroll ? BST_CHECKED : BST_UNCHECKED);
         SetDoubleText(dlg, IDC_S_ACCEL, c.wtSmoothScrollAccel, L"%.0f");
@@ -209,6 +287,7 @@ void LoadScrollProfileControls(HWND dlg, const AppConfig& c, bool webtoon) {
         SetIntText(dlg, IDC_S_WHEELV, c.webtoonWheelStepPct);
         CheckDlgButton(dlg, IDC_S_HOLDEN, c.wtHoldToScrollEnabled ? BST_CHECKED : BST_UNCHECKED);
         SetIntText(dlg, IDC_S_HOLDDELAY, c.wtHoldDelayMs);
+        SetDoubleText(dlg, IDC_S_HOLDSPD, c.webtoonHoldSpeedPxPerSec, L"%.0f");
     }
 }
 
@@ -222,6 +301,7 @@ void SaveScrollProfileControls(HWND dlg, AppConfig& c, bool webtoon) {
     int wv = GetIntText(dlg, IDC_S_WHEELV, webtoon ? c.webtoonWheelStepPct : c.mouseWheelVScrollSpeed);
     int he = IsDlgButtonChecked(dlg, IDC_S_HOLDEN) == BST_CHECKED ? 1 : 0;
     int hd = GetIntText(dlg, IDC_S_HOLDDELAY, webtoon ? c.wtHoldDelayMs : c.holdDelayMs);
+    double hs = GetDoubleText(dlg, IDC_S_HOLDSPD, webtoon ? c.webtoonHoldSpeedPxPerSec : c.mangaHoldSpeedPxPerSec);
     if (!webtoon) {
         c.smoothScroll = sm;
         c.smoothScrollAccel = ac;
@@ -232,6 +312,7 @@ void SaveScrollProfileControls(HWND dlg, AppConfig& c, bool webtoon) {
         c.mouseWheelVScrollSpeed = wv;
         c.holdToScrollEnabled = he;
         c.holdDelayMs = hd;
+        c.mangaHoldSpeedPxPerSec = hs;
     } else {
         c.wtSmoothScroll = sm;
         c.wtSmoothScrollAccel = ac;
@@ -242,6 +323,7 @@ void SaveScrollProfileControls(HWND dlg, AppConfig& c, bool webtoon) {
         c.webtoonWheelStepPct = wv;
         c.wtHoldToScrollEnabled = he;
         c.wtHoldDelayMs = hd;
+        c.webtoonHoldSpeedPxPerSec = hs;
     }
 }
 
@@ -255,6 +337,8 @@ void PopulateSettingsControls(HWND dlg, const AppConfig& c, bool webtoonProfile)
     SetIntText(dlg, IDC_S_OSD_FONT, c.osdFontSize);
     CheckDlgButton(dlg, IDC_S_LINEAR, c.linearLightLanczos ? BST_CHECKED : BST_UNCHECKED);
     SetDoubleText(dlg, IDC_S_ANTIRING, c.antiRinging, L"%.2f");
+    SendDlgItemMessageW(dlg, IDC_S_SCRUB_EDGE, CB_SETCURSEL, (WPARAM)std::clamp(c.scrubBarEdge, 0, 3), 0);
+    CheckDlgButton(dlg, IDC_S_MULTI_INST, c.allowMultiInstance ? BST_CHECKED : BST_UNCHECKED);
 
     LoadScrollProfileControls(dlg, c, webtoonProfile);
 
@@ -265,11 +349,13 @@ void PopulateSettingsControls(HWND dlg, const AppConfig& c, bool webtoonProfile)
     SetIntText(dlg, IDC_S_THCOLS, c.thumbColumn);
     SetIntText(dlg, IDC_S_THSIZE, c.thumbWidth);
     SetIntText(dlg, IDC_S_THPRELOAD, c.thumbPreloadPages);
+    SetIntText(dlg, IDC_S_THSCROLL, c.thumbScrollSpeedPct);
     CheckDlgButton(dlg, IDC_S_WARMPARENT, c.warmParentThumbs ? BST_CHECKED : BST_UNCHECKED);
     SetIntText(dlg, IDC_S_T1MB, c.cacheDecodedMB);
     SetIntText(dlg, IDC_S_T2MB, c.cacheCompressedMB);
     SetIntText(dlg, IDC_S_VRAMMB, c.cacheVramMB);
-    CheckDlgButton(dlg, IDC_S_MULTI_INST, c.allowMultiInstance ? BST_CHECKED : BST_UNCHECKED);
+
+    RefreshKeybindButtons(dlg, c, -1);
 }
 
 void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
@@ -284,6 +370,9 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
     c.osdFontSize = GetIntText(dlg, IDC_S_OSD_FONT, c.osdFontSize);
     c.linearLightLanczos = IsDlgButtonChecked(dlg, IDC_S_LINEAR) == BST_CHECKED ? 1 : 0;
     c.antiRinging = (float)GetDoubleText(dlg, IDC_S_ANTIRING, c.antiRinging);
+    int se = (int)SendDlgItemMessageW(dlg, IDC_S_SCRUB_EDGE, CB_GETCURSEL, 0, 0);
+    if (se >= 0) c.scrubBarEdge = std::clamp(se, 0, 3);
+    c.allowMultiInstance = IsDlgButtonChecked(dlg, IDC_S_MULTI_INST) == BST_CHECKED ? 1 : 0;
 
     SaveScrollProfileControls(dlg, c, webtoonProfile);
 
@@ -296,17 +385,16 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
     c.thumbWidth = tsz;
     c.thumbHeight = tsz;
     c.thumbPreloadPages = GetIntText(dlg, IDC_S_THPRELOAD, c.thumbPreloadPages);
+    c.thumbScrollSpeedPct = GetIntText(dlg, IDC_S_THSCROLL, c.thumbScrollSpeedPct);
     c.warmParentThumbs = IsDlgButtonChecked(dlg, IDC_S_WARMPARENT) == BST_CHECKED ? 1 : 0;
     c.cacheDecodedMB = GetIntText(dlg, IDC_S_T1MB, c.cacheDecodedMB);
     c.cacheCompressedMB = GetIntText(dlg, IDC_S_T2MB, c.cacheCompressedMB);
     c.cacheVramMB = GetIntText(dlg, IDC_S_VRAMMB, c.cacheVramMB);
-    c.allowMultiInstance = IsDlgButtonChecked(dlg, IDC_S_MULTI_INST) == BST_CHECKED ? 1 : 0;
 }
 
 void AddTooltipW(HWND tt, HWND dlg, HWND target, const wchar_t* text) {
     if (!tt || !dlg || !target || !text) return;
     TOOLINFOW ti{};
-    // Fallback to TTTOOLINFOW_V1_SIZE when comctl32 v5 is loaded (no v6 manifest)!
     ti.cbSize = sizeof(TOOLINFOW);
     ti.hwnd = dlg;
     ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -327,71 +415,6 @@ HWND AddHelpBadge(HWND parent, HWND tt, HFONT boldFont, int x, int y, const wcha
     return b;
 }
 
-LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* st = (SettingsState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-    switch (msg) {
-        case WM_COMMAND:
-            if (!st) break;
-            switch (LOWORD(wp)) {
-                case IDC_S_PROF_NORMAL:
-                    if (st->editingWebtoonProfile) {
-                        SaveScrollProfileControls(hwnd, st->working, true);
-                        st->editingWebtoonProfile = false;
-                        LoadScrollProfileControls(hwnd, st->working, false);
-                    }
-                    return 0;
-                case IDC_S_PROF_WEBTOON:
-                    if (!st->editingWebtoonProfile) {
-                        SaveScrollProfileControls(hwnd, st->working, false);
-                        st->editingWebtoonProfile = true;
-                        LoadScrollProfileControls(hwnd, st->working, true);
-                    }
-                    return 0;
-                case IDC_S_OK:
-                case IDOK:
-                    ReadSettingsControls(hwnd, st->working, st->editingWebtoonProfile);
-                    st->accepted = true;
-                    st->done = true;
-                    return 0;
-                case IDC_S_CANCEL:
-                case IDCANCEL:
-                    st->done = true;
-                    return 0;
-                case IDC_S_IMPORT: {
-                    std::wstring p;
-                    if (PickOpenIniFile(hwnd, p, L"Import Settings INI")) {
-                        if (LoadConfigIni(p, st->working)) {
-                            PopulateSettingsControls(hwnd, st->working, st->editingWebtoonProfile);
-                            MessageBoxW(hwnd, L"Configuration loaded into dialog. Click OK to apply & save.",
-                                        L"Import Config", MB_ICONINFORMATION);
-                        } else {
-                            MessageBoxW(hwnd, L"Failed to read INI file.", L"Import Config", MB_ICONERROR);
-                        }
-                    }
-                    return 0;
-                }
-                case IDC_S_EXPORT: {
-                    ReadSettingsControls(hwnd, st->working, st->editingWebtoonProfile);
-                    std::wstring p;
-                    if (PickSaveIniFile(hwnd, p, L"MangaMeeyaX64_config.ini")) {
-                        if (SaveConfigIni(p, st->working)) {
-                            MessageBoxW(hwnd, L"Configuration exported successfully.",
-                                        L"Export Config", MB_ICONINFORMATION);
-                        } else {
-                            MessageBoxW(hwnd, L"Failed to write INI file.", L"Export Config", MB_ICONERROR);
-                        }
-                    }
-                    return 0;
-                }
-            }
-            break;
-        case WM_CLOSE:
-            if (st) st->done = true;
-            return 0;
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
-
 HWND AddCtrl(HWND parent, HFONT font, const wchar_t* cls, const wchar_t* text,
              DWORD style, int x, int y, int w, int h, int id = 0) {
     HWND c = CreateWindowExW(
@@ -400,6 +423,155 @@ HWND AddCtrl(HWND parent, HFONT font, const wchar_t* cls, const wchar_t* text,
         x, y, w, h, parent, (HMENU)(intptr_t)id, GetModuleHandleW(nullptr), nullptr);
     if (c && font) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
     return c;
+}
+
+HWND AddTabCtrl(SettingsState& st, int tabIdx, HFONT font, const wchar_t* cls, const wchar_t* text,
+                DWORD style, int x, int y, int w, int h, int id = 0) {
+    HWND c = AddCtrl(st.hwnd, font, cls, text, style, x, y, w, h, id);
+    if (c && tabIdx >= 0 && tabIdx < kSettingsTabCount) st.tabCtrls[tabIdx].push_back(c);
+    return c;
+}
+
+HWND AddTabHelpBadge(SettingsState& st, int tabIdx, HFONT boldFont, int x, int y, const wchar_t* tip) {
+    HWND b = AddHelpBadge(st.hwnd, st.tooltip, boldFont, x, y, tip);
+    if (b && tabIdx >= 0 && tabIdx < kSettingsTabCount) st.tabCtrls[tabIdx].push_back(b);
+    return b;
+}
+
+void RunSettingsModalLoop(HWND owner, HWND dlg, SettingsState& st) {
+    if (owner) EnableWindow(owner, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    MSG msg{};
+    while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (st.capturingKeyIdx >= 0 && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+            uint32_t vk = (uint32_t)msg.wParam;
+            if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) {
+                continue;
+            }
+            if (vk == VK_ESCAPE) {
+                st.capturingKeyIdx = -1;
+                RefreshKeybindButtons(dlg, st.working, -1);
+                continue;
+            }
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            st.working.*(kKeybindFields[st.capturingKeyIdx].member) = MakeKeybind(vk, ctrl, shift, alt);
+            st.capturingKeyIdx = -1;
+            RefreshKeybindButtons(dlg, st.working, -1);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            PostMessageW(dlg, WM_CLOSE, 0, 0);
+            continue;
+        }
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (owner) {
+        EnableWindow(owner, TRUE);
+        SetForegroundWindow(owner);
+    }
+    if (IsWindow(dlg)) DestroyWindow(dlg);
+}
+
+LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = (SettingsState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    switch (msg) {
+        case WM_NOTIFY:
+            if (st && lp) {
+                auto* hdr = (NMHDR*)lp;
+                if (hdr->idFrom == IDC_S_TAB && hdr->code == TCN_SELCHANGE) {
+                    int sel = (int)SendMessageW(st->tab, TCM_GETCURSEL, 0, 0);
+                    SwitchSettingsTab(*st, sel);
+                    return 0;
+                }
+            }
+            break;
+        case WM_COMMAND:
+            if (!st) break;
+            {
+                int id = LOWORD(wp);
+                if (id >= IDC_S_KB_BTN_BASE && id < IDC_S_KB_BTN_BASE + kKeybindCount) {
+                    int idx = id - IDC_S_KB_BTN_BASE;
+                    st->capturingKeyIdx = (st->capturingKeyIdx == idx) ? -1 : idx;
+                    RefreshKeybindButtons(hwnd, st->working, st->capturingKeyIdx);
+                    return 0;
+                }
+                if (id >= IDC_S_KB_CLR_BASE && id < IDC_S_KB_CLR_BASE + kKeybindCount) {
+                    int idx = id - IDC_S_KB_CLR_BASE;
+                    st->working.*(kKeybindFields[idx].member) = 0;
+                    st->capturingKeyIdx = -1;
+                    RefreshKeybindButtons(hwnd, st->working, -1);
+                    return 0;
+                }
+                switch (id) {
+                    case IDC_S_KB_RESET:
+                        st->capturingKeyIdx = -1;
+                        ResetDefaultKeybinds(st->working);
+                        RefreshKeybindButtons(hwnd, st->working, -1);
+                        return 0;
+                    case IDC_S_PROF_NORMAL:
+                        if (st->editingWebtoonProfile) {
+                            SaveScrollProfileControls(hwnd, st->working, true);
+                            st->editingWebtoonProfile = false;
+                            LoadScrollProfileControls(hwnd, st->working, false);
+                        }
+                        return 0;
+                    case IDC_S_PROF_WEBTOON:
+                        if (!st->editingWebtoonProfile) {
+                            SaveScrollProfileControls(hwnd, st->working, false);
+                            st->editingWebtoonProfile = true;
+                            LoadScrollProfileControls(hwnd, st->working, true);
+                        }
+                        return 0;
+                    case IDC_S_OK:
+                    case IDOK:
+                        ReadSettingsControls(hwnd, st->working, st->editingWebtoonProfile);
+                        st->accepted = true;
+                        st->done = true;
+                        return 0;
+                    case IDC_S_CANCEL:
+                    case IDCANCEL:
+                        st->done = true;
+                        return 0;
+                    case IDC_S_IMPORT: {
+                        std::wstring p;
+                        if (PickOpenIniFile(hwnd, p, L"Import Settings INI")) {
+                            if (LoadConfigIni(p, st->working)) {
+                                PopulateSettingsControls(hwnd, st->working, st->editingWebtoonProfile);
+                                MessageBoxW(hwnd, L"Configuration loaded into dialog. Click OK to apply & save.",
+                                            L"Import Config", MB_ICONINFORMATION);
+                            } else {
+                                MessageBoxW(hwnd, L"Failed to read INI file.", L"Import Config", MB_ICONERROR);
+                            }
+                        }
+                        return 0;
+                    }
+                    case IDC_S_EXPORT: {
+                        ReadSettingsControls(hwnd, st->working, st->editingWebtoonProfile);
+                        std::wstring p;
+                        if (PickSaveIniFile(hwnd, p, L"MangaMeeyaX64_config.ini")) {
+                            if (SaveConfigIni(p, st->working)) {
+                                MessageBoxW(hwnd, L"Configuration exported successfully.",
+                                            L"Export Config", MB_ICONINFORMATION);
+                            } else {
+                                MessageBoxW(hwnd, L"Failed to write INI file.", L"Export Config", MB_ICONERROR);
+                            }
+                        }
+                        return 0;
+                    }
+                }
+            }
+            break;
+        case WM_CLOSE:
+            if (st) st->done = true;
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void CenterOverOwner(HWND owner, int w, int h, int& outX, int& outY) {
@@ -510,7 +682,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         registered = true;
     }
 
-    int W = 660, H = 600;
+    int W = 680, H = 560;
     int X = 100, Y = 80;
     CenterOverOwner((HWND)hwndOwner, W, H, X, Y);
     HWND dlg = CreateWindowExW(
@@ -518,6 +690,11 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         WS_POPUP | WS_CAPTION | WS_SYSMENU, X, Y, W, H,
         (HWND)hwndOwner, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!dlg) return false;
+
+    RECT cli{};
+    GetClientRect(dlg, &cli);
+    int CW = cli.right - cli.left;
+    int CH = cli.bottom - cli.top;
 
     SettingsState st;
     st.hwnd = dlg;
@@ -531,7 +708,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
                               dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (tt) {
         SetWindowPos(tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 360);
+        SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 380);
         SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 120);
         SendMessageW(tt, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
         SendMessageW(tt, TTM_ACTIVATE, TRUE, 0);
@@ -541,127 +718,240 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     HFONT font = CreateUiFont(14, false);
     HFONT bold = CreateUiFont(14, true);
 
-    // Left column: Viewport & Scroll
-    int lx = 14, lw = 304;
-    AddCtrl(dlg, bold, L"BUTTON", L"Viewport & Display", BS_GROUPBOX, lx, 10, lw, 240);
-    AddCtrl(dlg, font, L"STATIC", L"Scale mode:", 0, lx + 12, 34, 96, 20);
-    HWND cbScale = AddCtrl(dlg, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, lx + 114, 30, 162, 120, IDC_S_SCALE);
+    HWND tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                               WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
+                               12, 10, CW - 24, CH - 62, dlg, (HMENU)(intptr_t)IDC_S_TAB,
+                               GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(tab, WM_SETFONT, (WPARAM)bold, TRUE);
+    st.tab = tab;
+
+    const wchar_t* kTabNames[kSettingsTabCount] = {
+        L"General", L"Smooth Scroll", L"Webtoon", L"Memory", L"Keybinds"
+    };
+    for (int i = 0; i < kSettingsTabCount; i++) {
+        TCITEMW tie{};
+        tie.mask = TCIF_TEXT;
+        tie.pszText = const_cast<wchar_t*>(kTabNames[i]);
+        SendMessageW(tab, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&tie);
+    }
+
+    RECT pageRc = { 12, 10, 12 + (CW - 24), 10 + (CH - 62) };
+    TabCtrl_AdjustRect(tab, FALSE, &pageRc);
+    int px = pageRc.left + 8;
+    int py = pageRc.top + 8;
+    int pw = (pageRc.right - pageRc.left) - 16;
+
+    // --- Tab 0: General (Viewport & Display + Multiple Instances) ---
+    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport & Display", BS_GROUPBOX, px, py, pw, 360);
+    int gx = px + 18, gy = py + 30;
+    AddTabCtrl(st, 0, font, L"STATIC", L"Scale mode:", 0, gx, gy, 130, 20);
+    HWND cbScale = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_SCALE);
     SendMessageW(cbScale, CB_ADDSTRING, 0, (LPARAM)L"Original (100%)");
     SendMessageW(cbScale, CB_ADDSTRING, 0, (LPARAM)L"Fit Width");
     SendMessageW(cbScale, CB_ADDSTRING, 0, (LPARAM)L"Fit Window");
 
-    AddCtrl(dlg, font, L"STATIC", L"Origin anchor:", 0, lx + 12, 62, 96, 20);
-    HWND cbOri = AddCtrl(dlg, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, lx + 114, 58, 162, 120, IDC_S_ORIGIN);
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"STATIC", L"Reading direction:", 0, gx, gy, 130, 20);
+    HWND cbOri = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_ORIGIN);
     SendMessageW(cbOri, CB_ADDSTRING, 0, (LPARAM)L"Top-Left (LTR)");
     SendMessageW(cbOri, CB_ADDSTRING, 0, (LPARAM)L"Top-Right (RTL)");
 
-    AddCtrl(dlg, font, L"BUTTON", L"Two-Page Spread Mode (D)", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 88, 250, 20, IDC_S_TWOPAGE);
-    AddCtrl(dlg, font, L"BUTTON", L"Two-Page RTL (Right = First)", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 110, 250, 20, IDC_S_TWOPAGE_RTL);
-    AddCtrl(dlg, font, L"BUTTON", L"Cover Page Alone in Spread", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 132, 250, 20, IDC_S_COVER_SINGLE);
-    AddCtrl(dlg, font, L"BUTTON", L"Show Archive Name Overlay (5s)", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 154, 255, 20, IDC_S_SHOW_OSD);
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page Spread Mode (D)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 290, 22, IDC_S_TWOPAGE);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page RTL (Right = First)", BS_AUTOCHECKBOX | WS_TABSTOP, gx + 300, gy, 270, 22, IDC_S_TWOPAGE_RTL);
+    gy += 28;
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Cover Page Alone in Spread", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 290, 22, IDC_S_COVER_SINGLE);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Show Archive Name Overlay (5s)", BS_AUTOCHECKBOX | WS_TABSTOP, gx + 300, gy, 270, 22, IDC_S_SHOW_OSD);
 
-    AddCtrl(dlg, font, L"STATIC", L"Overlay font px:", 0, lx + 12, 180, 108, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 124, 177, 50, 22, IDC_S_OSD_FONT);
-    AddCtrl(dlg, font, L"STATIC", L"Anti-ring:", 0, lx + 184, 180, 56, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 242, 177, 36, 22, IDC_S_ANTIRING);
-    AddCtrl(dlg, font, L"BUTTON", L"Linear-Light Lanczos-3 (L)", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 206, 220, 20, IDC_S_LINEAR);
-    AddHelpBadge(dlg, tt, bold, lx + 266, 207,
-                 L"Resizes manga halftones in true linear brightness so gray screentones don't turn dark or muddy.");
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"STATIC", L"Overlay font px:", 0, gx, gy, 130, 20);
+    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + 140, gy - 3, 72, 24, IDC_S_OSD_FONT);
 
-    AddCtrl(dlg, bold, L"BUTTON", L"Scroll Physics", BS_GROUPBOX, lx, 260, lw, 252);
-    AddCtrl(dlg, font, L"BUTTON", L"Normal", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, lx + 14, 282, 90, 20, IDC_S_PROF_NORMAL);
-    AddCtrl(dlg, font, L"BUTTON", L"Webtoon", BS_AUTORADIOBUTTON | WS_TABSTOP, lx + 114, 282, 100, 20, IDC_S_PROF_WEBTOON);
-    AddHelpBadge(dlg, tt, bold, lx + 266, 283,
-                 L"Pick Normal or Webtoon to edit each mode's own scroll speed and feel separately. Both start identical.");
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"STATIC", L"Anti-ring (0.0-1.0):", 0, gx, gy, 130, 20);
+    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + 140, gy - 3, 72, 24, IDC_S_ANTIRING);
+    AddTabHelpBadge(st, 0, bold, gx + 220, gy,
+                    L"Anti-ringing strength (0.00 to 1.00) when resizing with Lanczos-3. "
+                    L"Suppresses bright white halos around crisp black manga ink lines. "
+                    L"Keep at 1.00 for clean ink; lower toward 0.00 for slightly sharper edges with more ringing.");
 
-    AddCtrl(dlg, font, L"BUTTON", L"Smooth Scroll Enabled", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 308, 220, 20, IDC_S_SMOOTH);
-    AddCtrl(dlg, font, L"STATIC", L"Accel (px/s^2):", 0, lx + 12, 334, 108, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 126, 331, 80, 22, IDC_S_ACCEL);
-    AddCtrl(dlg, font, L"STATIC", L"Max speed (0=off):", 0, lx + 12, 360, 112, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 126, 357, 80, 22, IDC_S_MAXSPD);
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Linear-Light Lanczos-3 (L)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 230, 22, IDC_S_LINEAR);
+    AddTabHelpBadge(st, 0, bold, gx + 236, gy + 1,
+                    L"Resizes manga halftones in true linear brightness so gray screentones don't turn dark or muddy.");
 
-    AddCtrl(dlg, font, L"STATIC", L"Scroll unit:", 0, lx + 12, 387, 96, 20);
-    HWND cbUnit = AddCtrl(dlg, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, lx + 114, 383, 148, 120, IDC_S_SCROLLUNIT);
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"STATIC", L"Jump/scrub bar:", 0, gx, gy, 130, 20);
+    HWND cbScrub = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 160, 120, IDC_S_SCRUB_EDGE);
+    SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Off");
+    SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Bottom");
+    SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Left");
+    SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Right");
+    AddTabHelpBadge(st, 0, bold, gx + 310, gy,
+                    L"Auto-hiding page/progress bar (hover near the chosen edge to reveal, click or hold-drag to scrub).");
+
+    gy += 40;
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Allow Multiple Instances", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 240, 22, IDC_S_MULTI_INST);
+    AddTabHelpBadge(st, 0, bold, gx + 246, gy + 1,
+                    L"When unchecked, opening another file/archive reuses this window instead of spawning a second MangaMeeyaX64 process.");
+
+    // --- Tab 1: Smooth Scroll ---
+    AddTabCtrl(st, 1, bold, L"BUTTON", L"Smooth Scroll Physics", BS_GROUPBOX, px, py, pw, 360);
+    int sx = px + 18, sy = py + 30;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Profile:", 0, sx, sy + 1, 70, 20);
+    AddTabCtrl(st, 1, font, L"BUTTON", L"Normal", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, sx + 80, sy, 96, 22, IDC_S_PROF_NORMAL);
+    AddTabCtrl(st, 1, font, L"BUTTON", L"Webtoon", BS_AUTORADIOBUTTON | WS_TABSTOP, sx + 186, sy, 106, 22, IDC_S_PROF_WEBTOON);
+    AddTabHelpBadge(st, 1, bold, sx + 302, sy + 1,
+                    L"Pick Normal or Webtoon to edit each mode's own scroll speed and feel separately.");
+
+    sy += 34;
+    AddTabCtrl(st, 1, font, L"BUTTON", L"Smooth Scroll Enabled", BS_AUTOCHECKBOX | WS_TABSTOP, sx, sy, 230, 22, IDC_S_SMOOTH);
+
+    sy += 34;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Accel (px/s^2):", 0, sx, sy, 140, 20);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 110, 24, IDC_S_ACCEL);
+
+    sy += 34;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Max speed (0=off):", 0, sx, sy, 140, 20);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 110, 24, IDC_S_MAXSPD);
+    AddTabHelpBadge(st, 1, bold, sx + 268, sy,
+                    L"Peak scroll velocity in pixels/sec (0 = uncapped). Also caps Hold-to-Scroll speed when Hold-to-Scroll is enabled.");
+
+    sy += 34;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Scroll unit:", 0, sx, sy, 140, 20);
+    HWND cbUnit = AddTabCtrl(st, 1, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, sx + 150, sy - 4, 180, 120, IDC_S_SCROLLUNIT);
     SendMessageW(cbUnit, CB_ADDSTRING, 0, (LPARAM)L"% of Viewport");
     SendMessageW(cbUnit, CB_ADDSTRING, 0, (LPARAM)L"% of Image");
     SendMessageW(cbUnit, CB_ADDSTRING, 0, (LPARAM)L"Literal Pixels");
-    AddHelpBadge(dlg, tt, bold, lx + 266, 386,
-                 L"% of Viewport = fraction of your screen height. % of Image = fraction of the whole page. Literal Pixels = exact pixel jump.");
+    AddTabHelpBadge(st, 1, bold, sx + 340, sy,
+                    L"% of Viewport = fraction of screen height. % of Image = fraction of whole page. Literal Pixels = exact pixel jump.");
 
-    AddCtrl(dlg, font, L"STATIC", L"Key V / H / Wheel:", 0, lx + 12, 415, 118, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 132, 412, 38, 22, IDC_S_KEYV);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 176, 412, 38, 22, IDC_S_KEYH);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 220, 412, 38, 22, IDC_S_WHEELV);
-    AddHelpBadge(dlg, tt, bold, lx + 266, 415,
-                 L"How far each tap scrolls (using the Scroll unit above):\n"
-                 L"- Key V = Up / Down arrow keys\n"
-                 L"- Key H = Left / Right arrows (when zoomed wider than the window)\n"
-                 L"- Wheel = mouse wheel notch");
+    sy += 36;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Key V / H / Wheel:", 0, sx, sy, 140, 20);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 56, 24, IDC_S_KEYV);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 214, sy - 3, 56, 24, IDC_S_KEYH);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 278, sy - 3, 56, 24, IDC_S_WHEELV);
+    AddTabHelpBadge(st, 1, bold, sx + 344, sy,
+                    L"How far each tap scrolls (using Scroll unit above):\n"
+                    L"- Key V = Up / Down arrow keys\n"
+                    L"- Key H = Left / Right arrows (when zoomed wider than the window)\n"
+                    L"- Wheel = mouse wheel notch");
 
-    AddCtrl(dlg, font, L"BUTTON", L"Hold-to-Scroll (Override Windows)", BS_AUTOCHECKBOX | WS_TABSTOP, lx + 12, 442, 248, 20, IDC_S_HOLDEN);
-    AddHelpBadge(dlg, tt, bold, lx + 266, 443,
-                 L"Replaces Windows' built-in key-repeat pause when holding arrow keys. Leave off if you tune Windows repeat delay directly.");
-    AddCtrl(dlg, font, L"STATIC", L"Hold delay (ms):", 0, lx + 12, 468, 112, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, lx + 126, 465, 66, 22, IDC_S_HOLDDELAY);
+    sy += 38;
+    AddTabCtrl(st, 1, font, L"BUTTON", L"Hold-to-Scroll (Override Windows)", BS_AUTOCHECKBOX | WS_TABSTOP, sx, sy, 265, 22, IDC_S_HOLDEN);
+    AddTabHelpBadge(st, 1, bold, sx + 272, sy + 1,
+                    L"Replaces Windows' built-in key-repeat pause when holding arrow keys. "
+                    L"Speed smoothly ramps up to Hold speed, always capped by Max speed (if > 0).");
 
-    // Right column: Webtoon, Mouse Click & Cache/Thumbs
-    int rx = 330, rw = 304;
-    AddCtrl(dlg, bold, L"BUTTON", L"Webtoon Strip Mode (W)", BS_GROUPBOX, rx, 10, rw, 134);
-    AddCtrl(dlg, font, L"STATIC", L"Auto-detect ratio (0=off):", 0, rx + 12, 36, 154, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 33, 66, 22, IDC_S_WTRATIO);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 36,
-                 L"If a page is super tall and skinny (height divided by width >= this number), Webtoon vertical strip mode turns on automatically. Set 0 to turn it off.");
+    sy += 32;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Hold delay (ms):", 0, sx, sy, 140, 20);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 86, 24, IDC_S_HOLDDELAY);
 
-    AddCtrl(dlg, font, L"STATIC", L"Column width (%):", 0, rx + 12, 66, 140, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 63, 66, 22, IDC_S_WTWIDTH);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 66,
-                 L"How wide the comic strip is compared to your window. 100 = fills screen width; 60-75 = comfy centered column on big monitors.");
+    sy += 32;
+    AddTabCtrl(st, 1, font, L"STATIC", L"Hold speed (px/s):", 0, sx, sy, 140, 20);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 86, 24, IDC_S_HOLDSPD);
+    AddTabHelpBadge(st, 1, bold, sx + 246, sy,
+                    L"Target pixels/sec while holding an arrow key with Hold-to-Scroll enabled. Automatically capped by Max speed when Max speed > 0.");
 
-    AddCtrl(dlg, font, L"STATIC", L"Page gap (px):", 0, rx + 12, 96, 140, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 93, 66, 22, IDC_S_WTGAP);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 96,
-                 L"Empty space between stitched images in Webtoon mode. 0 = images touch seamlessly like one giant scroll.");
+    // --- Tab 2: Webtoon ---
+    AddTabCtrl(st, 2, bold, L"BUTTON", L"Webtoon Strip Mode (W)", BS_GROUPBOX, px, py, pw, 220);
+    int wx = px + 18, wy = py + 34;
+    AddTabCtrl(st, 2, font, L"STATIC", L"Auto-detect ratio (0=off):", 0, wx, wy, 175, 20);
+    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + 185, wy - 3, 86, 24, IDC_S_WTRATIO);
+    AddTabHelpBadge(st, 2, bold, wx + 281, wy,
+                    L"If a page is tall and skinny (height / width >= this number), Webtoon vertical strip mode turns on automatically. Set 0 to disable.");
 
-    AddCtrl(dlg, bold, L"BUTTON", L"App Behavior", BS_GROUPBOX, rx, 154, rw, 58);
-    AddCtrl(dlg, font, L"BUTTON", L"Allow Multiple Instances", BS_AUTOCHECKBOX | WS_TABSTOP, rx + 12, 180, 240, 20, IDC_S_MULTI_INST);
+    wy += 38;
+    AddTabCtrl(st, 2, font, L"STATIC", L"Column width (%):", 0, wx, wy, 175, 20);
+    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + 185, wy - 3, 86, 24, IDC_S_WTWIDTH);
+    AddTabHelpBadge(st, 2, bold, wx + 281, wy,
+                    L"How wide the strip is compared to your window. 100 = fills screen width; 60-75 = comfy centered column on wide monitors.");
 
-    AddCtrl(dlg, bold, L"BUTTON", L"Thumbnails & Memory", BS_GROUPBOX, rx, 224, rw, 288);
-    AddCtrl(dlg, font, L"STATIC", L"Grid columns:", 0, rx + 12, 254, 140, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 251, 66, 22, IDC_S_THCOLS);
-    AddCtrl(dlg, font, L"STATIC", L"Thumbnail size (px):", 0, rx + 12, 284, 140, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 281, 66, 22, IDC_S_THSIZE);
-    AddCtrl(dlg, font, L"STATIC", L"Preload pages/zip:", 0, rx + 12, 314, 140, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 311, 66, 22, IDC_S_THPRELOAD);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 314,
-                 L"While you browse thumbnails, quietly pre-loads the first few pages of visible zips so opening one feels instant.");
+    wy += 38;
+    AddTabCtrl(st, 2, font, L"STATIC", L"Page gap (px):", 0, wx, wy, 175, 20);
+    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + 185, wy - 3, 86, 24, IDC_S_WTGAP);
+    AddTabHelpBadge(st, 2, bold, wx + 281, wy,
+                    L"Empty space between stitched images in Webtoon mode. 0 = images touch seamlessly like one continuous scroll.");
 
-    AddCtrl(dlg, font, L"BUTTON", L"Preload parent folder thumbnails", BS_AUTOCHECKBOX | WS_TABSTOP, rx + 12, 346, 246, 20, IDC_S_WARMPARENT);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 347,
-                 L"While you're reading a manga, quietly creates thumbnails for the folder it sits in so pressing Backspace opens the folder grid instantly.");
+    wy += 46;
+    AddTabCtrl(st, 2, font, L"STATIC",
+               L"Tip: Webtoon scroll speed, Max speed, and Hold-to-Scroll are configured under Smooth Scroll -> Webtoon.",
+               0, wx, wy, pw - 36, 36);
 
-    AddCtrl(dlg, font, L"STATIC", L"Tier-1 Decoded (MB):", 0, rx + 12, 384, 146, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 381, 74, 22, IDC_S_T1MB);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 384,
-                 L"Regular RAM storing ready-to-draw pages for instant 0 ms flips. Higher = more pages stay instant; lower = less RAM used.");
+    // --- Tab 3: Memory & Thumbnails ---
+    AddTabCtrl(st, 3, bold, L"BUTTON", L"Thumbnails & Memory", BS_GROUPBOX, px, py, pw, 340);
+    int mx = px + 18, my = py + 32;
+    AddTabCtrl(st, 3, font, L"STATIC", L"Grid columns:", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THCOLS);
 
-    AddCtrl(dlg, font, L"STATIC", L"Tier-2 Archive (MB):", 0, rx + 12, 416, 146, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 413, 74, 22, IDC_S_T2MB);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 416,
-                 L"Regular RAM storing raw zipped files (JPG/WebP/PNG) already pulled out of .zip/.7z/.rar so we don't unpack them twice. Much smaller than Tier-1.");
+    my += 34;
+    AddTabCtrl(st, 3, font, L"STATIC", L"Thumbnail size (px):", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THSIZE);
 
-    AddCtrl(dlg, font, L"STATIC", L"VRAM Tiles (MB):", 0, rx + 12, 448, 146, 20);
-    AddCtrl(dlg, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, rx + 174, 445, 74, 22, IDC_S_VRAMMB);
-    AddHelpBadge(dlg, tt, bold, rx + 262, 448,
-                 L"Graphics card memory holding crisp resized pictures so scrolling stays sharp and shimmer-free.");
+    my += 34;
+    AddTabCtrl(st, 3, font, L"STATIC", L"Scroll speed (%):", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THSCROLL);
+    AddTabHelpBadge(st, 3, bold, mx + 281, my,
+                    L"Thumbnail grid wheel/scroll speed (% of screen height per notch). Default 12 is half the old speed; try 24 for turbo.");
 
-    // Bottom buttons
-    AddCtrl(dlg, font, L"BUTTON", L"Import INI...", BS_PUSHBUTTON | WS_TABSTOP, 14, H - 76, 110, 28, IDC_S_IMPORT);
-    AddCtrl(dlg, font, L"BUTTON", L"Export INI...", BS_PUSHBUTTON | WS_TABSTOP, 132, H - 76, 110, 28, IDC_S_EXPORT);
-    AddCtrl(dlg, font, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, W - 242, H - 76, 100, 28, IDC_S_OK);
-    AddCtrl(dlg, font, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, W - 134, H - 76, 100, 28, IDC_S_CANCEL);
+    my += 34;
+    AddTabCtrl(st, 3, font, L"STATIC", L"Preload pages/zip:", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THPRELOAD);
+    AddTabHelpBadge(st, 3, bold, mx + 281, my,
+                    L"While browsing thumbnails, quietly pre-loads the cover (Tier-1) and next pages (Tier-2 compressed) of visible zips for instant opening.");
+
+    my += 34;
+    AddTabCtrl(st, 3, font, L"BUTTON", L"Preload parent folder thumbnails", BS_AUTOCHECKBOX | WS_TABSTOP, mx, my, 270, 22, IDC_S_WARMPARENT);
+    AddTabHelpBadge(st, 3, bold, mx + 281, my + 1,
+                    L"While reading, quietly caches thumbnails for the parent folder in SQLite so Backspace opens the grid immediately.");
+
+    my += 38;
+    AddTabCtrl(st, 3, font, L"STATIC", L"Tier-1 Decoded (MB):", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 96, 24, IDC_S_T1MB);
+    AddTabHelpBadge(st, 3, bold, mx + 291, my,
+                    L"Regular RAM storing ready-to-draw pages for instant 0 ms flips. Higher = more pages stay instant; lower = less RAM used.");
+
+    my += 34;
+    AddTabCtrl(st, 3, font, L"STATIC", L"Tier-2 Archive (MB):", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 96, 24, IDC_S_T2MB);
+    AddTabHelpBadge(st, 3, bold, mx + 291, my,
+                    L"Regular RAM storing raw zipped files (JPG/WebP/PNG) already pulled out of .zip/.7z/.rar so we don't unpack them twice.");
+
+    my += 34;
+    AddTabCtrl(st, 3, font, L"STATIC", L"VRAM Tiles (MB):", 0, mx, my, 175, 20);
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 96, 24, IDC_S_VRAMMB);
+    AddTabHelpBadge(st, 3, bold, mx + 291, my,
+                    L"Graphics card memory holding crisp resized pictures so scrolling stays sharp and shimmer-free.");
+
+    // --- Tab 4: Keybinds (22 actions, 2 columns x 11 rows) ---
+    AddTabCtrl(st, 4, font, L"STATIC",
+               L"Click a key button and press your new shortcut (Esc cancels). Mouse: L=next, R=prev, X1/X2=menu.",
+               0, px + 4, py + 8, pw - 150, 22);
+    AddTabCtrl(st, 4, font, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
+               px + pw - 130, py + 4, 126, 26, IDC_S_KB_RESET);
+
+    int colW = (pw - 18) / 2;
+    for (int i = 0; i < kKeybindCount; i++) {
+        int col = i / 11;
+        int row = i % 11;
+        int bx = px + 4 + col * (colW + 14);
+        int by = py + 38 + row * 31;
+        AddTabCtrl(st, 4, font, L"STATIC", kKeybindFields[i].label, 0, bx, by + 3, 146, 20);
+        AddTabCtrl(st, 4, font, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP,
+                   bx + 150, by, 114, 24, IDC_S_KB_BTN_BASE + i);
+        AddTabCtrl(st, 4, font, L"BUTTON", L"x", BS_PUSHBUTTON | WS_TABSTOP,
+                   bx + 268, by, 24, 24, IDC_S_KB_CLR_BASE + i);
+    }
+
+    // Bottom buttons (always visible outside tabs)
+    AddCtrl(dlg, font, L"BUTTON", L"Import INI...", BS_PUSHBUTTON | WS_TABSTOP, 12, CH - 42, 110, 30, IDC_S_IMPORT);
+    AddCtrl(dlg, font, L"BUTTON", L"Export INI...", BS_PUSHBUTTON | WS_TABSTOP, 130, CH - 42, 110, 30, IDC_S_EXPORT);
+    AddCtrl(dlg, font, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, CW - 224, CH - 42, 100, 30, IDC_S_OK);
+    AddCtrl(dlg, font, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, CW - 114, CH - 42, 100, 30, IDC_S_CANCEL);
 
     PopulateSettingsControls(dlg, st.working, st.editingWebtoonProfile);
-    RunModalLoop((HWND)hwndOwner, dlg, st.done);
+    SwitchSettingsTab(st, 0);
+    RunSettingsModalLoop((HWND)hwndOwner, dlg, st);
     DeleteObject(font);
     DeleteObject(bold);
 
