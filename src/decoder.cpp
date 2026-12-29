@@ -902,4 +902,108 @@ bool DecodeImageFromMemory(
     return ok;
 }
 
+bool ProbeImageSizeFromMemory(const uint8_t* data, size_t size, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (!data || size < 10) return false;
+    auto validDims = [](int w, int h) -> bool {
+        return w > 0 && h > 0 && w <= 1000000 && h <= 1000000;
+    };
+
+    ImageFormat fmt = SniffImageFormat(data, size);
+    if (fmt == ImageFormat::Png) {
+        if (size < 24 || std::memcmp(data + 12, "IHDR", 4) != 0) return false;
+        uint32_t w = ReadU32(data + 16, false);
+        uint32_t h = ReadU32(data + 20, false);
+        if (!validDims((int)w, (int)h)) return false;
+        outW = (int)w;
+        outH = (int)h;
+        return true;
+    }
+    if (fmt == ImageFormat::Gif) {
+        int w = (int)ReadU16(data + 6, true);
+        int h = (int)ReadU16(data + 8, true);
+        if (!validDims(w, h)) return false;
+        outW = w;
+        outH = h;
+        return true;
+    }
+    if (fmt == ImageFormat::Bmp) {
+        if (size < 26) return false;
+        int32_t w = (int32_t)ReadU32(data + 18, true);
+        int32_t h = (int32_t)ReadU32(data + 22, true);
+        int64_t ah = (h < 0) ? -(int64_t)h : (int64_t)h;
+        if (w <= 0 || ah <= 0 || w > 1000000 || ah > 1000000) return false;
+        outW = (int)w;
+        outH = (int)ah;
+        return true;
+    }
+    if (fmt == ImageFormat::Webp) {
+        if (size < 30) return false;
+        if (std::memcmp(data + 12, "VP8X", 4) == 0) {
+            int w = 1 + (int)(uint32_t(data[24]) | (uint32_t(data[25]) << 8) | (uint32_t(data[26]) << 16));
+            int h = 1 + (int)(uint32_t(data[27]) | (uint32_t(data[28]) << 8) | (uint32_t(data[29]) << 16));
+            if (!validDims(w, h)) return false;
+            outW = w;
+            outH = h;
+            return true;
+        }
+        if (std::memcmp(data + 12, "VP8L", 4) == 0) {
+            if (data[20] != 0x2F) return false;
+            uint32_t bits = ReadU32(data + 21, true);
+            int w = 1 + (int)(bits & 0x3FFFu);
+            int h = 1 + (int)((bits >> 14) & 0x3FFFu);
+            if (!validDims(w, h)) return false;
+            outW = w;
+            outH = h;
+            return true;
+        }
+        if (std::memcmp(data + 12, "VP8 ", 4) == 0) {
+            if (data[23] != 0x9D || data[24] != 0x01 || data[25] != 0x2A) return false;
+            int w = (int)(ReadU16(data + 26, true) & 0x3FFFu);
+            int h = (int)(ReadU16(data + 28, true) & 0x3FFFu);
+            if (!validDims(w, h)) return false;
+            outW = w;
+            outH = h;
+            return true;
+        }
+        return false;
+    }
+    if (fmt == ImageFormat::Jpeg) {
+        size_t i = 2;
+        int exifOri = 1;
+        while (i + 1 < size) {
+            while (i < size && data[i] != 0xFF) i++;
+            while (i < size && data[i] == 0xFF) i++;
+            if (i >= size) break;
+            uint8_t marker = data[i++];
+            if (marker == 0xD9 || marker == 0xDA) break; // EOI / SOS
+            if (marker == 0x00 || marker == 0x01 || marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7)) {
+                continue;
+            }
+            if (i + 2 > size) break;
+            uint16_t segLen = ReadU16(data + i, false);
+            if (segLen < 2 || i + segLen > size) break;
+            if (marker == 0xE1 && segLen >= 8 && std::memcmp(data + i + 2, "Exif\0\0", 6) == 0) {
+                exifOri = ParseExifOrientation(data + i + 8, segLen - 8);
+            } else if ((marker >= 0xC0 && marker <= 0xC3) ||
+                       (marker >= 0xC5 && marker <= 0xC7) ||
+                       (marker >= 0xC9 && marker <= 0xCB) ||
+                       (marker >= 0xCD && marker <= 0xCF)) {
+                if (segLen < 7) return false;
+                int h = (int)ReadU16(data + i + 3, false);
+                int w = (int)ReadU16(data + i + 5, false);
+                if (exifOri >= 5 && exifOri <= 8) std::swap(w, h);
+                if (!validDims(w, h)) return false;
+                outW = w;
+                outH = h;
+                return true;
+            }
+            i += segLen;
+        }
+        return false;
+    }
+    return false;
+}
+
 } // namespace mm

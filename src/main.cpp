@@ -304,6 +304,14 @@ struct DecodedResultMsg {
     std::string err;
 };
 
+struct PageSizeMsg {
+    uint64_t gen = 0;
+    uint64_t pageId = 0;
+    int pageIndex = -1;
+    int width = 0;
+    int height = 0;
+};
+
 struct EarlyPreloadState {
     std::mutex mtx;
     std::condition_variable cv;
@@ -480,6 +488,7 @@ public:
 
     std::mutex resMtx;
     std::deque<DecodedResultMsg> completed;
+    std::deque<PageSizeMsg> completedSizes;
 
     bool dirty = true;
 
@@ -541,6 +550,15 @@ public:
                 {
                     std::lock_guard<std::mutex> lock(resMtx);
                     completed.push_back(std::move(msg));
+                }
+                if (hwnd) PostMessageW(hwnd, WM_APP_PAGE_DECODED, 0, 0);
+            });
+        cachePool.SetPageSizeCallback(
+            [this](uint64_t imageGen, uint64_t pageId, int pageIndex, int w, int h) {
+                PageSizeMsg sm{ imageGen, pageId, pageIndex, w, h };
+                {
+                    std::lock_guard<std::mutex> lock(resMtx);
+                    completedSizes.push_back(sm);
                 }
                 if (hwnd) PostMessageW(hwnd, WM_APP_PAGE_DECODED, 0, 0);
             });
@@ -1155,6 +1173,57 @@ public:
         }
         FlashOsd(step > 0 ? L"Last archive/folder" : L"First archive/folder", 1.2);
         return false;
+    }
+
+    void DrainCompletedSizes() {
+        std::deque<PageSizeMsg> local;
+        {
+            std::lock_guard<std::mutex> lock(resMtx);
+            local.swap(completedSizes);
+        }
+        if (local.empty() || !webtoonMode || doc.pages.empty()) return;
+
+        bool changed = false;
+        int64_t anchorScrollY = (int64_t)std::floor(scrollY);
+        int64_t heightDeltaAbove = 0;
+        for (const auto& sm : local) {
+            if (sm.gen != doc.gen || sm.width <= 0 || sm.height <= 0) continue;
+            int idx = sm.pageIndex;
+            if (idx < 0 || idx >= (int)doc.pages.size() ||
+                (sm.pageId != 0 && doc.pages[idx].pageKey != sm.pageId)) {
+                idx = -1;
+                if (sm.pageId != 0) {
+                    for (size_t i = 0; i < doc.pages.size(); i++) {
+                        if (doc.pages[i].pageKey == sm.pageId) { idx = (int)i; break; }
+                    }
+                }
+            }
+            if (idx < 0) continue;
+            auto& p = doc.pages[idx];
+            if (p.srcW > 0 && p.srcH > 0) continue;
+            if (idx < (int)doc.webtoonLayout.size()) {
+                int64_t oldH = doc.webtoonLayout[idx].scaledH;
+                int64_t oldY = doc.webtoonLayout[idx].yTop;
+                int tw = doc.webtoonLayout[idx].scaledW;
+                int64_t newH = std::max<int64_t>(1, (int64_t)std::llround((double)sm.height * (double)tw / (double)sm.width));
+                if (!webtoonPageLockedToStep && oldY + oldH <= anchorScrollY + 1) {
+                    heightDeltaAbove += (newH - oldH);
+                }
+            }
+            p.srcW = sm.width;
+            p.srcH = sm.height;
+            changed = true;
+        }
+        if (changed) {
+            doc.totalStripH = mm::ComputeWebtoonLayout(doc.pages, GetWebtoonTargetW(), cfg.webtoonGapPx, 1.4, doc.webtoonLayout);
+            if (webtoonPageLockedToStep && currentPage >= 0 && currentPage < (int)doc.webtoonLayout.size()) {
+                scrollY = (double)doc.webtoonLayout[currentPage].yTop;
+            } else if (heightDeltaAbove != 0) {
+                scrollY += (double)heightDeltaAbove;
+            }
+            ClampScroll();
+            dirty = true;
+        }
     }
 
     void DrainCompletedDecodes() {
@@ -2394,6 +2463,7 @@ public:
         double frameDt = std::clamp(now - lastLoopTimeSec, 0.0, 0.05);
         lastLoopTimeSec = now;
 
+        DrainCompletedSizes();
         DrainCompletedDecodes();
         DrainCompletedThumbs();
 

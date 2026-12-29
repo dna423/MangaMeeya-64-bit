@@ -67,6 +67,10 @@ struct GifHeaderInfo {
 
 GifHeaderInfo PrescanGifHeader(const uint8_t* data, size_t size);
 
+// Header-only dimension probe (JPEG SOF + EXIF, PNG IHDR, WebP VP8/VP8L/VP8X, GIF, BMP).
+// Zero pixel decoding or allocations. Returns false for unsupported/corrupt headers.
+bool ProbeImageSizeFromMemory(const uint8_t* data, size_t size, int& outW, int& outH);
+
 // 3. Main Decoder Entry Point (never throws or exits process on corrupt bytes)
 bool DecodeImageFromMemory(
     const uint8_t* data,

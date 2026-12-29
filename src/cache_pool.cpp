@@ -167,6 +167,7 @@ struct CachePool::Impl {
     ThumbStore* thumbStore = nullptr;
     CachePoolConfig cfg;
     PageReadyFn onPageReady;
+    PageSizeFn onPageSize;
 
     std::atomic<uint64_t> imageGen{ 1 };
     std::atomic<uint64_t> thumbPreloadGen{ 1 };
@@ -462,6 +463,14 @@ struct CachePool::Impl {
         return true;
     }
 
+    void EmitPageSizeIfValid(const CachedPageRequest& req, uint64_t pageId, int pageIndex, const std::vector<uint8_t>& bytes) {
+        if (req.category != CacheJobCategory::ImagePage || !onPageSize || bytes.empty()) return;
+        int w = 0, h = 0;
+        if (ProbeImageSizeFromMemory(bytes.data(), bytes.size(), w, h)) {
+            onPageSize(req.imageGen, pageId, pageIndex, w, h);
+        }
+    }
+
     void RunPageJob(const Job& job) {
         const auto& req = job.req;
         if (job.jobGen != CurrentGenFor(req.category)) {
@@ -499,8 +508,9 @@ struct CachePool::Impl {
         }
         if (skipTier2DueToSpec) return;
 
-        // 2. Tier-2 hit -> decode straight to Tier-1 if desired
+        // 2. Tier-2 hit -> emit header dimensions + decode straight to Tier-1 if desired
         if (t2Hit) {
+            EmitPageSizeIfValid(req, req.pageId, req.pageIndex, *t2Hit);
             if (req.decodeToTier1 && !skipTier1DueToSpec) {
                 DecodeAndPublish(req, job.jobGen, *t2Hit, true);
             }
@@ -516,6 +526,7 @@ struct CachePool::Impl {
                 }
                 return;
             }
+            EmitPageSizeIfValid(req, req.pageId, req.pageIndex, bytes);
             auto sp = std::make_shared<std::vector<uint8_t>>(bytes);
             {
                 std::lock_guard<std::mutex> lock(mtx);
@@ -593,14 +604,21 @@ struct CachePool::Impl {
                     [&](uint32_t extractedRawIdx, std::vector<uint8_t>&& bytes) {
                         bool isTarget = (extractedRawIdx == req.rawIndex && req.decodeToTier1 && !skipTier1DueToSpec);
                         auto sp = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+                        uint64_t extractedPageId = 0;
                         {
                             std::lock_guard<std::mutex> lock(mtx);
                             auto it = rawToPageId.find(extractedRawIdx);
-                            if (it != rawToPageId.end() &&
-                                (req.category != CacheJobCategory::ThumbPreload ||
-                                 IsAllowedThumbPreloadLocked(req.containerPath, false))) {
-                                PutTier2Locked(it->second, sp);
+                            if (it != rawToPageId.end()) {
+                                extractedPageId = it->second;
+                                if (req.category != CacheJobCategory::ThumbPreload ||
+                                    IsAllowedThumbPreloadLocked(req.containerPath, false)) {
+                                    PutTier2Locked(it->second, sp);
+                                }
                             }
+                        }
+                        if (extractedPageId != 0) {
+                            EmitPageSizeIfValid(req, extractedPageId,
+                                                (extractedRawIdx == req.rawIndex) ? req.pageIndex : -1, *sp);
                         }
                         // Immediate display wake-up the instant target entry finishes streaming!
                         if (isTarget) {
@@ -665,6 +683,7 @@ struct CachePool::Impl {
             }
             return;
         }
+        EmitPageSizeIfValid(req, req.pageId, req.pageIndex, bytes);
         auto sp = std::make_shared<std::vector<uint8_t>>(bytes);
         {
             std::lock_guard<std::mutex> lock(mtx);
@@ -940,6 +959,11 @@ void CachePool::Start(ArchiveEngine* archive, ThumbStore* thumbStore, const Cach
     for (int i = 0; i < n; i++) {
         impl_->workers.emplace_back([this]() { impl_->WorkerLoop(); });
     }
+}
+
+void CachePool::SetPageSizeCallback(PageSizeFn onPageSize) {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->onPageSize = std::move(onPageSize);
 }
 
 void CachePool::Stop() {

@@ -82,6 +82,13 @@ using PageReadyFn = std::function<void(
     std::shared_ptr<const DecodedFrame> frame,
     const std::string& err)>;
 
+using PageSizeFn = std::function<void(
+    uint64_t imageGen,
+    uint64_t pageId,
+    int pageIndex,
+    int width,
+    int height)>;
+
 // 2. Unified Two-Tier LRU Cache + Priority Prefetch Worker Pool
 class CachePool {
 public:
@@ -91,6 +98,7 @@ public:
     CachePool& operator=(const CachePool&) = delete;
 
     void Start(ArchiveEngine* archive, ThumbStore* thumbStore, const CachePoolConfig& cfg, PageReadyFn onPageReady);
+    void SetPageSizeCallback(PageSizeFn onPageSize);
     void Stop();
     void UpdateConfig(const CachePoolConfig& cfg);
 
