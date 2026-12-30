@@ -473,6 +473,10 @@ public:
     int scrubHoverPage = -1;
     double scrubHoverPct = 0.0;
     bool mouseLeaveTracked = false;
+    bool cursorHidden = false;
+    POINT lastMouseScreenPt{};
+    bool hasLastMouseScreenPt = false;
+    double lastMouseMoveSec = 0.0;
 
     // OSD flash & 5-second archive-name banner
     std::wstring osdFlashText;
@@ -1471,10 +1475,23 @@ public:
 
         double clampedTargetX = std::clamp(curTargetX + dx, 0.0, maxX);
         double clampedTargetY = std::clamp(curTargetY + dy, 0.0, maxY);
-        double applyDX = clampedTargetX - curTargetX;
-        double applyDY = clampedTargetY - curTargetY;
+        // Never reverse scroll direction if residual target slightly exceeds bounds (e.g. post-resize).
+        double applyDX = (dx > 0.0) ? std::max(0.0, clampedTargetX - curTargetX)
+                       : (dx < 0.0) ? std::min(0.0, clampedTargetX - curTargetX) : 0.0;
+        double applyDY = (dy > 0.0) ? std::max(0.0, clampedTargetY - curTargetY)
+                       : (dy < 0.0) ? std::min(0.0, clampedTargetY - curTargetY) : 0.0;
+        if (std::fabs(applyDX) < 1e-6 && std::fabs(applyDY) < 1e-6) {
+            if (scroller.IsActive()) {
+                bool excessX = (dx > 0.0 && curTargetX > maxX) || (dx < 0.0 && curTargetX < 0.0);
+                bool excessY = (dy > 0.0 && curTargetY > maxY) || (dy < 0.0 && curTargetY < 0.0);
+                if (excessX || excessY) scroller.Cancel();
+            }
+            return;
+        }
+        bool clampedByBound = (std::fabs(applyDX) < std::fabs(dx) - 1e-6) ||
+                              (std::fabs(applyDY) < std::fabs(dy) - 1e-6);
 
-        auto res = scroller.AddDelta(applyDX, applyDY, mm::GetMonotonicTimeSec(), isKeyRepeat);
+        auto res = scroller.AddDelta(applyDX, applyDY, mm::GetMonotonicTimeSec(), isKeyRepeat, !clampedByBound);
         if (!scroller.Params().smoothScroll) {
             scrollX += res.dx;
             scrollY += res.dy;
@@ -1601,6 +1618,31 @@ public:
         dirty = true;
     }
 
+    static constexpr double kFullscreenCursorHideSec = 5.0;
+
+    void SetCursorHidden(bool hide) {
+        if (hide == cursorHidden) return;
+        cursorHidden = hide;
+        if (!hwnd) return;
+        POINT pt{};
+        RECT rc{};
+        if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
+            ScreenToClient(hwnd, &pt);
+            if (PtInRect(&rc, pt)) {
+                SetCursor(hide ? nullptr : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            }
+        }
+    }
+
+    void ResetCursorIdleTimer() {
+        POINT pt{};
+        if (GetCursorPos(&pt)) {
+            lastMouseScreenPt = pt;
+            hasLastMouseScreenPt = true;
+        }
+        lastMouseMoveSec = mm::GetMonotonicTimeSec();
+    }
+
     void ToggleFullscreen() {
         if (!hwnd) return;
         if (!fullscreen) {
@@ -1620,6 +1662,8 @@ public:
                          mi.rcMonitor.bottom - mi.rcMonitor.top,
                          SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             fullscreen = true;
+            SetCursorHidden(false);
+            ResetCursorIdleTimer();
         } else {
             SetWindowLongW(hwnd, GWL_STYLE, savedStyle);
             if (mainMenu) SetMenu(hwnd, mainMenu);
@@ -1628,6 +1672,7 @@ public:
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             fullscreen = false;
+            SetCursorHidden(false);
         }
         SyncMenuChecks();
         dirty = true;
@@ -2360,8 +2405,10 @@ public:
         AppendMenuW(m, MF_STRING, IDM_OPEN_FOLDER, L"Open Parent in Explorer");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
+        SetCursorHidden(false);
         TrackPopupMenu(m, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
         DestroyMenu(m);
+        ResetCursorIdleTimer();
     }
 
     void HandleCommand(UINT id) {
@@ -2545,9 +2592,13 @@ public:
                 webtoonPageLockedToStep = false;
                 double curTargetY = scrollY + padScroller.RemainingY();
                 double nextY = std::clamp(curTargetY + dy, 0.0, maxY);
-                padScroller.AddDelta(0.0, nextY - curTargetY, mm::GetMonotonicTimeSec(), false);
-                if (webtoonMode) SchedulePrefetch();
-                dirty = true;
+                double applyDY = (dy > 0.0) ? std::max(0.0, nextY - curTargetY)
+                               : (dy < 0.0) ? std::min(0.0, nextY - curTargetY) : 0.0;
+                if (std::fabs(applyDY) >= 1e-6) {
+                    padScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
+                    if (webtoonMode) SchedulePrefetch();
+                    dirty = true;
+                }
                 break;
             }
             case mm::PadAction::NextContainer: OpenSiblingContainer(1, false, true); break;
@@ -2721,6 +2772,20 @@ public:
                 ClampScroll();
                 if (webtoonMode) SchedulePrefetch();
                 dirty = true;
+            }
+        }
+
+        // Auto-hide cursor in fullscreen after 5s without real mouse movement
+        if (fullscreen && !cursorHidden && !inMenuLoop && !fsMenuShown && !scrubDragging &&
+            !smokeTest && hwnd && GetForegroundWindow() == hwnd &&
+            (now - lastMouseMoveSec) >= kFullscreenCursorHideSec) {
+            POINT pt{};
+            RECT rc{};
+            if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
+                ScreenToClient(hwnd, &pt);
+                if (PtInRect(&rc, pt)) {
+                    SetCursorHidden(true);
+                }
             }
         }
 
@@ -2984,6 +3049,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->holdTracker.ResetAll();
             app->leftDragging = false;
             app->scrubDragging = false;
+            app->SetCursorHidden(false);
             return 0;
 
         case WM_CAPTURECHANGED:
@@ -3004,8 +3070,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->holdTracker.ResetAll();
                 app->leftDragging = false;
                 app->scrubDragging = false;
+                app->SetCursorHidden(false);
+            } else {
+                app->ResetCursorIdleTimer();
             }
             return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT && app->fullscreen && app->cursorHidden &&
+                !app->inMenuLoop && GetForegroundWindow() == hwnd) {
+                SetCursor(nullptr);
+                return TRUE;
+            }
+            break;
 
         case WM_COMMAND:
             app->HandleCommand(LOWORD(wp));
@@ -3067,10 +3144,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_ENTERMENULOOP:
             app->inMenuLoop = true;
+            app->SetCursorHidden(false);
             return 0;
 
         case WM_EXITMENULOOP:
             app->inMenuLoop = false;
+            app->ResetCursorIdleTimer();
             return 0;
 
         case WM_CLOSE:
@@ -3084,6 +3163,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSEMOVE: {
             int mx = GET_X_LPARAM(lp);
             int my = GET_Y_LPARAM(lp);
+            POINT screenPt{};
+            bool gotScreen = (GetCursorPos(&screenPt) != 0);
+            bool mouseMoved = false;
+            if (gotScreen) {
+                if (!app->hasLastMouseScreenPt) {
+                    app->lastMouseScreenPt = screenPt;
+                    app->hasLastMouseScreenPt = true;
+                    app->lastMouseMoveSec = mm::GetMonotonicTimeSec();
+                } else if (screenPt.x != app->lastMouseScreenPt.x || screenPt.y != app->lastMouseScreenPt.y) {
+                    app->lastMouseScreenPt = screenPt;
+                    app->lastMouseMoveSec = mm::GetMonotonicTimeSec();
+                    mouseMoved = true;
+                    if (app->cursorHidden) app->SetCursorHidden(false);
+                } else if (app->cursorHidden) {
+                    // Ignore phantom WM_MOUSEMOVE synthesized by focus/menu/redraw so thumbnails stay put.
+                    return 0;
+                }
+            }
+            (void)mouseMoved;
             if (!app->mouseLeaveTracked) {
                 TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&tme);
@@ -3220,9 +3318,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 double maxY = std::max(0.0, (double)app->thumbLayout.totalH - (double)app->renderer.ViewportH());
                 double curTY = app->thumbScrollY + app->thumbScroller.RemainingY();
                 double step = std::max(60.0, (double)app->renderer.ViewportH() * ((double)app->cfg.thumbScrollSpeedPct / 100.0));
-                double nextTY = std::clamp(curTY - notches * step, 0.0, maxY);
-                app->thumbScroller.AddDelta(0.0, nextTY - curTY, mm::GetMonotonicTimeSec());
-                app->dirty = true;
+                double reqDY = -notches * step;
+                double nextTY = std::clamp(curTY + reqDY, 0.0, maxY);
+                double applyDY = (reqDY > 0.0) ? std::max(0.0, nextTY - curTY)
+                               : (reqDY < 0.0) ? std::min(0.0, nextTY - curTY) : 0.0;
+                if (std::fabs(applyDY) >= 1e-6) {
+                    app->thumbScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
+                    app->dirty = true;
+                }
                 return 0;
             }
             if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0) {

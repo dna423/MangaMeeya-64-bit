@@ -8,7 +8,7 @@
 namespace mm {
 
 // 1. Scroll Physics (Exact MangaMeeya7 FUN_00495bd0/9e0 + SmoothDamped anti-stutter mode)
-ScrollTickResult SmoothScroller::AddDelta(double dx, double dy, double nowSec, bool isKeyRepeat) {
+ScrollTickResult SmoothScroller::AddDelta(double dx, double dy, double nowSec, bool isKeyRepeat, bool allowRepeatBuffer) {
     ScrollTickResult res;
     if (std::fabs(dx) < 1e-6 && std::fabs(dy) < 1e-6) {
         res.active = active_;
@@ -38,7 +38,7 @@ ScrollTickResult SmoothScroller::AddDelta(double dx, double dy, double nowSec, b
         }
 
         double mag = std::hypot(dx, dy);
-        if (isKeyRepeat && mag > 1e-6) {
+        if (isKeyRepeat && allowRepeatBuffer && mag > 1e-6) {
             if (lastRepeatTimeSec_ >= 0.0) {
                 double rdt = nowSec - lastRepeatTimeSec_;
                 if (rdt >= 0.015 && rdt <= 0.12) {
