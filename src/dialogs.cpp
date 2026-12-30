@@ -109,6 +109,7 @@ enum SettingsCtrlId : int {
     // General
     IDC_S_SCALE = 3001,
     IDC_S_ORIGIN = 3002,
+    IDC_S_VIEWPOS = 3035,
     IDC_S_TWOPAGE = 3003,
     IDC_S_TWOPAGE_RTL = 3004,
     IDC_S_COVER_SINGLE = 3005,
@@ -384,6 +385,7 @@ void SaveScrollProfileControls(HWND dlg, AppConfig& c, bool webtoon) {
 void PopulateSettingsControls(HWND dlg, const AppConfig& c, bool webtoonProfile) {
     SendDlgItemMessageW(dlg, IDC_S_SCALE, CB_SETCURSEL, (WPARAM)c.scaleMode, 0);
     SendDlgItemMessageW(dlg, IDC_S_ORIGIN, CB_SETCURSEL, (WPARAM)c.origin, 0);
+    SendDlgItemMessageW(dlg, IDC_S_VIEWPOS, CB_SETCURSEL, (WPARAM)std::clamp(c.viewingPosition, 0, 6), 0);
     CheckDlgButton(dlg, IDC_S_TWOPAGE, c.twoPageMode ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dlg, IDC_S_TWOPAGE_RTL, c.twoPageRtl ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dlg, IDC_S_COVER_SINGLE, c.twoPageCoverSingle ? BST_CHECKED : BST_UNCHECKED);
@@ -431,6 +433,8 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, bool webtoonProfile) {
     if (sm >= 0) c.scaleMode = sm;
     int ori = (int)SendDlgItemMessageW(dlg, IDC_S_ORIGIN, CB_GETCURSEL, 0, 0);
     if (ori >= 0) c.origin = ori;
+    int vp = (int)SendDlgItemMessageW(dlg, IDC_S_VIEWPOS, CB_GETCURSEL, 0, 0);
+    if (vp >= 0) c.viewingPosition = std::clamp(vp, 0, 6);
     c.twoPageMode = IsDlgButtonChecked(dlg, IDC_S_TWOPAGE) == BST_CHECKED ? 1 : 0;
     c.twoPageRtl = IsDlgButtonChecked(dlg, IDC_S_TWOPAGE_RTL) == BST_CHECKED ? 1 : 0;
     c.twoPageCoverSingle = IsDlgButtonChecked(dlg, IDC_S_COVER_SINGLE) == BST_CHECKED ? 1 : 0;
@@ -853,6 +857,19 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     HWND cbOri = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_ORIGIN);
     SendMessageW(cbOri, CB_ADDSTRING, 0, (LPARAM)L"Top-Left (LTR)");
     SendMessageW(cbOri, CB_ADDSTRING, 0, (LPARAM)L"Top-Right (RTL)");
+
+    gy += 34;
+    AddTabCtrl(st, 0, font, L"STATIC", L"Viewing position:", 0, gx, gy, 130, 20);
+    HWND cbVp = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 240, 200, IDC_S_VIEWPOS);
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Reading-Direction Dependent");
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Left");
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Right");
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Horizontally");
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Vertically");
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Middle");
+    SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Pan Lock (hold last position)");
+    AddTabHelpBadge(st, 0, bold, gx + 388, gy,
+                    L"Where each newly opened page starts scrolled. Center Horizontally (default) centers wide spreads while keeping portrait pages at the top. Pan Lock keeps the previous page's relative scroll %.");
 
     gy += 34;
     AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page Spread Mode (D)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 290, 22, IDC_S_TWOPAGE);

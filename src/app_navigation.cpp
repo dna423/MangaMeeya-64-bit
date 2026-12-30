@@ -484,7 +484,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     // Hold the currently displayed frame until the incoming page finishes decoding (zero grey flash!)
     SnapshotHeldFrame();
 
-    scroller.Cancel();
+    CancelAllScrolls();
     thumbPool.CancelAll();
     // Keep any in-flight preload for containerPath alive while aborting unrelated offscreen archives
     cachePool.BumpThumbPreloadGen(containerPath);
@@ -614,7 +614,7 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     using namespace mm::app;
     if (!pre.ok) return false;
     SnapshotHeldFrame();
-    scroller.Cancel();
+    CancelAllScrolls();
     thumbPool.CancelAll();
     cachePool.BumpThumbPreloadGen(pre.containerPath);
     renderer.ClearThumbTextures();
@@ -729,6 +729,9 @@ bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allow
         }
     }
     if (curIdx < 0) return false;
+    if (viewMode == AppViewMode::ImageView && !webtoonMode) {
+        SavePanLockPosition();
+    }
 
     int step = (delta > 0) ? 1 : -1;
     int tries = 0;
@@ -760,6 +763,7 @@ void ViewerApp::RotateCurrentPageCW() {
         FlashOsd(L"Rotate disabled in Webtoon mode", 1.4);
         return;
     }
+    SavePanLockPosition();
     auto& pg = doc.pages[currentPage];
     pg.rotation = (uint8_t)((pg.rotation + 1u) & 3u);
     bool saved = false;
@@ -767,7 +771,7 @@ void ViewerApp::RotateCurrentPageCW() {
         saved = rotationStore.Set(pg.contentHash, pg.rotation);
     }
     heldFrameValid = false;
-    scroller.Cancel();
+    CancelAllScrolls();
     AnchorPageScroll();
     ClampScroll();
     static const wchar_t* kLabels[4] = {
@@ -817,11 +821,12 @@ void ViewerApp::StepPage(int delta, bool allowContinuous) {
     if (!doc.pages[target].frame) {
         SnapshotHeldFrame();
     }
+    if (!webtoonMode) SavePanLockPosition();
     currentPage = target;
     if (doc.pages[currentPage].frame) {
         heldFrameValid = false;
     }
-    scroller.Cancel();
+    CancelAllScrolls();
     if (webtoonMode && currentPage < (int)doc.webtoonLayout.size()) {
         scrollY = (double)doc.webtoonLayout[currentPage].yTop;
         webtoonPageLockedToStep = true;
@@ -1034,7 +1039,7 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     EnsureArchiveInitialized();
     SaveCurrentThumbScroll();
     heldFrameValid = false;
-    scroller.Cancel();
+    CancelAllScrolls();
     thumbScroller.Cancel();
     renderer.ClearThumbTextures();
     thumbPool.CancelAll();
@@ -1105,7 +1110,7 @@ void ViewerApp::EnterArchiveThumbs() {
     if (doc.pages.empty()) return;
     EnsureThumbStoreOpen();
     heldFrameValid = false;
-    scroller.Cancel();
+    CancelAllScrolls();
     thumbScroller.Cancel();
     renderer.ClearThumbTextures();
     thumbPool.CancelAll();

@@ -1832,8 +1832,8 @@ void ComputeScaledPageSize(
     }
     double z = std::clamp(userZoom, 0.05, 8.0);
     double s = 1.0;
-    if (scaleMode == 1) { // Fit Width
-        s = (double)viewW / (double)srcW;
+    if (scaleMode == 1) { // Fit Width (MangaMeeya7 ScaleMode=1 FUN_00475d40: no-margin cover)
+        s = std::max((double)viewW / (double)srcW, (double)viewH / (double)srcH);
     } else if (scaleMode == 2) { // Fit Window
         s = std::min((double)viewW / (double)srcW, (double)viewH / (double)srcH);
     } else { // Original (100%)
@@ -1874,8 +1874,8 @@ void ComputeTwoPageScaledSizes(
     double availW = std::max(1.0, (double)(viewW - gap));
 
     double s = 1.0;
-    if (scaleMode == 1) { // Fit Width
-        s = availW / totalNormW;
+    if (scaleMode == 1) { // Fit Width (MangaMeeya7 ScaleMode=1: no-margin cover)
+        s = std::max(availW / totalNormW, (double)viewH / normH);
     } else if (scaleMode == 2) { // Fit Window
         s = std::min(availW / totalNormW, (double)viewH / normH);
     } else { // Original (100%)
@@ -1886,6 +1886,60 @@ void ComputeTwoPageScaledSizes(
     outRH = outLH;
     outLW = std::max(1, (int)std::llround(lNormW * s));
     outRW = std::max(1, (int)std::llround(rNormW * s));
+}
+
+void ComputeAnchoredScroll(
+    int viewingPosition,
+    int origin,
+    double maxX, double maxY,
+    double panLockFracX, double panLockFracY,
+    double& outX, double& outY)
+{
+    double mx = std::max(0.0, maxX);
+    double my = std::max(0.0, maxY);
+    switch (viewingPosition) {
+        case 0: // Reading-Direction Dependent
+            outX = (origin == 1) ? mx : 0.0;
+            outY = 0.0;
+            break;
+        case 1: // Center Left
+            outX = 0.0;
+            outY = 0.0;
+            break;
+        case 2: // Center Right
+            outX = mx;
+            outY = 0.0;
+            break;
+        case 4: // Center Vertically
+            outX = (origin == 1) ? mx : 0.0;
+            outY = my * 0.5;
+            break;
+        case 5: // Center Middle
+            outX = mx * 0.5;
+            outY = my * 0.5;
+            break;
+        case 6: // Pan Lock (hold last fractional position)
+            outX = std::clamp(panLockFracX, 0.0, 1.0) * mx;
+            outY = std::clamp(panLockFracY, 0.0, 1.0) * my;
+            break;
+        case 3: // Center Horizontally (default)
+        default:
+            outX = mx * 0.5;
+            outY = 0.0;
+            break;
+    }
+    outX = std::clamp(outX, 0.0, mx);
+    outY = std::clamp(outY, 0.0, my);
+}
+
+bool ShouldRedirectVerticalToHorizontal(bool webtoonMode, double maxX, double maxY) {
+    return (!webtoonMode && maxX > 1.0 && maxY <= 1.0);
+}
+
+double HorizontalScrollDirForVerticalInput(int viewingPosition, int origin) {
+    // When anchored to the right edge, Down/WheelDown pans left (-1) so reading starts immediately.
+    if (viewingPosition == 2 || (viewingPosition == 0 && origin == 1)) return -1.0;
+    return 1.0;
 }
 
 // 5. Pure Thumbnail Grid Layout & Hit Testing

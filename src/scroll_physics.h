@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
 namespace mm {
@@ -18,6 +19,8 @@ struct ScrollPhysicsParams {
     double maxSpeedPxPerSec = 30000.0;    // 0 = uncapped
     double maxFrameDtSec = 0.05;          // Prevents window-drag teleport
     double dampTauSec = 0.068;            // Exponential ease-out time constant for SmoothDamped
+    double holdReleaseCoastTauSec = 0.11; // Bounded exponential coast tau when releasing held key-repeat scroll
+    double initialRepeatDtSec = 0.042;    // Expected repeat interval (0.042s keyboard, 0.11s gamepad D-Pad)
 };
 
 struct ScrollTickResult {
@@ -29,7 +32,10 @@ struct ScrollTickResult {
 
 class SmoothScroller {
 public:
-    void SetParams(const ScrollPhysicsParams& p) { params_ = p; }
+    void SetParams(const ScrollPhysicsParams& p) {
+        params_ = p;
+        if (!active_) repDtEmaSec_ = std::max(0.015, p.initialRepeatDtSec);
+    }
     const ScrollPhysicsParams& Params() const { return params_; }
 
     // Queues a scroll delta (already clamped against scroll bounds by caller).
@@ -40,7 +46,7 @@ public:
     ScrollTickResult AddDelta(double dx, double dy, double nowSec, bool isKeyRepeat = false,
                               bool allowRepeatBuffer = true, double maxRemMag = -1.0);
 
-    // Call on WM_KEYUP so SmoothDamped key-repeat holds stop cleanly with minimal tail glide.
+    // Call on WM_KEYUP to switch from key-repeat pacing into full damped ease-out without chopping remaining distance.
     void NotifyKeyUp();
 
     // Advances physics to nowSec. Returns pixel delta to apply this frame.
@@ -70,9 +76,11 @@ private:
     // State for SmoothDamped mode (velocity-continuous glide + key-repeat supply-rate pacing)
     double vel_ = 0.0;
     bool holdActive_ = false;
+    bool coasting_ = false;
     double holdCapPxPerSec_ = 0.0;
     double holdExpireSec_ = -1.0;
     double lastRepeatTimeSec_ = -1.0;
+    double lastMaxRemMag_ = -1.0;
     double repDtEmaSec_ = 0.042;
     double lastRepeatStep_ = 0.0;
 };

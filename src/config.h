@@ -37,8 +37,9 @@ enum class PadAction : int {
 // 1. Application Configuration (defaults mirror MangaMeeya.ini + v2.1 Webtoon/Scroll profile)
 struct AppConfig {
     // Viewport & Display
-    int scaleMode = 1;                    // 0 = Original (100%), 1 = Fit Width, 2 = Fit Window
+    int scaleMode = 1;                    // 0 = Original (100%), 1 = Fit Width (MangaMeeya no-margin cover), 2 = Fit Window
     int origin = 1;                       // 0 = Top-Left (LTR), 1 = Top-Right (RTL)
+    int viewingPosition = 3;              // 0=ReadingDir, 1=Left, 2=Right, 3=CenterH (default), 4=CenterV, 5=CenterMiddle, 6=PanLock
     int centering = 0;                    // 0 = Off, 1 = On
     int autoRead = 1;                     // 1 = Background pre-read/pre-cache (MangaMeeya7 DAT_00505c30)
     int continuousBrowsing = 1;           // 1 = Right on last page / Left on cover hops sibling archive/folder

@@ -58,6 +58,13 @@ enum MenuCmd : UINT {
     IDM_TOGGLE_OSD = 1027,
     IDM_ASSOC_EXTENSIONS = 1028,
     IDM_ROTATE_CW = 1029,
+    IDM_VIEWPOS_READING = 1030,
+    IDM_VIEWPOS_LEFT = 1031,
+    IDM_VIEWPOS_RIGHT = 1032,
+    IDM_VIEWPOS_CENTER_H = 1033,
+    IDM_VIEWPOS_CENTER_V = 1034,
+    IDM_VIEWPOS_CENTER_MID = 1035,
+    IDM_VIEWPOS_PANLOCK = 1036,
 };
 
 constexpr UINT WM_APP_PAGE_DECODED = WM_APP + 10;
@@ -163,6 +170,7 @@ public:
     double padStickVelX = 0.0;
     double padStickVelY = 0.0;
     bool padStickMoving = false;
+    bool padDpadScrollActive = false;
 
     AppViewMode viewMode = AppViewMode::ImageView;
     std::wstring activeCacheFolder;
@@ -206,6 +214,8 @@ public:
     double userZoom = 1.0;
     double scrollX = 0.0;
     double scrollY = 0.0;
+    double panLockFracX = 0.5;
+    double panLockFracY = 0.0;
     bool interactiveZoom = false;
     double zoomSettleDeadlineSec = 0.0;
     double lastLoopTimeSec = 0.0;
@@ -315,6 +325,7 @@ public:
     // 3c. Webtoon, Viewport, Prefetch, Scrub & Render Loop (src/app_webtoon.cpp)
     void SnapshotHeldFrame();
     void ApplyScrollConfig();
+    void CancelAllScrolls();
     void FlashOsd(const std::wstring& msg, double sec = 1.8);
     void QueuePage(int idx, int priority, bool speculative = false);
     void GetCurrentSpreadIndices(int& outFirst, int& outSecond, int& outLeft, int& outRight) const;
@@ -326,6 +337,7 @@ public:
     void GetCurrentScaledSize(int& dstW, int& dstH) const;
     void GetScrollBounds(double& maxX, double& maxY) const;
     void ClampScroll();
+    void SavePanLockPosition();
     void AnchorPageScroll();
     void IssueScrollStep(double dx, double dy, bool isKeyRepeat = false);
     bool IsInScrubRevealZone(int mx, int my) const;
@@ -350,6 +362,6 @@ public:
     void ShowCurrentImageProperties();
     void ShowContextMenu(POINT screenPt);
     void HandleCommand(UINT id);
-    void ExecutePadAction(int action);
+    void ExecutePadAction(int action, bool isRepeat = false);
     void UpdateGamepad(double now, double frameDt);
 };

@@ -98,7 +98,17 @@ void ViewerApp::ApplyScrollConfig() {
     pp.initialSpeedPxPerSec = 0.0;
     pp.accelPxPerSec2 = cfg.padDpadAccel;
     pp.maxSpeedPxPerSec = cfg.padDpadMaxSpeed;
+    pp.initialRepeatDtSec = 0.11; // Matches kRepeatPeriodSec in gamepad.cpp (no initial surge)
     padScroller.SetParams(pp);
+}
+
+void ViewerApp::CancelAllScrolls() {
+    scroller.Cancel();
+    padScroller.Cancel();
+    padStickVelX = 0.0;
+    padStickVelY = 0.0;
+    padStickMoving = false;
+    padDpadScrollActive = false;
 }
 
 void ViewerApp::FlashOsd(const std::wstring& msg, double sec) {
@@ -401,12 +411,18 @@ void ViewerApp::ClampScroll() {
     scrollY = std::clamp(scrollY, 0.0, maxY);
 }
 
+void ViewerApp::SavePanLockPosition() {
+    double maxX = 0.0, maxY = 0.0;
+    GetScrollBounds(maxX, maxY);
+    if (maxX > 1.0) panLockFracX = std::clamp(scrollX / maxX, 0.0, 1.0);
+    if (maxY > 1.0) panLockFracY = std::clamp(scrollY / maxY, 0.0, 1.0);
+}
+
 void ViewerApp::AnchorPageScroll() {
     double maxX = 0.0, maxY = 0.0;
     GetScrollBounds(maxX, maxY);
-    // Origin=1 (RTL): top-right anchor
-    scrollX = (cfg.origin == 1) ? maxX : 0.0;
-    scrollY = 0.0;
+    mm::ComputeAnchoredScroll(cfg.viewingPosition, cfg.origin, maxX, maxY,
+                              panLockFracX, panLockFracY, scrollX, scrollY);
 }
 
 void ViewerApp::IssueScrollStep(double dx, double dy, bool isKeyRepeat) {
@@ -503,7 +519,7 @@ void ViewerApp::ApplyScrubAtCursor(int mx, int my) {
         webtoonPageLockedToStep = false;
         double maxX = 0.0, maxY = 0.0;
         GetScrollBounds(maxX, maxY);
-        scroller.Cancel();
+        CancelAllScrolls();
         scrollY = std::clamp(frac * maxY, 0.0, maxY);
         SchedulePrefetch();
         dirty = true;
@@ -511,7 +527,7 @@ void ViewerApp::ApplyScrubAtCursor(int mx, int my) {
         if (!doc.pages[page].frame) SnapshotHeldFrame();
         currentPage = page;
         if (doc.pages[currentPage].frame) heldFrameValid = false;
-        scroller.Cancel();
+        CancelAllScrolls();
         AnchorPageScroll();
         ClampScroll();
         SchedulePrefetch();
@@ -550,7 +566,7 @@ mm::ScrubBarState ViewerApp::BuildScrubBarState() const {
 void ViewerApp::ToggleWebtoonMode() {
     webtoonMode = !webtoonMode;
     webtoonAutoTriggered = true;
-    scroller.Cancel();
+    CancelAllScrolls();
     if (webtoonMode) {
         doc.totalStripH = mm::ComputeWebtoonLayout(doc.pages, GetWebtoonTargetW(), cfg.webtoonGapPx, 1.4, doc.webtoonLayout);
         scrollX = 0.0;
@@ -676,9 +692,16 @@ void ViewerApp::FrameTick() {
         auto hr = holdTracker.Tick(now, frameDt, delayMs, spd);
         if (hr.holding) {
             webtoonPageLockedToStep = false;
-            scroller.Cancel();
-            scrollX += hr.dx;
-            scrollY += hr.dy;
+            CancelAllScrolls();
+            double maxX = 0.0, maxY = 0.0;
+            GetScrollBounds(maxX, maxY);
+            if (mm::ShouldRedirectVerticalToHorizontal(webtoonMode, maxX, maxY) && std::fabs(hr.dy) > 1e-6) {
+                double hDir = mm::HorizontalScrollDirForVerticalInput(cfg.viewingPosition, cfg.origin);
+                scrollX += hr.dy * hDir;
+            } else {
+                scrollX += hr.dx;
+                scrollY += hr.dy;
+            }
             ClampScroll();
             if (webtoonMode) SchedulePrefetch();
             dirty = true;

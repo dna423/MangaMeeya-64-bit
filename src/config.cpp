@@ -71,6 +71,7 @@ bool ReadFileUtf8(const std::wstring& path, std::string& out) {
 void ClampConfig(AppConfig& c) {
     c.scaleMode = std::clamp(c.scaleMode, 0, 2);
     c.origin = std::clamp(c.origin, 0, 1);
+    c.viewingPosition = std::clamp(c.viewingPosition, 0, 6);
     c.centering = std::clamp(c.centering, 0, 1);
     c.autoRead = std::clamp(c.autoRead, 0, 1);
     c.continuousBrowsing = std::clamp(c.continuousBrowsing, 0, 1);
@@ -354,6 +355,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
         if (section == "Viewport") {
             if (key == "scaleMode" && ParseInt(val, iv)) cfg.scaleMode = iv;
             else if (key == "origin" && ParseInt(val, iv)) cfg.origin = iv;
+            else if (key == "viewingPosition" && ParseInt(val, iv)) cfg.viewingPosition = iv;
             else if (key == "centering" && ParseInt(val, iv)) cfg.centering = iv;
             else if (key == "autoRead" && ParseInt(val, iv)) cfg.autoRead = iv;
             else if (key == "continuousBrowsing" && ParseInt(val, iv)) cfg.continuousBrowsing = iv;
@@ -488,6 +490,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "[Viewport]\r\n"
         "scaleMode=%d\r\n"
         "origin=%d\r\n"
+        "viewingPosition=%d\r\n"
         "centering=%d\r\n"
         "autoRead=%d\r\n"
         "continuousBrowsing=%d\r\n"
@@ -604,7 +607,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "dpadDown=%d\r\n"
         "dpadLeft=%d\r\n"
         "dpadRight=%d\r\n",
-        cfg.scaleMode, cfg.origin, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
+        cfg.scaleMode, cfg.origin, cfg.viewingPosition, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
         cfg.linearLightLanczos, cfg.antiRinging, cfg.bgColorRgb & 0xFFFFFFu, cfg.startFullscreen,
         cfg.showOsd, cfg.osdFontSize, cfg.scrubBarEdge, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
         cfg.winX, cfg.winY, cfg.winW, cfg.winH, cfg.winMaximized, cfg.allowMultiInstance,

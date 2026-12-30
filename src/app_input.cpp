@@ -101,9 +101,24 @@ void ViewerApp::SaveWindowPlacementToConfig() {
     cfg.winW = std::max(320, (int)(wp.rcNormalPosition.right - wp.rcNormalPosition.left));
     cfg.winH = std::max(240, (int)(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top));
     cfg.winMaximized = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
+    cfg.startFullscreen = fullscreen ? 1 : 0;
 }
 
 // 2. Menus, Dialogs & Command Dispatch
+static HMENU BuildViewingPositionMenu(int curPos) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_READING, L"Reading-Direction Dependent");
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_LEFT, L"Center Left");
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_RIGHT, L"Center Right");
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_CENTER_H, L"Center Horizontally");
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_CENTER_V, L"Center Vertically");
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_CENTER_MID, L"Center Middle");
+    AppendMenuW(m, MF_STRING, IDM_VIEWPOS_PANLOCK, L"Pan Lock (hold last position)");
+    int sel = IDM_VIEWPOS_READING + std::clamp(curPos, 0, 6);
+    CheckMenuRadioItem(m, IDM_VIEWPOS_READING, IDM_VIEWPOS_PANLOCK, sel, MF_BYCOMMAND);
+    return m;
+}
+
 HMENU ViewerApp::BuildMainMenu() {
     HMENU bar = CreateMenu();
 
@@ -133,6 +148,7 @@ HMENU ViewerApp::BuildMainMenu() {
     AppendMenuW(mView, MF_STRING, IDM_SCALE_ORIGINAL, L"Original Size (100%)\t1");
     AppendMenuW(mView, MF_STRING, IDM_SCALE_FITWIDTH, L"Fit Width\t2");
     AppendMenuW(mView, MF_STRING, IDM_SCALE_FITWIN, L"Fit Window\t3");
+    AppendMenuW(mView, MF_POPUP, (UINT_PTR)BuildViewingPositionMenu(cfg.viewingPosition), L"Viewing Position");
     AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_TWOPAGE, L"Two-Page Spread\tD");
     AppendMenuW(mView, MF_STRING, IDM_TWOPAGE_RTL, L"Spread Order: Right-to-Left (Manga)");
@@ -162,6 +178,8 @@ void ViewerApp::SyncMenuChecks() {
     chk(IDM_SCALE_ORIGINAL, cfg.scaleMode == 0);
     chk(IDM_SCALE_FITWIDTH, cfg.scaleMode == 1);
     chk(IDM_SCALE_FITWIN, cfg.scaleMode == 2);
+    CheckMenuRadioItem(mainMenu, IDM_VIEWPOS_READING, IDM_VIEWPOS_PANLOCK,
+                       IDM_VIEWPOS_READING + std::clamp(cfg.viewingPosition, 0, 6), MF_BYCOMMAND);
     chk(IDM_TOGGLE_TWOPAGE, cfg.twoPageMode != 0);
     chk(IDM_TWOPAGE_RTL, cfg.twoPageRtl != 0);
     chk(IDM_TWOPAGE_LTR, cfg.twoPageRtl == 0);
@@ -230,6 +248,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     AppendMenuW(m, MF_STRING | (cfg.scaleMode == 0 ? MF_CHECKED : 0), IDM_SCALE_ORIGINAL, L"Original Size (100%)\t1");
     AppendMenuW(m, MF_STRING | (cfg.scaleMode == 1 ? MF_CHECKED : 0), IDM_SCALE_FITWIDTH, L"Fit Width\t2");
     AppendMenuW(m, MF_STRING | (cfg.scaleMode == 2 ? MF_CHECKED : 0), IDM_SCALE_FITWIN, L"Fit Window\t3");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildViewingPositionMenu(cfg.viewingPosition), L"Viewing Position");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_SETTINGS_DLG, L"Settings...");
     AppendMenuW(m, MF_STRING | (fullscreen ? MF_CHECKED : 0), IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF11");
@@ -392,6 +411,29 @@ void ViewerApp::HandleCommand(UINT id) {
         case IDM_SCALE_ORIGINAL: cfg.scaleMode = 0; userZoom = 1.0; AnchorPageScroll(); SyncMenuChecks(); mm::SaveConfigIni(configPath, cfg); dirty = true; break;
         case IDM_SCALE_FITWIDTH: cfg.scaleMode = 1; userZoom = 1.0; AnchorPageScroll(); SyncMenuChecks(); mm::SaveConfigIni(configPath, cfg); dirty = true; break;
         case IDM_SCALE_FITWIN:   cfg.scaleMode = 2; userZoom = 1.0; AnchorPageScroll(); SyncMenuChecks(); mm::SaveConfigIni(configPath, cfg); dirty = true; break;
+        case IDM_VIEWPOS_READING:
+        case IDM_VIEWPOS_LEFT:
+        case IDM_VIEWPOS_RIGHT:
+        case IDM_VIEWPOS_CENTER_H:
+        case IDM_VIEWPOS_CENTER_V:
+        case IDM_VIEWPOS_CENTER_MID:
+        case IDM_VIEWPOS_PANLOCK: {
+            int newPos = (int)(id - IDM_VIEWPOS_READING);
+            if (newPos == 6) {
+                SavePanLockPosition();
+                cfg.viewingPosition = 6;
+            } else {
+                cfg.viewingPosition = newPos;
+                if (!webtoonMode) {
+                    AnchorPageScroll();
+                    ClampScroll();
+                }
+            }
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        }
         case IDM_TOGGLE_FULLSCREEN: ToggleFullscreen(); break;
         case IDM_OPEN_FOLDER:
             if (!doc.sourcePath.empty()) {
@@ -410,26 +452,51 @@ void ViewerApp::HandleCommand(UINT id) {
 }
 
 // 3. Gamepad Action Dispatch & Analog Stick Polling
-void ViewerApp::ExecutePadAction(int action) {
+void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
     switch ((mm::PadAction)action) {
         case mm::PadAction::NextPage: StepPage(1, true); break;
         case mm::PadAction::PrevPage: StepPage(-1, true); break;
         case mm::PadAction::ScrollDown:
         case mm::PadAction::ScrollUp: {
+            double vw = (double)std::max(1, renderer.ViewportW());
             double vh = (double)std::max(1, renderer.ViewportH());
             double maxX = 0.0, maxY = 0.0;
             GetScrollBounds(maxX, maxY);
-            double step = mm::ResolveScrollStepPx(0, vh, maxY + vh, (double)cfg.padDpadScrollPct);
-            double dy = (action == (int)mm::PadAction::ScrollDown) ? step : -step;
+            double sign = (action == (int)mm::PadAction::ScrollDown) ? 1.0 : -1.0;
             webtoonPageLockedToStep = false;
-            double curTargetY = scrollY + padScroller.RemainingY();
-            double nextY = std::clamp(curTargetY + dy, 0.0, maxY);
-            double applyDY = (dy > 0.0) ? std::max(0.0, nextY - curTargetY)
-                           : (dy < 0.0) ? std::min(0.0, nextY - curTargetY) : 0.0;
-            if (std::fabs(applyDY) >= 1e-6) {
-                padScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
-                if (webtoonMode) SchedulePrefetch();
-                dirty = true;
+            if (mm::ShouldRedirectVerticalToHorizontal(webtoonMode, maxX, maxY)) {
+                double hBasis = std::min(vw, vh);
+                double step = mm::ResolveScrollStepPx(0, hBasis, maxX + vw, (double)cfg.padDpadScrollPct);
+                double hDir = mm::HorizontalScrollDirForVerticalInput(cfg.viewingPosition, cfg.origin);
+                double dx = sign * step * hDir;
+                double curTargetX = scrollX + padScroller.RemainingX();
+                double nextX = std::clamp(curTargetX + dx, 0.0, maxX);
+                double applyDX = (dx > 0.0) ? std::max(0.0, nextX - curTargetX)
+                               : (dx < 0.0) ? std::min(0.0, nextX - curTargetX) : 0.0;
+                if (std::fabs(applyDX) >= 1e-6) {
+                    bool clampedByBound = (std::fabs(applyDX) < std::fabs(dx) - 1e-6);
+                    double maxRemX = (dx > 0.0) ? std::max(0.0, maxX - scrollX) : std::max(0.0, scrollX);
+                    padScroller.AddDelta(applyDX, 0.0, mm::GetMonotonicTimeSec(),
+                                         isRepeat, !clampedByBound, maxRemX);
+                    padDpadScrollActive = true;
+                    dirty = true;
+                }
+            } else {
+                double step = mm::ResolveScrollStepPx(0, vh, maxY + vh, (double)cfg.padDpadScrollPct);
+                double dy = sign * step;
+                double curTargetY = scrollY + padScroller.RemainingY();
+                double nextY = std::clamp(curTargetY + dy, 0.0, maxY);
+                double applyDY = (dy > 0.0) ? std::max(0.0, nextY - curTargetY)
+                               : (dy < 0.0) ? std::min(0.0, nextY - curTargetY) : 0.0;
+                if (std::fabs(applyDY) >= 1e-6) {
+                    bool clampedByBound = (std::fabs(applyDY) < std::fabs(dy) - 1e-6);
+                    double maxRemY = (dy > 0.0) ? std::max(0.0, maxY - scrollY) : std::max(0.0, scrollY);
+                    padScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(),
+                                         isRepeat, !clampedByBound, maxRemY);
+                    padDpadScrollActive = true;
+                    if (webtoonMode) SchedulePrefetch();
+                    dirty = true;
+                }
             }
             break;
         }
@@ -474,10 +541,9 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 if (gp.dpadUp)   SelectThumbIndex(hasAnchor ? base - cols : 0);
 
                 double targetVY = gp.stickY * cfg.padStickMaxSpeed;
-                double maxDv = std::max(100.0, cfg.padStickAccel) * frameDt;
-                if (padStickVelY < targetVY) padStickVelY = std::min(targetVY, padStickVelY + maxDv);
-                else padStickVelY = std::max(targetVY, padStickVelY - maxDv);
+                padStickVelY = mm::GamepadInput::StepAnalogVelocity(padStickVelY, targetVY, cfg.padStickAccel, frameDt);
                 padStickVelX = 0.0;
+                padDpadScrollActive = false;
                 if (std::fabs(padStickVelY) > 1.0) {
                     padStickMoving = true;
                     double maxY = std::max(0.0, (double)thumbLayout.totalH - (double)renderer.ViewportH());
@@ -493,8 +559,8 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                     dirty = true;
                 }
             } else {
-                auto runBtn = [&](bool fired, int action) {
-                    if (fired && action != (int)mm::PadAction::None) ExecutePadAction(action);
+                auto runBtn = [&](bool fired, int action, bool isRepeat = false) {
+                    if (fired && action != (int)mm::PadAction::None) ExecutePadAction(action, isRepeat);
                 };
                 runBtn(gp.btnA, cfg.padBtnA);
                 runBtn(gp.btnB, cfg.padBtnB);
@@ -506,32 +572,40 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 runBtn(gp.btnRT, cfg.padBtnRT);
                 runBtn(gp.btnStart, cfg.padBtnStart);
                 runBtn(gp.btnBack, cfg.padBtnBack);
-                runBtn(gp.dpadUp, cfg.padDpadUp);
-                runBtn(gp.dpadDown, cfg.padDpadDown);
-                runBtn(gp.dpadLeft, cfg.padDpadLeft);
-                runBtn(gp.dpadRight, cfg.padDpadRight);
+                runBtn(gp.dpadUp, cfg.padDpadUp, (gp.dpadRepeatMask & 8) != 0);
+                runBtn(gp.dpadDown, cfg.padDpadDown, (gp.dpadRepeatMask & 4) != 0);
+                runBtn(gp.dpadLeft, cfg.padDpadLeft, (gp.dpadRepeatMask & 2) != 0);
+                runBtn(gp.dpadRight, cfg.padDpadRight, (gp.dpadRepeatMask & 1) != 0);
+                if (padDpadScrollActive && !gp.dpadHeld) {
+                    padScroller.NotifyKeyUp();
+                    padDpadScrollActive = false;
+                }
 
                 if (cfg.padStickXMode == 0) {
                     if (gp.stickRightStep) StepPage(1, true);
                     if (gp.stickLeftStep) StepPage(-1, true);
                 }
 
-                // Smooth velocity-ramped analog stick scroll (runs at full 144Hz VSync!)
+                // Smooth velocity-ramped analog stick scroll with inertial release coast (144Hz VSync!)
                 double targetVY = gp.stickY * cfg.padStickMaxSpeed;
                 double targetVX = (cfg.padStickXMode == 1) ? (gp.stickX * cfg.padStickMaxSpeed) : 0.0;
-                double maxDv = std::max(100.0, cfg.padStickAccel) * frameDt;
-                if (padStickVelY < targetVY) padStickVelY = std::min(targetVY, padStickVelY + maxDv);
-                else padStickVelY = std::max(targetVY, padStickVelY - maxDv);
-                if (padStickVelX < targetVX) padStickVelX = std::min(targetVX, padStickVelX + maxDv);
-                else padStickVelX = std::max(targetVX, padStickVelX - maxDv);
+                padStickVelY = mm::GamepadInput::StepAnalogVelocity(padStickVelY, targetVY, cfg.padStickAccel, frameDt);
+                padStickVelX = mm::GamepadInput::StepAnalogVelocity(padStickVelX, targetVX, cfg.padStickAccel, frameDt);
 
                 if (std::fabs(padStickVelX) > 1.0 || std::fabs(padStickVelY) > 1.0) {
                     padStickMoving = true;
                     webtoonPageLockedToStep = false;
                     scroller.Cancel();
                     padScroller.Cancel();
-                    scrollX += padStickVelX * frameDt;
-                    scrollY += padStickVelY * frameDt;
+                    double maxX = 0.0, maxY = 0.0;
+                    GetScrollBounds(maxX, maxY);
+                    if (mm::ShouldRedirectVerticalToHorizontal(webtoonMode, maxX, maxY)) {
+                        double hDir = mm::HorizontalScrollDirForVerticalInput(cfg.viewingPosition, cfg.origin);
+                        scrollX += (padStickVelX + padStickVelY * hDir) * frameDt;
+                    } else {
+                        scrollX += padStickVelX * frameDt;
+                        scrollY += padStickVelY * frameDt;
+                    }
                     ClampScroll();
                     if (webtoonMode) SchedulePrefetch();
                     dirty = true;
@@ -539,9 +613,11 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
             }
         } else {
             padStickVelX = padStickVelY = 0.0;
+            padDpadScrollActive = false;
         }
     } else {
         padStickVelX = padStickVelY = 0.0;
+        padDpadScrollActive = false;
     }
 }
 
@@ -734,7 +810,7 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         }
         if (app.leftMoved) {
             app.webtoonPageLockedToStep = false;
-            app.scroller.Cancel();
+            app.CancelAllScrolls();
             app.scrollX -= (double)(mx - app.leftDragLast.x);
             app.scrollY -= (double)(my - app.leftDragLast.y);
             app.ClampScroll();
@@ -817,13 +893,23 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
         else app.ClampScroll();
         app.dirty = true;
     } else {
+        double vw = (double)std::max(1, app.renderer.ViewportW());
         double vh = (double)std::max(1, app.renderer.ViewportH());
+        double maxX = 0.0, maxY = 0.0;
+        app.GetScrollBounds(maxX, maxY);
         int unit = app.webtoonMode ? app.cfg.wtScrollUnit : app.cfg.scrollUnit;
         double pct = app.webtoonMode ? (double)app.cfg.webtoonWheelStepPct : (double)app.cfg.mouseWheelVScrollSpeed;
-        double contentH = app.webtoonMode ? (double)app.doc.totalStripH : 0.0;
-        double step = mm::ResolveScrollStepPx(unit, vh, contentH, pct);
-        app.IssueScrollStep(0.0, -notches * step);
-        if (app.webtoonMode) app.SchedulePrefetch();
+        if (mm::ShouldRedirectVerticalToHorizontal(app.webtoonMode, maxX, maxY)) {
+            double hBasis = std::min(vw, vh);
+            double step = mm::ResolveScrollStepPx(unit, hBasis, maxX + vw, pct);
+            double hDir = mm::HorizontalScrollDirForVerticalInput(app.cfg.viewingPosition, app.cfg.origin);
+            app.IssueScrollStep(-notches * step * hDir, 0.0);
+        } else {
+            double contentH = app.webtoonMode ? (double)app.doc.totalStripH : 0.0;
+            double step = mm::ResolveScrollStepPx(unit, vh, contentH, pct);
+            app.IssueScrollStep(0.0, -notches * step);
+            if (app.webtoonMode) app.SchedulePrefetch();
+        }
     }
     return 0;
 }
@@ -892,8 +978,9 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     int activeUnit = app.webtoonMode ? c.wtScrollUnit : c.scrollUnit;
     double vPct = app.webtoonMode ? (double)c.webtoonScrollStepPct : (double)c.keyBoardVScrollSpeed;
     double hPct = app.webtoonMode ? (double)c.wtKeyBoardHScrollSpeed : (double)c.keyBoardHScrollSpeed;
+    bool wideOnly = mm::ShouldRedirectVerticalToHorizontal(app.webtoonMode, maxX, maxY);
     double vStep = mm::ResolveScrollStepPx(activeUnit, vh, contentH, vPct);
-    double hStep = mm::ResolveScrollStepPx(activeUnit, vw, contentW, hPct);
+    double hStep = mm::ResolveScrollStepPx(activeUnit, wideOnly ? std::min(vw, vh) : vw, contentW, hPct);
     bool holdOn = app.webtoonMode ? (c.wtHoldToScrollEnabled != 0) : (c.holdToScrollEnabled != 0);
 
     if (mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown)) {
@@ -904,22 +991,28 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
         app.OpenSiblingContainer(-1, false, true);
         return 0;
     }
+    double hDir = mm::HorizontalScrollDirForVerticalInput(c.viewingPosition, c.origin);
+
     if (mm::MatchesKeybind(c.kbScrollDown, vk, ctrlDown, shiftDown, altDown)) {
         if (holdOn && !app.holdTracker.OnKeyDown(mm::HoldDir::Down, now, isRepeat)) return 0;
-        app.IssueScrollStep(0.0, vStep, isRepeat);
+        if (wideOnly) app.IssueScrollStep(hStep * hDir, 0.0, isRepeat);
+        else app.IssueScrollStep(0.0, vStep, isRepeat);
         if (app.webtoonMode) app.SchedulePrefetch();
         return 0;
     }
     if (mm::MatchesKeybind(c.kbScrollUp, vk, ctrlDown, shiftDown, altDown)) {
         if (holdOn && !app.holdTracker.OnKeyDown(mm::HoldDir::Up, now, isRepeat)) return 0;
-        app.IssueScrollStep(0.0, -vStep, isRepeat);
+        if (wideOnly) app.IssueScrollStep(-hStep * hDir, 0.0, isRepeat);
+        else app.IssueScrollStep(0.0, -vStep, isRepeat);
         if (app.webtoonMode) app.SchedulePrefetch();
         return 0;
     }
     bool matchNext = mm::MatchesKeybind(c.kbNextPage, vk, ctrlDown, shiftDown, altDown);
     bool matchPrev = mm::MatchesKeybind(c.kbPrevPage, vk, ctrlDown, shiftDown, altDown);
     if (matchNext || matchPrev) {
-        bool canPanX = (!app.webtoonMode && maxX > 1.0);
+        // Pan horizontally with Left/Right only when BOTH horizontal and vertical scrollbars exist.
+        // Wide-only images (e.g. Fit Width spreads) flip pages immediately while Up/Down pan horizontally.
+        bool canPanX = (!app.webtoonMode && maxX > 1.0 && maxY > 1.0);
         bool atEdge = matchNext ? (app.scrollX >= maxX - 1.0) : (app.scrollX <= 1.0);
         if (!canPanX || atEdge) {
             // Always allow holding Left/Right to scrub pages (even when wtHoldToScrollEnabled=1!).
@@ -944,7 +1037,7 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (mm::MatchesKeybind(c.kbFirstPage, vk, ctrlDown, shiftDown, altDown)) {
-        app.scroller.Cancel();
+        app.CancelAllScrolls();
         app.currentPage = 0;
         app.scrollY = 0.0;
         app.AnchorPageScroll();
@@ -953,7 +1046,7 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (mm::MatchesKeybind(c.kbLastPage, vk, ctrlDown, shiftDown, altDown)) {
-        app.scroller.Cancel();
+        app.CancelAllScrolls();
         if (app.webtoonMode) {
             app.GetScrollBounds(maxX, maxY);
             app.scrollY = maxY;

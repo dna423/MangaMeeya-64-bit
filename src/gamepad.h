@@ -14,6 +14,8 @@ struct GamepadEvents {
     bool dpadDown = false;        // edge + repeat
     bool dpadLeft = false;        // edge + repeat
     bool dpadRight = false;       // edge + repeat
+    bool dpadHeld = false;        // true while any D-Pad direction is held down (even between polls)
+    uint8_t dpadRepeatMask = 0;   // bits: 1=Right, 2=Left, 4=Down, 8=Up when event is auto-repeat
     bool btnA = false;            // edge
     bool btnB = false;            // edge
     bool btnX = false;            // edge
@@ -51,6 +53,10 @@ public:
                                bool stickXIsDigital, bool allowDiagonals,
                                int& lockedAxis, double& outX, double& outY,
                                bool& allowDigitalX);
+    // Pure velocity stepper: snappy accel/reversal, smooth exponential coast on release/ease-back.
+    static double StepAnalogVelocity(double curVel, double targetVel,
+                                     double accelPxPerSec2, double frameDt,
+                                     double releaseCoastTauSec = 0.11);
 
 private:
     bool EnsureLoaded();

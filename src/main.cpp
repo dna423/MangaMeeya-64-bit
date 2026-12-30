@@ -413,6 +413,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     int showFlag = (!app.smokeTest && app.cfg.winMaximized != 0) ? SW_SHOWMAXIMIZED : nCmdShow;
     if (app.cfg.startFullscreen && !app.smokeTest) {
         app.ToggleFullscreen();
+        if (app.cfg.winMaximized != 0) {
+            app.savedPlacement.showCmd = SW_SHOWMAXIMIZED;
+        }
+        showFlag = SW_SHOW;
     }
 
     // Bounded wait (up to 50 ms) for Page 0 preload, then Present(0, 0) BEFORE ShowWindow

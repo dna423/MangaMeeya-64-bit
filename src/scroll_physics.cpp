@@ -35,8 +35,11 @@ ScrollTickResult SmoothScroller::AddDelta(double dx, double dy, double nowSec, b
             remY = 0.0;
             vel_ = 0.0;
             holdActive_ = false;
+            coasting_ = false;
             lastRepeatTimeSec_ = -1.0;
         }
+        coasting_ = false;
+        lastMaxRemMag_ = maxRemMag;
 
         double mag = std::hypot(dx, dy);
         if (isKeyRepeat && allowRepeatBuffer && mag > 1e-6) {
@@ -169,6 +172,8 @@ ScrollTickResult SmoothScroller::Tick(double nowSec) {
             doneY_ = targetY_;
             vel_ = 0.0;
             holdActive_ = false;
+            coasting_ = false;
+            lastMaxRemMag_ = -1.0;
             active_ = false;
             res.active = false;
             res.finished = true;
@@ -186,7 +191,9 @@ ScrollTickResult SmoothScroller::Tick(double nowSec) {
         if (holdActive_) {
             targetV = (remLen < 1.0) ? 0.0 : holdCapPxPerSec_;
         } else {
-            double tau = std::max(0.025, params_.dampTauSec);
+            double tau = coasting_
+                ? std::max(0.025, params_.holdReleaseCoastTauSec)
+                : std::max(0.025, params_.dampTauSec);
             targetV = remLen / tau;
             if (params_.maxSpeedPxPerSec > 0.0) {
                 targetV = std::min(targetV, params_.maxSpeedPxPerSec);
@@ -200,6 +207,9 @@ ScrollTickResult SmoothScroller::Tick(double nowSec) {
         }
         double step = std::min(remLen, vel_ * frameDt);
         traveled_ += step;
+        if (lastMaxRemMag_ >= 0.0) {
+            lastMaxRemMag_ = std::max(0.0, lastMaxRemMag_ - step);
+        }
 
         double sx = 0.0, sy = 0.0;
         if (std::fabs(remX) <= 1e-6) {
@@ -219,6 +229,8 @@ ScrollTickResult SmoothScroller::Tick(double nowSec) {
         if (std::hypot(targetX_ - doneX_, targetY_ - doneY_) <= 0.25) {
             vel_ = 0.0;
             holdActive_ = false;
+            coasting_ = false;
+            lastMaxRemMag_ = -1.0;
             active_ = false;
             res.active = false;
             res.finished = true;
@@ -292,14 +304,21 @@ void SmoothScroller::NotifyKeyUp() {
     double remX = targetX_ - doneX_;
     double remY = targetY_ - doneY_;
     double remLen = std::hypot(remX, remY);
-    double capRem = std::max(24.0, lastRepeatStep_ * 0.45);
-    if (remLen > capRem && remLen > 1e-6) {
-        double scale = capRem / remLen;
+    if (remLen <= 1e-6) return;
+    double coastTau = std::max(0.025, params_.holdReleaseCoastTauSec);
+    // Match release speed (targetV = vel_*tau / tau = vel_) for zero-jerk exponential settle.
+    double desiredCoast = std::max(remLen, vel_ * coastTau);
+    if (lastMaxRemMag_ >= 0.0) {
+        desiredCoast = std::min(desiredCoast, std::max(remLen, lastMaxRemMag_));
+    }
+    if (desiredCoast > remLen) {
+        double scale = desiredCoast / remLen;
         targetX_ = remX * scale;
         targetY_ = remY * scale;
         doneX_ = 0.0;
         doneY_ = 0.0;
     }
+    coasting_ = true;
 }
 
 void SmoothScroller::Cancel() {
@@ -313,10 +332,12 @@ void SmoothScroller::Cancel() {
     lastDirY_ = 0.0;
     vel_ = 0.0;
     holdActive_ = false;
+    coasting_ = false;
     holdCapPxPerSec_ = 0.0;
     holdExpireSec_ = -1.0;
     lastRepeatTimeSec_ = -1.0;
-    repDtEmaSec_ = 0.042;
+    lastMaxRemMag_ = -1.0;
+    repDtEmaSec_ = std::max(0.015, params_.initialRepeatDtSec);
     lastRepeatStep_ = 0.0;
 }
 

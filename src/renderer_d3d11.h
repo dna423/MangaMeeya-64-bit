@@ -236,6 +236,18 @@ void ComputeTwoPageScaledSizes(
     int& outLW, int& outLH,
     int& outRW, int& outRH);
 
+// 4c. Viewing Position anchor math (0=ReadingDir, 1=Left, 2=Right, 3=CenterH, 4=CenterV, 5=CenterMiddle, 6=PanLock)
+void ComputeAnchoredScroll(
+    int viewingPosition,
+    int origin,
+    double maxX, double maxY,
+    double panLockFracX, double panLockFracY,
+    double& outX, double& outY);
+
+// 4d. Wide-only vertical->horizontal scroll redirect (non-webtoon, horizontal overflow only)
+bool ShouldRedirectVerticalToHorizontal(bool webtoonMode, double maxX, double maxY);
+double HorizontalScrollDirForVerticalInput(int viewingPosition, int origin);
+
 // 5. Pure Thumbnail Grid Layout & Hit Testing
 ThumbGridLayout ComputeThumbGridLayout(
     int viewW,

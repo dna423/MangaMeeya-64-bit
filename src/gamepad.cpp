@@ -122,6 +122,25 @@ void GamepadInput::ApplyStickLock(double rawX, double rawY, double deadzone,
     }
 }
 
+double GamepadInput::StepAnalogVelocity(double curVel, double targetVel,
+                                        double accelPxPerSec2, double frameDt,
+                                        double releaseCoastTauSec) {
+    double dt = std::max(0.0, frameDt);
+    double tau = std::max(0.025, releaseCoastTauSec);
+    if (std::fabs(targetVel) < 1e-3) {
+        double v = curVel * std::exp(-dt / tau);
+        return (std::fabs(v) < 1.0) ? 0.0 : v;
+    }
+    bool reversing = (curVel > 0.0 && targetVel < 0.0) || (curVel < 0.0 && targetVel > 0.0);
+    if (reversing || std::fabs(targetVel) >= std::fabs(curVel)) {
+        double maxDv = std::max(100.0, accelPxPerSec2) * dt;
+        if (curVel < targetVel) return std::min(targetVel, curVel + maxDv);
+        return std::max(targetVel, curVel - maxDv);
+    }
+    double k = 1.0 - std::exp(-dt / tau);
+    return curVel + (targetVel - curVel) * k;
+}
+
 GamepadInput::~GamepadInput() {
     if (dll_) {
         FreeLibrary((HMODULE)dll_);
@@ -194,6 +213,7 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
             held.stickX = cachedEvents_.stickX;
             held.stickY = cachedEvents_.stickY;
             held.stickActive = cachedEvents_.stickActive;
+            held.dpadHeld = cachedEvents_.dpadHeld;
             return held;
         }
         nextPollSec_ = nowSec + kPollIntervalSec;
@@ -213,29 +233,36 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
     bool lt = (g.bLeftTrigger >= kTriggerThresh);
     bool rt = (g.bRightTrigger >= kTriggerThresh);
 
-    auto fireRepeat = [&](int idx, bool isDown) -> bool {
+    auto fireRepeat = [&](int idx, bool isDown, bool* outIsRepeat = nullptr) -> bool {
         if (!isDown) {
             holdStartSec_[idx] = 0.0;
             nextRepeatSec_[idx] = 0.0;
+            if (outIsRepeat) *outIsRepeat = false;
             return false;
         }
         if (holdStartSec_[idx] <= 0.0) {
             holdStartSec_[idx] = nowSec;
             nextRepeatSec_[idx] = nowSec + kRepeatDelaySec;
+            if (outIsRepeat) *outIsRepeat = false;
             return true;
         }
         if (nowSec >= nextRepeatSec_[idx]) {
             nextRepeatSec_[idx] = nowSec + kRepeatPeriodSec;
+            if (outIsRepeat) *outIsRepeat = true;
             return true;
         }
+        if (outIsRepeat) *outIsRepeat = false;
         return false;
     };
 
+    bool rR = false, rL = false, rD = false, rU = false;
     uint16_t effB = ApplyDpadLock(b, lockedDpad_, allowDiagonals);
-    ev.dpadRight = fireRepeat(0, (effB & kBtnDpadRight) != 0);
-    ev.dpadLeft  = fireRepeat(1, (effB & kBtnDpadLeft) != 0);
-    ev.dpadDown  = fireRepeat(2, (effB & kBtnDpadDown) != 0);
-    ev.dpadUp    = fireRepeat(3, (effB & kBtnDpadUp) != 0);
+    ev.dpadHeld  = (effB & kDpadMask) != 0;
+    ev.dpadRight = fireRepeat(0, (effB & kBtnDpadRight) != 0, &rR);
+    ev.dpadLeft  = fireRepeat(1, (effB & kBtnDpadLeft) != 0, &rL);
+    ev.dpadDown  = fireRepeat(2, (effB & kBtnDpadDown) != 0, &rD);
+    ev.dpadUp    = fireRepeat(3, (effB & kBtnDpadUp) != 0, &rU);
+    ev.dpadRepeatMask = (uint8_t)((rR ? 1 : 0) | (rL ? 2 : 0) | (rD ? 4 : 0) | (rU ? 8 : 0));
     ev.btnRB     = fireRepeat(4, (b & kBtnRB) != 0);
     ev.btnLB     = fireRepeat(5, (b & kBtnLB) != 0);
 
