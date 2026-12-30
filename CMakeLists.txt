@@ -172,7 +172,14 @@ target_link_libraries(mm_render PUBLIC
 
 # 5. GUI Application (with embedded MangaMeeya icon resource)
 enable_language(RC)
-add_executable(MangaMeeyaX64 WIN32 src/main.cpp src/dialogs.cpp resources/app.rc)
+add_executable(MangaMeeyaX64 WIN32
+    src/main.cpp
+    src/app_navigation.cpp
+    src/app_webtoon.cpp
+    src/app_input.cpp
+    src/dialogs.cpp
+    resources/app.rc
+)
 target_link_libraries(MangaMeeyaX64 PRIVATE mm_render shell32 comctl32 comdlg32)
 if(NOT MSVC)
     target_link_options(MangaMeeyaX64 PRIVATE -municode)

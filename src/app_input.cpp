@@ -1,0 +1,988 @@
+#include "app_input.h"
+#include "app_navigation.h"
+#include "dialogs.h"
+#include "logger.h"
+#include "path_sort.h"
+#include "shell_os.h"
+
+#include <shellapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+// 1. Cursor Auto-Hide, Fullscreen & Window Placement
+void ViewerApp::SetCursorHidden(bool hide) {
+    if (hide == cursorHidden) return;
+    cursorHidden = hide;
+    if (!hwnd) return;
+    POINT pt{};
+    RECT rc{};
+    if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
+        ScreenToClient(hwnd, &pt);
+        if (PtInRect(&rc, pt)) {
+            SetCursor(hide ? nullptr : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+        }
+    }
+}
+
+void ViewerApp::ResetCursorIdleTimer() {
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+        lastMouseScreenPt = pt;
+        hasLastMouseScreenPt = true;
+    }
+    lastMouseMoveSec = mm::GetMonotonicTimeSec();
+}
+
+void ViewerApp::UpdateCursorAutoHide(double now) {
+    // Auto-hide cursor in fullscreen after 5s without real mouse movement
+    if (fullscreen && !cursorHidden && !inMenuLoop && !fsMenuShown && !scrubDragging &&
+        !smokeTest && hwnd && GetForegroundWindow() == hwnd &&
+        (now - lastMouseMoveSec) >= kFullscreenCursorHideSec) {
+        POINT pt{};
+        RECT rc{};
+        if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
+            ScreenToClient(hwnd, &pt);
+            if (PtInRect(&rc, pt)) {
+                SetCursorHidden(true);
+            }
+        }
+    }
+}
+
+void ViewerApp::ToggleFullscreen() {
+    if (!hwnd) return;
+    if (!fullscreen) {
+        savedStyle = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
+        savedPlacement.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(hwnd, &savedPlacement);
+        HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(hm, &mi);
+        SetWindowLongW(hwnd, GWL_STYLE, savedStyle & ~WS_OVERLAPPEDWINDOW);
+        if (mainMenu) SetMenu(hwnd, nullptr);
+        fsMenuShown = false;
+        SetWindowPos(hwnd, HWND_TOP,
+                     mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        fullscreen = true;
+        SetCursorHidden(false);
+        ResetCursorIdleTimer();
+    } else {
+        SetWindowLongW(hwnd, GWL_STYLE, savedStyle);
+        if (mainMenu) SetMenu(hwnd, mainMenu);
+        fsMenuShown = false;
+        SetWindowPlacement(hwnd, &savedPlacement);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        fullscreen = false;
+        SetCursorHidden(false);
+    }
+    SyncMenuChecks();
+    dirty = true;
+}
+
+void ViewerApp::SaveWindowPlacementToConfig() {
+    if (!hwnd || smokeTest) return;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    if (fullscreen && savedPlacement.length == sizeof(WINDOWPLACEMENT)) {
+        wp = savedPlacement;
+    } else if (!GetWindowPlacement(hwnd, &wp)) {
+        return;
+    }
+    cfg.winX = wp.rcNormalPosition.left;
+    cfg.winY = wp.rcNormalPosition.top;
+    cfg.winW = std::max(320, (int)(wp.rcNormalPosition.right - wp.rcNormalPosition.left));
+    cfg.winH = std::max(240, (int)(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top));
+    cfg.winMaximized = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
+}
+
+// 2. Menus, Dialogs & Command Dispatch
+HMENU ViewerApp::BuildMainMenu() {
+    HMENU bar = CreateMenu();
+
+    HMENU mFile = CreatePopupMenu();
+    AppendMenuW(mFile, MF_STRING, IDM_OPEN_FOLDER_DLG, L"Open Folder...");
+    AppendMenuW(mFile, MF_STRING, IDM_OPEN_FOLDER, L"Open Parent in Explorer");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING, IDM_COPY_NAME, L"Copy Archive/Folder Name\tCtrl+C");
+    AppendMenuW(mFile, MF_STRING, IDM_COPY_PATH, L"Copy Full Path");
+    AppendMenuW(mFile, MF_STRING, IDM_DELETE_RECYCLE, L"Recycle Image\tDel");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING, IDM_IMPORT_CONFIG, L"Import Config INI...");
+    AppendMenuW(mFile, MF_STRING, IDM_EXPORT_CONFIG, L"Export Config INI...");
+    AppendMenuW(mFile, MF_STRING, IDM_IMPORT_LEGACY, L"Import Legacy MangaMeeya.ini...");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING, IDM_ASSOC_EXTENSIONS, L"Associate Image Extensions...");
+    AppendMenuW(mFile, MF_STRING, IDM_REGISTER_SHELL, L"Register Explorer Context Menu");
+    AppendMenuW(mFile, MF_STRING, IDM_UNREGISTER_SHELL, L"Unregister Explorer Context Menu");
+    AppendMenuW(mFile, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mFile, MF_STRING, IDM_EXIT, L"Exit");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)mFile, L"&File");
+
+    HMENU mView = CreatePopupMenu();
+    AppendMenuW(mView, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
+    AppendMenuW(mView, MF_STRING, IDM_ARCHIVE_THUMBS, L"Archive Thumbnails\tF5");
+    AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mView, MF_STRING, IDM_SCALE_ORIGINAL, L"Original Size (100%)\t1");
+    AppendMenuW(mView, MF_STRING, IDM_SCALE_FITWIDTH, L"Fit Width\t2");
+    AppendMenuW(mView, MF_STRING, IDM_SCALE_FITWIN, L"Fit Window\t3");
+    AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mView, MF_STRING, IDM_TOGGLE_TWOPAGE, L"Two-Page Spread\tD");
+    AppendMenuW(mView, MF_STRING, IDM_TWOPAGE_RTL, L"Spread Order: Right-to-Left (Manga)");
+    AppendMenuW(mView, MF_STRING, IDM_TWOPAGE_LTR, L"Spread Order: Left-to-Right");
+    AppendMenuW(mView, MF_STRING, IDM_TWOPAGE_COVER, L"Show Cover Page Alone");
+    AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mView, MF_STRING, IDM_TOGGLE_WEBTOON, L"Webtoon Strip Mode\tW");
+    AppendMenuW(mView, MF_STRING, IDM_ROTATE_CW, L"Rotate 90\u00B0 CW\tR");
+    AppendMenuW(mView, MF_STRING, IDM_TOGGLE_LINEAR, L"Linear-Light Lanczos-3\tL");
+    AppendMenuW(mView, MF_STRING, IDM_TOGGLE_OSD, L"Show Archive Name Overlay");
+    AppendMenuW(mView, MF_STRING, IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF / F11");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)mView, L"&View");
+
+    HMENU mOpt = CreatePopupMenu();
+    AppendMenuW(mOpt, MF_STRING, IDM_SETTINGS_DLG, L"Settings... (Scroll / Scale / Cache)");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)mOpt, L"&Options");
+
+    HMENU mImg = CreatePopupMenu();
+    AppendMenuW(mImg, MF_STRING, IDM_IMAGE_PROPS, L"Image Properties...\tI");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)mImg, L"&Image");
+    return bar;
+}
+
+void ViewerApp::SyncMenuChecks() {
+    if (!mainMenu) return;
+    auto chk = [&](UINT id, bool on) { CheckMenuItem(mainMenu, id, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED)); };
+    chk(IDM_SCALE_ORIGINAL, cfg.scaleMode == 0);
+    chk(IDM_SCALE_FITWIDTH, cfg.scaleMode == 1);
+    chk(IDM_SCALE_FITWIN, cfg.scaleMode == 2);
+    chk(IDM_TOGGLE_TWOPAGE, cfg.twoPageMode != 0);
+    chk(IDM_TWOPAGE_RTL, cfg.twoPageRtl != 0);
+    chk(IDM_TWOPAGE_LTR, cfg.twoPageRtl == 0);
+    chk(IDM_TWOPAGE_COVER, cfg.twoPageCoverSingle != 0);
+    chk(IDM_TOGGLE_WEBTOON, webtoonMode);
+    chk(IDM_TOGGLE_LINEAR, cfg.linearLightLanczos != 0);
+    chk(IDM_TOGGLE_OSD, cfg.showOsd != 0);
+    chk(IDM_TOGGLE_FULLSCREEN, fullscreen);
+}
+
+void ViewerApp::ShowCurrentImageProperties() {
+    if (doc.pages.empty() || currentPage < 0 || currentPage >= (int)doc.pages.size()) return;
+    const auto& pg = doc.pages[currentPage];
+    mm::ImagePropsInfo info;
+    if (doc.isArchive) {
+        info.fileName = doc.arcEntries[currentPage].foldedFile;
+        info.fullPath = doc.sourcePath + L" :: " + doc.arcEntries[currentPage].rawFullPath;
+        info.fileSizeBytes = doc.arcEntries[currentPage].uncompressedSize;
+        info.lastWriteUtc = doc.arcMtimeUtc;
+    } else {
+        info.fileName = mm::app::GetLeafNameW(doc.filePaths[currentPage]);
+        info.fullPath = doc.filePaths[currentPage];
+        if (currentPage < (int)doc.fileMetas.size()) {
+            info.fileSizeBytes = doc.fileMetas[currentPage].first;
+            info.lastWriteUtc = doc.fileMetas[currentPage].second;
+        }
+    }
+    info.srcW = pg.srcW;
+    info.srcH = pg.srcH;
+    info.afterFilterW = pg.srcW;
+    info.afterFilterH = pg.srcH;
+    GetCurrentScaledSize(info.currentDisplayW, info.currentDisplayH);
+    if (pg.frame) {
+        info.cacheDecodedBytes = pg.frame->bgra.size();
+        info.cacheCompressedBytes = pg.frame->encodedBytes;
+        info.decodeMs = pg.frame->decodeMs;
+        std::wstring fmt = mm::Utf8ToWide(pg.frame->formatName.empty() ? "IMAGE" : pg.frame->formatName);
+        if (pg.frame->isCmyk) fmt += L" CMYK";
+        if (pg.frame->hasIcc) fmt += L" + ICC";
+        info.formatLabel = fmt;
+    } else {
+        info.formatLabel = L"(not decoded yet)";
+    }
+    wchar_t arcBuf[256]{};
+    std::swprintf(arcBuf, 256, L"%s  [%d/%zu]",
+                  doc.displayTitle.c_str(), currentPage + 1, doc.pages.size());
+    info.archiveLabel = arcBuf;
+    info.copyName = doc.displayTitle;
+    mm::ShowImagePropertiesDialog(hwnd, info);
+}
+
+void ViewerApp::ShowContextMenu(POINT screenPt) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
+    AppendMenuW(m, MF_STRING, IDM_ARCHIVE_THUMBS, L"Archive Thumbnails\tF5");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_COPY_NAME, L"Copy Archive/Folder Name\tCtrl+C");
+    AppendMenuW(m, MF_STRING, IDM_IMAGE_PROPS, L"Image Properties...\tI");
+    AppendMenuW(m, MF_STRING, IDM_DELETE_RECYCLE, L"Recycle Image\tDel");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (cfg.twoPageMode ? MF_CHECKED : 0), IDM_TOGGLE_TWOPAGE, L"Two-Page Spread\tD");
+    AppendMenuW(m, MF_STRING | (webtoonMode ? MF_CHECKED : 0), IDM_TOGGLE_WEBTOON, L"Webtoon Strip Mode\tW");
+    AppendMenuW(m, MF_STRING, IDM_ROTATE_CW, L"Rotate 90\u00B0 CW\tR");
+    AppendMenuW(m, MF_STRING | (cfg.linearLightLanczos ? MF_CHECKED : 0), IDM_TOGGLE_LINEAR, L"Linear-Light Lanczos-3\tL");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (cfg.scaleMode == 0 ? MF_CHECKED : 0), IDM_SCALE_ORIGINAL, L"Original Size (100%)\t1");
+    AppendMenuW(m, MF_STRING | (cfg.scaleMode == 1 ? MF_CHECKED : 0), IDM_SCALE_FITWIDTH, L"Fit Width\t2");
+    AppendMenuW(m, MF_STRING | (cfg.scaleMode == 2 ? MF_CHECKED : 0), IDM_SCALE_FITWIN, L"Fit Window\t3");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_SETTINGS_DLG, L"Settings...");
+    AppendMenuW(m, MF_STRING | (fullscreen ? MF_CHECKED : 0), IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF11");
+    AppendMenuW(m, MF_STRING, IDM_OPEN_FOLDER, L"Open Parent in Explorer");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
+    SetCursorHidden(false);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    DestroyMenu(m);
+    ResetCursorIdleTimer();
+}
+
+void ViewerApp::HandleCommand(UINT id) {
+    switch (id) {
+        case IDM_FOLDER_THUMBS: HandleBackspace(); break;
+        case IDM_ARCHIVE_THUMBS: HandleF5(); break;
+        case IDM_OPEN_FOLDER_DLG: {
+            std::wstring fld;
+            if (mm::PickFolderDialog(hwnd, fld)) {
+                if (mm::FolderHasDirectImages(fld)) {
+                    if (OpenPath(fld, false)) SchedulePrefetch();
+                } else {
+                    EnterFolderThumbs(fld, L"");
+                }
+            }
+            break;
+        }
+        case IDM_COPY_NAME: CopyCurrentName(false); break;
+        case IDM_COPY_PATH: CopyCurrentName(true); break;
+        case IDM_DELETE_RECYCLE: DeleteCurrentTarget(); break;
+        case IDM_IMPORT_CONFIG: {
+            std::wstring p;
+            if (mm::PickOpenIniFile(hwnd, p)) {
+                if (mm::LoadConfigIni(p, cfg)) {
+                    ApplyScrollConfig();
+                    cachePool.UpdateConfig(MakeCacheConfig());
+                    mm::SaveConfigIni(configPath, cfg);
+                    SyncMenuChecks();
+                    dirty = true;
+                    FlashOsd(L"Imported config INI", 1.5);
+                }
+            }
+            break;
+        }
+        case IDM_EXPORT_CONFIG: {
+            SaveWindowPlacementToConfig();
+            std::wstring p;
+            if (mm::PickSaveIniFile(hwnd, p, L"MangaMeeyaX64_config.ini")) {
+                if (mm::SaveConfigIni(p, cfg)) FlashOsd(L"Exported config INI", 1.5);
+                else FlashOsd(L"Export failed", 1.8);
+            }
+            break;
+        }
+        case IDM_IMPORT_LEGACY: {
+            std::wstring p;
+            if (mm::PickOpenIniFile(hwnd, p, L"Import Legacy MangaMeeya.ini")) {
+                std::string summary;
+                if (mm::ImportLegacyMangaMeeyaIni(p, cfg, summary)) {
+                    ApplyScrollConfig();
+                    mm::SaveConfigIni(configPath, cfg);
+                    SyncMenuChecks();
+                    dirty = true;
+                    FlashOsd(mm::Utf8ToWide(summary), 2.0);
+                }
+            }
+            break;
+        }
+        case IDM_ASSOC_EXTENSIONS: {
+            wchar_t exePath[MAX_PATH * 2]{};
+            GetModuleFileNameW(nullptr, exePath, (DWORD)(sizeof(exePath) / sizeof(wchar_t)));
+            mm::ShowFileAssociationsDialog(hwnd, exePath);
+            break;
+        }
+        case IDM_REGISTER_SHELL: {
+            wchar_t exePath[MAX_PATH * 2]{};
+            GetModuleFileNameW(nullptr, exePath, (DWORD)(sizeof(exePath) / sizeof(wchar_t)));
+            std::string err;
+            if (mm::RegisterShellContextMenu(exePath, err)) {
+                MessageBoxW(hwnd, L"Registered Explorer right-click menu for archives & folders.",
+                            L"Shell Integration", MB_ICONINFORMATION);
+            } else {
+                MessageBoxW(hwnd, mm::Utf8ToWide(err).c_str(), L"Shell Integration Error", MB_ICONERROR);
+            }
+            break;
+        }
+        case IDM_UNREGISTER_SHELL: {
+            std::string err;
+            if (mm::UnregisterShellContextMenu(err)) {
+                MessageBoxW(hwnd, L"Removed MangaMeeyaX64 Explorer context menu entries.",
+                            L"Shell Integration", MB_ICONINFORMATION);
+            } else {
+                MessageBoxW(hwnd, mm::Utf8ToWide(err).c_str(), L"Shell Integration Error", MB_ICONERROR);
+            }
+            break;
+        }
+        case IDM_SETTINGS_DLG:
+            if (mm::ShowSettingsDialog(hwnd, cfg, configPath)) {
+                ApplyScrollConfig();
+                cachePool.UpdateConfig(MakeCacheConfig());
+                if (viewMode != AppViewMode::ImageView) RecomputeThumbLayout();
+                else if (webtoonMode) RecomputeWebtoonLayout(true);
+                else AnchorPageScroll();
+                SyncMenuChecks();
+                SchedulePrefetch();
+                dirty = true;
+            }
+            break;
+        case IDM_IMAGE_PROPS: ShowCurrentImageProperties(); break;
+        case IDM_TOGGLE_TWOPAGE:
+            cfg.twoPageMode = cfg.twoPageMode ? 0 : 1;
+            if (cfg.twoPageMode) webtoonMode = false;
+            AnchorPageScroll();
+            SchedulePrefetch();
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        case IDM_TWOPAGE_RTL:
+            cfg.twoPageRtl = 1;
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        case IDM_TWOPAGE_LTR:
+            cfg.twoPageRtl = 0;
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        case IDM_TWOPAGE_COVER:
+            cfg.twoPageCoverSingle = cfg.twoPageCoverSingle ? 0 : 1;
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        case IDM_TOGGLE_OSD:
+            cfg.showOsd = cfg.showOsd ? 0 : 1;
+            if (cfg.showOsd && viewMode == AppViewMode::ImageView && !doc.pages.empty()) {
+                archiveOsdUntilSec = mm::GetMonotonicTimeSec() + 5.0;
+            } else {
+                archiveOsdUntilSec = 0.0;
+            }
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        case IDM_TOGGLE_WEBTOON:
+            ToggleWebtoonMode();
+            SyncMenuChecks();
+            break;
+        case IDM_ROTATE_CW:
+            RotateCurrentPageCW();
+            break;
+        case IDM_TOGGLE_LINEAR:
+            cfg.linearLightLanczos = cfg.linearLightLanczos ? 0 : 1;
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
+        case IDM_SCALE_ORIGINAL: cfg.scaleMode = 0; userZoom = 1.0; AnchorPageScroll(); SyncMenuChecks(); mm::SaveConfigIni(configPath, cfg); dirty = true; break;
+        case IDM_SCALE_FITWIDTH: cfg.scaleMode = 1; userZoom = 1.0; AnchorPageScroll(); SyncMenuChecks(); mm::SaveConfigIni(configPath, cfg); dirty = true; break;
+        case IDM_SCALE_FITWIN:   cfg.scaleMode = 2; userZoom = 1.0; AnchorPageScroll(); SyncMenuChecks(); mm::SaveConfigIni(configPath, cfg); dirty = true; break;
+        case IDM_TOGGLE_FULLSCREEN: ToggleFullscreen(); break;
+        case IDM_OPEN_FOLDER:
+            if (!doc.sourcePath.empty()) {
+                std::wstring parent = mm::app::IsDirectoryW(doc.sourcePath) ? doc.sourcePath : mm::app::GetParentDirW(doc.sourcePath);
+                ShellExecuteW(hwnd, L"open", parent.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        case IDM_SAVE_CONFIG:
+            SaveWindowPlacementToConfig();
+            mm::SaveConfigIni(configPath, cfg);
+            FlashOsd(L"Saved config.ini");
+            break;
+        case IDM_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
+        default: break;
+    }
+}
+
+// 3. Gamepad Action Dispatch & Analog Stick Polling
+void ViewerApp::ExecutePadAction(int action) {
+    switch ((mm::PadAction)action) {
+        case mm::PadAction::NextPage: StepPage(1, true); break;
+        case mm::PadAction::PrevPage: StepPage(-1, true); break;
+        case mm::PadAction::ScrollDown:
+        case mm::PadAction::ScrollUp: {
+            double vh = (double)std::max(1, renderer.ViewportH());
+            double maxX = 0.0, maxY = 0.0;
+            GetScrollBounds(maxX, maxY);
+            double step = mm::ResolveScrollStepPx(0, vh, maxY + vh, (double)cfg.padDpadScrollPct);
+            double dy = (action == (int)mm::PadAction::ScrollDown) ? step : -step;
+            webtoonPageLockedToStep = false;
+            double curTargetY = scrollY + padScroller.RemainingY();
+            double nextY = std::clamp(curTargetY + dy, 0.0, maxY);
+            double applyDY = (dy > 0.0) ? std::max(0.0, nextY - curTargetY)
+                           : (dy < 0.0) ? std::min(0.0, nextY - curTargetY) : 0.0;
+            if (std::fabs(applyDY) >= 1e-6) {
+                padScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
+                if (webtoonMode) SchedulePrefetch();
+                dirty = true;
+            }
+            break;
+        }
+        case mm::PadAction::NextContainer: OpenSiblingContainer(1, false, true); break;
+        case mm::PadAction::PrevContainer: OpenSiblingContainer(-1, false, true); break;
+        case mm::PadAction::DrillUp: HandleBackspace(); break;
+        case mm::PadAction::ToggleThumbs: HandleF5(); break;
+        case mm::PadAction::ToggleWebtoon: ToggleWebtoonMode(); SyncMenuChecks(); break;
+        case mm::PadAction::ToggleFullscreen: ToggleFullscreen(); break;
+        case mm::PadAction::RotateCW: RotateCurrentPageCW(); break;
+        default: break;
+    }
+}
+
+void ViewerApp::UpdateGamepad(double now, double frameDt) {
+    // Lazy XInput Gamepad polling (after Frame 1; 0% CPU when disconnected or unfocused)
+    padStickMoving = false;
+    if (!smokeTest && cfg.gamepadEnabled != 0) {
+        bool focused = (hwnd && GetForegroundWindow() == hwnd);
+        auto gp = gamepad.Poll(now, true, focused, cfg.padStickDeadzone,
+                               cfg.padAllowDiagonals != 0, cfg.padStickXMode == 0);
+        if (gp.connected) {
+            if (viewMode != AppViewMode::ImageView) {
+                int cols = std::max(1, thumbLayout.cols);
+                bool hasAnchor = (thumbSelected >= 0 || thumbLastVisited >= 0);
+                int base = (thumbSelected >= 0) ? thumbSelected : std::max(0, thumbLastVisited);
+                if (gp.btnStart) ToggleFullscreen();
+                if (gp.btnB) HandleBackspace();
+                else if (gp.btnY) HandleF5();
+                else if (gp.btnRT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(1);
+                else if (gp.btnLT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(-1);
+                else if (gp.btnRT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(1, false, true);
+                else if (gp.btnLT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(-1, false, true);
+                else if (gp.btnA) {
+                    if (thumbSelected < 0) thumbSelected = std::max(0, thumbLastVisited);
+                    OpenSelectedThumbItem();
+                }
+                // D-Pad & Left Stick X navigate thumbnails cleanly just like arrow keys!
+                if (gp.dpadRight || gp.stickRightStep || gp.btnRB) SelectThumbIndex(hasAnchor ? base + 1 : 0);
+                if (gp.dpadLeft  || gp.stickLeftStep  || gp.btnLB) SelectThumbIndex(hasAnchor ? base - 1 : 0);
+                if (gp.dpadDown) SelectThumbIndex(hasAnchor ? base + cols : 0);
+                if (gp.dpadUp)   SelectThumbIndex(hasAnchor ? base - cols : 0);
+
+                double targetVY = gp.stickY * cfg.padStickMaxSpeed;
+                double maxDv = std::max(100.0, cfg.padStickAccel) * frameDt;
+                if (padStickVelY < targetVY) padStickVelY = std::min(targetVY, padStickVelY + maxDv);
+                else padStickVelY = std::max(targetVY, padStickVelY - maxDv);
+                padStickVelX = 0.0;
+                if (std::fabs(padStickVelY) > 1.0) {
+                    padStickMoving = true;
+                    double maxY = std::max(0.0, (double)thumbLayout.totalH - (double)renderer.ViewportH());
+                    thumbScroller.Cancel();
+                    thumbScrollY = std::clamp(thumbScrollY + padStickVelY * frameDt, 0.0, maxY);
+                    int vs = 0, ve = 0;
+                    GetVisibleThumbRange(vs, ve);
+                    int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
+                    if (vs != lastThumbVisStart || ve != lastThumbVisEnd || focusIdx != lastThumbFocusIdx) {
+                        thumbPool.Reprioritize(thumbViewGen, vs, ve);
+                        ScheduleThumbArchivePreloads();
+                    }
+                    dirty = true;
+                }
+            } else {
+                auto runBtn = [&](bool fired, int action) {
+                    if (fired && action != (int)mm::PadAction::None) ExecutePadAction(action);
+                };
+                runBtn(gp.btnA, cfg.padBtnA);
+                runBtn(gp.btnB, cfg.padBtnB);
+                runBtn(gp.btnX, cfg.padBtnX);
+                runBtn(gp.btnY, cfg.padBtnY);
+                runBtn(gp.btnLB, cfg.padBtnLB);
+                runBtn(gp.btnRB, cfg.padBtnRB);
+                runBtn(gp.btnLT, cfg.padBtnLT);
+                runBtn(gp.btnRT, cfg.padBtnRT);
+                runBtn(gp.btnStart, cfg.padBtnStart);
+                runBtn(gp.btnBack, cfg.padBtnBack);
+                runBtn(gp.dpadUp, cfg.padDpadUp);
+                runBtn(gp.dpadDown, cfg.padDpadDown);
+                runBtn(gp.dpadLeft, cfg.padDpadLeft);
+                runBtn(gp.dpadRight, cfg.padDpadRight);
+
+                if (cfg.padStickXMode == 0) {
+                    if (gp.stickRightStep) StepPage(1, true);
+                    if (gp.stickLeftStep) StepPage(-1, true);
+                }
+
+                // Smooth velocity-ramped analog stick scroll (runs at full 144Hz VSync!)
+                double targetVY = gp.stickY * cfg.padStickMaxSpeed;
+                double targetVX = (cfg.padStickXMode == 1) ? (gp.stickX * cfg.padStickMaxSpeed) : 0.0;
+                double maxDv = std::max(100.0, cfg.padStickAccel) * frameDt;
+                if (padStickVelY < targetVY) padStickVelY = std::min(targetVY, padStickVelY + maxDv);
+                else padStickVelY = std::max(targetVY, padStickVelY - maxDv);
+                if (padStickVelX < targetVX) padStickVelX = std::min(targetVX, padStickVelX + maxDv);
+                else padStickVelX = std::max(targetVX, padStickVelX - maxDv);
+
+                if (std::fabs(padStickVelX) > 1.0 || std::fabs(padStickVelY) > 1.0) {
+                    padStickMoving = true;
+                    webtoonPageLockedToStep = false;
+                    scroller.Cancel();
+                    padScroller.Cancel();
+                    scrollX += padStickVelX * frameDt;
+                    scrollY += padStickVelY * frameDt;
+                    ClampScroll();
+                    if (webtoonMode) SchedulePrefetch();
+                    dirty = true;
+                }
+            }
+        } else {
+            padStickVelX = padStickVelY = 0.0;
+        }
+    } else {
+        padStickVelX = padStickVelY = 0.0;
+    }
+}
+
+// 4. Win32 Input, Drag-Drop & IPC Message Handlers
+namespace mm::app {
+
+LRESULT HandleDropFiles(ViewerApp& app, WPARAM wp) {
+    HDROP hd = (HDROP)wp;
+    wchar_t buf[MAX_PATH * 4]{};
+    if (DragQueryFileW(hd, 0, buf, (UINT)(sizeof(buf) / sizeof(wchar_t))) > 0) {
+        if (app.OpenPath(buf)) app.SchedulePrefetch();
+    }
+    DragFinish(hd);
+    return 0;
+}
+
+LRESULT HandleCopyData(ViewerApp& app, HWND hwnd, LPARAM lp) {
+    const auto* cds = (const COPYDATASTRUCT*)lp;
+    if (cds && cds->dwData == kCopyDataOpenTag && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+        size_t wcharCount = cds->cbData / sizeof(wchar_t);
+        std::wstring payload((const wchar_t*)cds->lpData, wcharCount);
+        while (!payload.empty() && payload.back() == L'\0') payload.pop_back();
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+        if (payload.size() >= 2 && payload[1] == L'|') {
+            wchar_t mode = payload[0];
+            std::wstring path = payload.substr(2);
+            if (mode == L'T') {
+                app.EnterFolderThumbs(path, L"");
+            } else {
+                if (mode == L'W') app.webtoonMode = true;
+                if (app.OpenPath(path)) app.SchedulePrefetch();
+            }
+        } else if (!payload.empty()) {
+            if (app.OpenPath(payload)) app.SchedulePrefetch();
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+LRESULT HandleKillFocus(ViewerApp& app) {
+    app.holdTracker.ResetAll();
+    app.leftDragging = false;
+    app.scrubDragging = false;
+    app.SetCursorHidden(false);
+    return 0;
+}
+
+LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
+    if (LOWORD(wp) == WA_INACTIVE) {
+        app.holdTracker.ResetAll();
+        app.leftDragging = false;
+        app.scrubDragging = false;
+        app.SetCursorHidden(false);
+    } else {
+        app.ResetCursorIdleTimer();
+    }
+    return 0;
+}
+
+LRESULT HandleSetCursor(ViewerApp& app, HWND hwnd, WPARAM wp, LPARAM lp) {
+    if (LOWORD(lp) == HTCLIENT && app.fullscreen && app.cursorHidden &&
+        !app.inMenuLoop && GetForegroundWindow() == hwnd) {
+        SetCursor(nullptr);
+        return TRUE;
+    }
+    return DefWindowProcW(hwnd, WM_SETCURSOR, wp, lp);
+}
+
+LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
+    if (app.viewMode != AppViewMode::ImageView) {
+        int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), app.thumbScrollY);
+        if (hit >= 0) {
+            app.SelectThumbIndex(hit, false);
+            app.lastThumbOpenTimeSec = mm::GetMonotonicTimeSec();
+            app.OpenSelectedThumbItem();
+        }
+        return 0;
+    }
+    if (app.viewMode == AppViewMode::ImageView && app.scrubVisible) {
+        double frac = 0.0;
+        int pg = 0;
+        if (app.HitTestScrubBar(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), frac, pg, false)) {
+            app.scrubDragging = true;
+            app.scrubHovering = true;
+            app.ApplyScrubAtCursor(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+            SetCapture(hwnd);
+            return 0;
+        }
+    }
+    app.leftDragging = true;
+    app.leftMoved = false;
+    app.leftDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    app.leftDragLast = app.leftDownPt;
+    SetCapture(hwnd);
+    return 0;
+}
+
+LRESULT HandleLButtonUp(ViewerApp& app) {
+    if (app.scrubDragging) {
+        app.scrubDragging = false;
+        ReleaseCapture();
+        app.dirty = true;
+        return 0;
+    }
+    if (app.leftDragging) {
+        bool wasMoved = app.leftMoved;
+        app.leftDragging = false;
+        app.leftMoved = false;
+        ReleaseCapture();
+        if (!wasMoved && app.viewMode == AppViewMode::ImageView) {
+            // Instant 0 ms left-click -> next page (thumbnail click returns early in WM_LBUTTONDOWN)
+            app.StepPage(1, true);
+        }
+    }
+    return 0;
+}
+
+LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
+    int mx = GET_X_LPARAM(lp);
+    int my = GET_Y_LPARAM(lp);
+    POINT screenPt{};
+    bool gotScreen = (GetCursorPos(&screenPt) != 0);
+    if (gotScreen) {
+        if (!app.hasLastMouseScreenPt) {
+            app.lastMouseScreenPt = screenPt;
+            app.hasLastMouseScreenPt = true;
+            app.lastMouseMoveSec = mm::GetMonotonicTimeSec();
+        } else if (screenPt.x != app.lastMouseScreenPt.x || screenPt.y != app.lastMouseScreenPt.y) {
+            app.lastMouseScreenPt = screenPt;
+            app.lastMouseMoveSec = mm::GetMonotonicTimeSec();
+            if (app.cursorHidden) app.SetCursorHidden(false);
+        } else if (app.cursorHidden) {
+            // Ignore phantom WM_MOUSEMOVE synthesized by focus/menu/redraw so thumbnails stay put.
+            return 0;
+        }
+    }
+    if (!app.mouseLeaveTracked) {
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        app.mouseLeaveTracked = true;
+    }
+    if (app.fullscreen && app.mainMenu && !app.inMenuLoop) {
+        if (my <= 6 && !app.fsMenuShown) {
+            SetMenu(hwnd, app.mainMenu);
+            app.fsMenuShown = true;
+        } else if (my > 52 && app.fsMenuShown) {
+            SetMenu(hwnd, nullptr);
+            app.fsMenuShown = false;
+        }
+    }
+    if (app.viewMode != AppViewMode::ImageView) {
+        app.scrubVisible = false;
+        app.scrubHovering = false;
+        int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)mx, (float)my, app.thumbScrollY);
+        if (hit != app.thumbSelected) {
+            app.thumbSelected = hit;
+            app.SyncThumbSelectionFlags();
+            if (hit >= 0) app.ScheduleThumbArchivePreloads();
+            app.UpdateWindowTitle();
+            app.dirty = true;
+        }
+        return 0;
+    }
+    if (app.scrubDragging) {
+        app.ApplyScrubAtCursor(mx, my);
+        return 0;
+    }
+    {
+        bool shouldShow = app.IsInScrubRevealZone(mx, my);
+        double frac = 0.0;
+        int pg = -1;
+        bool overBar = (shouldShow || app.scrubVisible) && app.HitTestScrubBar(mx, my, frac, pg, false);
+        if (overBar) shouldShow = true;
+        if (shouldShow != app.scrubVisible || overBar != app.scrubHovering ||
+            (overBar && (pg != app.scrubHoverPage || std::fabs(frac - app.scrubHoverPct) > 0.002))) {
+            app.scrubVisible = shouldShow;
+            app.scrubHovering = overBar;
+            if (overBar) {
+                app.scrubHoverPage = pg;
+                app.scrubHoverPct = frac;
+            }
+            app.dirty = true;
+        }
+    }
+    if (app.leftDragging) {
+        if (!app.leftMoved && (std::abs(mx - app.leftDownPt.x) >= 6 || std::abs(my - app.leftDownPt.y) >= 6)) {
+            app.leftMoved = true;
+        }
+        if (app.leftMoved) {
+            app.webtoonPageLockedToStep = false;
+            app.scroller.Cancel();
+            app.scrollX -= (double)(mx - app.leftDragLast.x);
+            app.scrollY -= (double)(my - app.leftDragLast.y);
+            app.ClampScroll();
+            if (app.webtoonMode) app.SchedulePrefetch();
+            app.dirty = true;
+        }
+        app.leftDragLast = { mx, my };
+    }
+    return 0;
+}
+
+LRESULT HandleRButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
+    app.rightDown = true;
+    app.rightDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    SetCapture(hwnd);
+    return 0;
+}
+
+LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp) {
+    if (app.rightDown) {
+        app.rightDown = false;
+        ReleaseCapture();
+        POINT cur = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int dx = cur.x - app.rightDownPt.x;
+        int dy = cur.y - app.rightDownPt.y;
+        if (std::abs(dy) >= app.cfg.gestureThresholdPx && std::abs(dy) > std::abs(dx)) {
+            if (dy < 0) {
+                mm::Log(mm::LogLevel::Info, "Gesture UP -> toggle fullscreen");
+                app.ToggleFullscreen();
+            } else {
+                if (app.viewMode == AppViewMode::ImageView && !app.doc.pages.empty()) {
+                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> current archive/folder image thumbs (F5)");
+                    app.EnterArchiveThumbs();
+                } else if (app.viewMode == AppViewMode::ArchiveThumbs) {
+                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> toggle back to image view (F5)");
+                    app.HandleF5();
+                } else {
+                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> back out to parent folder thumbs");
+                    app.HandleBackspace();
+                }
+            }
+        } else if (app.viewMode == AppViewMode::ImageView) {
+            // Short right-click -> previous page (matches MangaMeeya; context menu is XButton1/2)
+            app.StepPage(-1, true);
+        }
+    }
+    return 0;
+}
+
+LRESULT HandleXButtonUp(ViewerApp& app, HWND hwnd, LPARAM lp) {
+    POINT sp = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    ClientToScreen(hwnd, &sp);
+    app.ShowContextMenu(sp);
+    return TRUE;
+}
+
+LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
+    int wheelDelta = GET_WHEEL_DELTA_WPARAM(wp);
+    double notches = (double)wheelDelta / 120.0;
+    if (app.viewMode != AppViewMode::ImageView) {
+        double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
+        double curTY = app.thumbScrollY + app.thumbScroller.RemainingY();
+        double step = std::max(60.0, (double)app.renderer.ViewportH() * ((double)app.cfg.thumbScrollSpeedPct / 100.0));
+        double reqDY = -notches * step;
+        double nextTY = std::clamp(curTY + reqDY, 0.0, maxY);
+        double applyDY = (reqDY > 0.0) ? std::max(0.0, nextTY - curTY)
+                       : (reqDY < 0.0) ? std::min(0.0, nextTY - curTY) : 0.0;
+        if (std::fabs(applyDY) >= 1e-6) {
+            app.thumbScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
+            app.dirty = true;
+        }
+        return 0;
+    }
+    if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0) {
+        double factor = std::pow(1.15, notches);
+        app.userZoom = std::clamp(app.userZoom * factor, 0.1, 6.0);
+        app.interactiveZoom = true;
+        app.zoomSettleDeadlineSec = mm::GetMonotonicTimeSec() + 0.12;
+        if (app.webtoonMode) app.RecomputeWebtoonLayout(true);
+        else app.ClampScroll();
+        app.dirty = true;
+    } else {
+        double vh = (double)std::max(1, app.renderer.ViewportH());
+        int unit = app.webtoonMode ? app.cfg.wtScrollUnit : app.cfg.scrollUnit;
+        double pct = app.webtoonMode ? (double)app.cfg.webtoonWheelStepPct : (double)app.cfg.mouseWheelVScrollSpeed;
+        double contentH = app.webtoonMode ? (double)app.doc.totalStripH : 0.0;
+        double step = mm::ResolveScrollStepPx(unit, vh, contentH, pct);
+        app.IssueScrollStep(0.0, -notches * step);
+        if (app.webtoonMode) app.SchedulePrefetch();
+    }
+    return 0;
+}
+
+LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
+    uint32_t vk = (uint32_t)wp;
+    bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool altDown = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const auto& c = app.cfg;
+
+    if (mm::MatchesKeybind(c.kbCopyName, vk, ctrlDown, shiftDown, altDown)) { app.CopyCurrentName(false); return 0; }
+    if (mm::MatchesKeybind(c.kbDeleteFile, vk, ctrlDown, shiftDown, altDown)) { app.DeleteCurrentTarget(); return 0; }
+    if (mm::MatchesKeybind(c.kbImageProps, vk, ctrlDown, shiftDown, altDown)) { app.ShowCurrentImageProperties(); return 0; }
+    if (mm::MatchesKeybind(c.kbDrillUp, vk, ctrlDown, shiftDown, altDown)) { app.HandleBackspace(); return 0; }
+    if (mm::MatchesKeybind(c.kbToggleThumbs, vk, ctrlDown, shiftDown, altDown)) { app.HandleF5(); return 0; }
+    if (mm::MatchesKeybind(c.kbFullscreen, vk, ctrlDown, shiftDown, altDown) || wp == VK_F11) { app.ToggleFullscreen(); return 0; }
+    if (wp == VK_ESCAPE) {
+        if (app.fullscreen) app.ToggleFullscreen();
+        else if (app.viewMode == AppViewMode::ArchiveThumbs) {
+            app.ReturnToImageView(app.thumbSelected >= 0 ? app.thumbSelected : std::max(0, app.thumbLastVisited));
+        }
+        return 0;
+    }
+
+    if (app.viewMode != AppViewMode::ImageView) {
+        if (app.viewMode == AppViewMode::FolderThumbs && shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)) {
+            int delta = (wp == VK_RIGHT) ? 1 : -1;
+            app.HopSiblingFolderInThumbs(delta);
+            return 0;
+        } else if (app.viewMode == AppViewMode::ArchiveThumbs &&
+                   (mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown) ||
+                    mm::MatchesKeybind(c.kbPrevContainer, vk, ctrlDown, shiftDown, altDown) ||
+                    (shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)))) {
+            bool isNext = mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown) || wp == VK_RIGHT;
+            app.OpenSiblingContainer(isNext ? 1 : -1, false, true);
+            return 0;
+        }
+
+        int cols = std::max(1, app.thumbLayout.cols);
+        bool hasAnchor = (app.thumbSelected >= 0 || app.thumbLastVisited >= 0);
+        int base = (app.thumbSelected >= 0) ? app.thumbSelected : std::max(0, app.thumbLastVisited);
+        if (wp == VK_LEFT) app.SelectThumbIndex(hasAnchor ? base - 1 : 0);
+        else if (wp == VK_RIGHT) app.SelectThumbIndex(hasAnchor ? base + 1 : 0);
+        else if (wp == VK_UP) app.SelectThumbIndex(hasAnchor ? base - cols : 0);
+        else if (wp == VK_DOWN) app.SelectThumbIndex(hasAnchor ? base + cols : 0);
+        else if (wp == VK_PRIOR) app.SelectThumbIndex(base - cols * 3);
+        else if (wp == VK_NEXT) app.SelectThumbIndex(base + cols * 3);
+        else if (wp == VK_HOME) app.SelectThumbIndex(0);
+        else if (wp == VK_END) app.SelectThumbIndex((int)app.thumbItems.size() - 1);
+        else if (wp == VK_RETURN) {
+            if (app.thumbSelected < 0) app.thumbSelected = std::max(0, app.thumbLastVisited);
+            app.OpenSelectedThumbItem();
+        }
+        return 0;
+    }
+
+    bool isRepeat = (lp & (1LL << 30)) != 0;
+    double now = mm::GetMonotonicTimeSec();
+    double vw = (double)std::max(1, app.renderer.ViewportW());
+    double vh = (double)std::max(1, app.renderer.ViewportH());
+    double maxX = 0.0, maxY = 0.0;
+    app.GetScrollBounds(maxX, maxY);
+    double contentW = maxX + vw;
+    double contentH = maxY + vh;
+    int activeUnit = app.webtoonMode ? c.wtScrollUnit : c.scrollUnit;
+    double vPct = app.webtoonMode ? (double)c.webtoonScrollStepPct : (double)c.keyBoardVScrollSpeed;
+    double hPct = app.webtoonMode ? (double)c.wtKeyBoardHScrollSpeed : (double)c.keyBoardHScrollSpeed;
+    double vStep = mm::ResolveScrollStepPx(activeUnit, vh, contentH, vPct);
+    double hStep = mm::ResolveScrollStepPx(activeUnit, vw, contentW, hPct);
+    bool holdOn = app.webtoonMode ? (c.wtHoldToScrollEnabled != 0) : (c.holdToScrollEnabled != 0);
+
+    if (mm::MatchesKeybind(c.kbNextContainer, vk, ctrlDown, shiftDown, altDown)) {
+        app.OpenSiblingContainer(1, false, true);
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbPrevContainer, vk, ctrlDown, shiftDown, altDown)) {
+        app.OpenSiblingContainer(-1, false, true);
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbScrollDown, vk, ctrlDown, shiftDown, altDown)) {
+        if (holdOn && !app.holdTracker.OnKeyDown(mm::HoldDir::Down, now, isRepeat)) return 0;
+        app.IssueScrollStep(0.0, vStep, isRepeat);
+        if (app.webtoonMode) app.SchedulePrefetch();
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbScrollUp, vk, ctrlDown, shiftDown, altDown)) {
+        if (holdOn && !app.holdTracker.OnKeyDown(mm::HoldDir::Up, now, isRepeat)) return 0;
+        app.IssueScrollStep(0.0, -vStep, isRepeat);
+        if (app.webtoonMode) app.SchedulePrefetch();
+        return 0;
+    }
+    bool matchNext = mm::MatchesKeybind(c.kbNextPage, vk, ctrlDown, shiftDown, altDown);
+    bool matchPrev = mm::MatchesKeybind(c.kbPrevPage, vk, ctrlDown, shiftDown, altDown);
+    if (matchNext || matchPrev) {
+        bool canPanX = (!app.webtoonMode && maxX > 1.0);
+        bool atEdge = matchNext ? (app.scrollX >= maxX - 1.0) : (app.scrollX <= 1.0);
+        if (!canPanX || atEdge) {
+            // Always allow holding Left/Right to scrub pages (even when wtHoldToScrollEnabled=1!).
+            app.StepPage(matchNext ? 1 : -1, true);
+        } else {
+            mm::HoldDir dir = matchNext ? mm::HoldDir::Right : mm::HoldDir::Left;
+            if (holdOn && !app.holdTracker.OnKeyDown(dir, now, isRepeat)) return 0;
+            app.IssueScrollStep(matchNext ? hStep : -hStep, 0.0, isRepeat);
+        }
+        if (app.webtoonMode) app.SchedulePrefetch();
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbPageJumpFwd, vk, ctrlDown, shiftDown, altDown) ||
+        (!ctrlDown && !shiftDown && !altDown && wp == VK_SPACE)) {
+        if (app.webtoonMode) app.IssueScrollStep(0.0, vh * 0.9);
+        else app.StepPage(1, true);
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbPageJumpBack, vk, ctrlDown, shiftDown, altDown)) {
+        if (app.webtoonMode) app.IssueScrollStep(0.0, -vh * 0.9);
+        else app.StepPage(-1, true);
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbFirstPage, vk, ctrlDown, shiftDown, altDown)) {
+        app.scroller.Cancel();
+        app.currentPage = 0;
+        app.scrollY = 0.0;
+        app.AnchorPageScroll();
+        app.SchedulePrefetch();
+        app.dirty = true;
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbLastPage, vk, ctrlDown, shiftDown, altDown)) {
+        app.scroller.Cancel();
+        if (app.webtoonMode) {
+            app.GetScrollBounds(maxX, maxY);
+            app.scrollY = maxY;
+        } else if (!app.doc.pages.empty()) {
+            app.currentPage = (int)app.doc.pages.size() - 1;
+            app.AnchorPageScroll();
+        }
+        app.SchedulePrefetch();
+        app.dirty = true;
+        return 0;
+    }
+    if (mm::MatchesKeybind(c.kbToggleWebtoon, vk, ctrlDown, shiftDown, altDown)) { app.ToggleWebtoonMode(); app.SyncMenuChecks(); return 0; }
+    if (mm::MatchesKeybind(c.kbToggleTwoPage, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_TOGGLE_TWOPAGE); return 0; }
+    if (mm::MatchesKeybind(c.kbToggleLinear, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_TOGGLE_LINEAR); return 0; }
+    if (mm::MatchesKeybind(c.kbScaleOrig, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_ORIGINAL); return 0; }
+    if (mm::MatchesKeybind(c.kbScaleFitW, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_FITWIDTH); return 0; }
+    if (mm::MatchesKeybind(c.kbScaleFitWin, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_FITWIN); return 0; }
+    if (mm::MatchesKeybind(c.kbRotateCW, vk, ctrlDown, shiftDown, altDown)) { app.RotateCurrentPageCW(); return 0; }
+    return 0;
+}
+
+LRESULT HandleKeyUp(ViewerApp& app, WPARAM wp) {
+    uint32_t vk = (uint32_t)wp;
+    const auto& c = app.cfg;
+    if (vk == (c.kbScrollDown & mm::kKeyVkMask) || vk == VK_DOWN) { app.holdTracker.OnKeyUp(mm::HoldDir::Down); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
+    if (vk == (c.kbScrollUp & mm::kKeyVkMask)   || vk == VK_UP)   { app.holdTracker.OnKeyUp(mm::HoldDir::Up); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
+    if (vk == (c.kbPrevPage & mm::kKeyVkMask)   || vk == VK_LEFT) { app.holdTracker.OnKeyUp(mm::HoldDir::Left); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
+    if (vk == (c.kbNextPage & mm::kKeyVkMask)   || vk == VK_RIGHT){ app.holdTracker.OnKeyUp(mm::HoldDir::Right); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
+    return 0;
+}
+
+} // namespace mm::app

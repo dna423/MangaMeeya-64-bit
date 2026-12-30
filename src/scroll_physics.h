@@ -36,7 +36,9 @@ public:
     // Returns immediate delta if smoothScroll is disabled.
     // Set isKeyRepeat=true for WM_KEYDOWN auto-repeats (bit 30) to pace smoothly without starvation.
     // Set allowRepeatBuffer=false when the delta was clamped against a scroll bound so 1.5x buffering never overshoots.
-    ScrollTickResult AddDelta(double dx, double dy, double nowSec, bool isKeyRepeat = false, bool allowRepeatBuffer = true);
+    // maxRemMag (>= 0) further caps the 1.5x repeat buffer so scrollPos + remaining never exceeds the bound.
+    ScrollTickResult AddDelta(double dx, double dy, double nowSec, bool isKeyRepeat = false,
+                              bool allowRepeatBuffer = true, double maxRemMag = -1.0);
 
     // Call on WM_KEYUP so SmoothDamped key-repeat holds stop cleanly with minimal tail glide.
     void NotifyKeyUp();
