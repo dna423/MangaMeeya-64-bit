@@ -65,6 +65,9 @@ enum MenuCmd : UINT {
     IDM_VIEWPOS_CENTER_V = 1034,
     IDM_VIEWPOS_CENTER_MID = 1035,
     IDM_VIEWPOS_PANLOCK = 1036,
+    IDM_SIDEBAR_NONE = 1037,
+    IDM_SIDEBAR_AUTOHIDE = 1038,
+    IDM_SIDEBAR_SHOW = 1039,
 };
 
 constexpr UINT WM_APP_PAGE_DECODED = WM_APP + 10;
@@ -182,6 +185,9 @@ public:
     int thumbSelected = -1;
     int thumbLastVisited = -1;
     double thumbScrollY = 0.0;
+    bool thumbScrollBarHover = false;
+    bool thumbScrollBarDrag = false;
+    double thumbScrollDragGrabOffsetY = 0.0;
     std::unordered_map<std::wstring, double> savedThumbScrollY;
     double lastThumbOpenTimeSec = 0.0;
     mm::SmoothScroller thumbScroller;
@@ -253,6 +259,10 @@ public:
     bool scrubDragging = false;
     int scrubHoverPage = -1;
     double scrubHoverPct = 0.0;
+    bool imgScrollBarReveal = false;
+    bool imgScrollBarHover = false;
+    bool imgScrollBarDrag = false;
+    double imgScrollDragGrabOffsetY = 0.0;
     bool mouseLeaveTracked = false;
     bool cursorHidden = false;
     POINT lastMouseScreenPt{};

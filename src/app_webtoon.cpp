@@ -732,10 +732,20 @@ void ViewerApp::FrameTick() {
         const std::wstring& osd = osdNow;
         bool usedHeldFrame = false;
         renderer.SetScrubBarState(BuildScrubBarState());
+        {
+            double sbMaxX = 0.0, sbMaxY = 0.0;
+            GetScrollBounds(sbMaxX, sbMaxY);
+            float imgTotalH = (float)(sbMaxY + (double)std::max(1, renderer.ViewportH()));
+            bool imgSbVis = (viewMode == AppViewMode::ImageView && !doc.pages.empty() && sbMaxY > 1.0 &&
+                             ((cfg.imageSidebarMode == 2) ||
+                              (cfg.imageSidebarMode == 1 && (imgScrollBarReveal || imgScrollBarDrag))));
+            renderer.SetImageScrollbarState(imgSbVis, imgTotalH, scrollY, imgScrollBarHover, imgScrollBarDrag);
+        }
         bool profMeasureUpload = (profileStartup && !profFirstImageLogged && viewMode == AppViewMode::ImageView &&
                                   !doc.pages.empty() && doc.pages[currentPage].frame != nullptr);
         double profRenderT0 = profMeasureUpload ? mm::GetMonotonicTimeSec() : 0.0;
         if (viewMode != AppViewMode::ImageView) {
+            renderer.SetThumbScrollbarState(thumbScrollBarHover, thumbScrollBarDrag);
             renderer.RenderThumbnailGrid(thumbCells, thumbLayout, thumbScrollY, rs, osd, devLost);
         } else if (webtoonMode) {
             bool anyCurrent = false;

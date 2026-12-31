@@ -925,9 +925,15 @@ void ViewerApp::ScheduleThumbArchivePreloads() {
 }
 
 void ViewerApp::RecomputeThumbLayout() {
+    int vw = renderer.ViewportW();
     thumbLayout = mm::ComputeThumbGridLayout(
-        renderer.ViewportW(), cfg.thumbColumn,
+        vw, cfg.thumbColumn,
         cfg.thumbWidth, cfg.thumbHeight, 34, 10, (int)thumbItems.size());
+    if (thumbLayout.totalH > (float)renderer.ViewportH() + 1.0f && vw > 220) {
+        thumbLayout = mm::ComputeThumbGridLayout(
+            vw - (int)mm::kThumbScrollbarWidthPx, cfg.thumbColumn,
+            cfg.thumbWidth, cfg.thumbHeight, 34, 10, (int)thumbItems.size());
+    }
     ClampThumbScroll();
 }
 
@@ -1039,6 +1045,8 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     EnsureArchiveInitialized();
     SaveCurrentThumbScroll();
     heldFrameValid = false;
+    thumbScrollBarHover = false;
+    thumbScrollBarDrag = false;
     CancelAllScrolls();
     thumbScroller.Cancel();
     renderer.ClearThumbTextures();
@@ -1110,6 +1118,8 @@ void ViewerApp::EnterArchiveThumbs() {
     if (doc.pages.empty()) return;
     EnsureThumbStoreOpen();
     heldFrameValid = false;
+    thumbScrollBarHover = false;
+    thumbScrollBarDrag = false;
     CancelAllScrolls();
     thumbScroller.Cancel();
     renderer.ClearThumbTextures();
@@ -1166,6 +1176,8 @@ void ViewerApp::EnterArchiveThumbs() {
 }
 
 void ViewerApp::ReturnToImageView(int pageIdx) {
+    thumbScrollBarHover = false;
+    thumbScrollBarDrag = false;
     thumbPool.CancelAll();
     renderer.ClearThumbTextures();
     viewMode = AppViewMode::ImageView;

@@ -235,6 +235,13 @@ struct RendererD3D11::Impl {
     ComPtr<ID2D1SolidColorBrush> d2dScrubDividerBrush;
     ComPtr<IDWriteTextFormat> scrubFormat;
     ScrubBarState scrubState;
+    bool thumbSbHover = false;
+    bool thumbSbDrag = false;
+    bool imgSbVisible = false;
+    float imgSbTotalH = 0.0f;
+    double imgSbScrollY = 0.0;
+    bool imgSbHover = false;
+    bool imgSbDrag = false;
     D2DAbiStatus d2dStatus;
 
     struct CachedThumbTex {
@@ -1140,15 +1147,47 @@ struct RendererD3D11::Impl {
         }
     }
 
+    void DrawThumbScrollbarInline(float totalH, double scrollY, bool hover, bool drag) {
+        if (!d2dRt || !d2dScrubBgBrush || !d2dScrubTrackBrush || !d2dMutedBrush || !d2dFgBrush) return;
+        auto sb = ComputeThumbScrollbarRects(vpW, vpH, totalH, scrollY);
+        if (!sb.visible) return;
+
+        // Track background + subtle 1px left divider (dark theme matching #000000 grid)
+        D2D1_RECT_F barRc = D2D1::RectF(sb.barX, sb.barY, sb.barX + sb.barW, sb.barY + sb.barH);
+        d2dRt->FillRectangle(barRc, d2dScrubBgBrush.Get());
+        d2dRt->DrawLine(D2D1::Point2F(sb.barX + 0.5f, sb.barY),
+                        D2D1::Point2F(sb.barX + 0.5f, sb.barY + sb.barH),
+                        d2dScrubTrackBrush.Get(), 1.0f);
+
+        // Top & bottom chevron indicators
+        float cx = sb.barX + sb.barW * 0.5f;
+        float topCy = sb.barY + 9.0f;
+        float botCy = sb.barH - 9.0f;
+        auto* capBrush = (hover || drag) ? d2dFgBrush.Get() : d2dMutedBrush.Get();
+        d2dRt->DrawLine(D2D1::Point2F(cx - 3.5f, topCy + 2.0f), D2D1::Point2F(cx, topCy - 2.0f), capBrush, 1.6f);
+        d2dRt->DrawLine(D2D1::Point2F(cx, topCy - 2.0f), D2D1::Point2F(cx + 3.5f, topCy + 2.0f), capBrush, 1.6f);
+        d2dRt->DrawLine(D2D1::Point2F(cx - 3.5f, botCy - 2.0f), D2D1::Point2F(cx, botCy + 2.0f), capBrush, 1.6f);
+        d2dRt->DrawLine(D2D1::Point2F(cx, botCy + 2.0f), D2D1::Point2F(cx + 3.5f, botCy - 2.0f), capBrush, 1.6f);
+
+        // Rounded draggable capsule thumb
+        float rad = sb.thumbW * 0.5f;
+        D2D1_ROUNDED_RECT thRc = D2D1::RoundedRect(
+            D2D1::RectF(sb.thumbX, sb.thumbY, sb.thumbX + sb.thumbW, sb.thumbY + sb.thumbH), rad, rad);
+        auto* thumbBrush = (hover || drag) ? d2dFgBrush.Get() : d2dMutedBrush.Get();
+        d2dRt->FillRoundedRectangle(thRc, thumbBrush);
+    }
+
     void DrawOsd(const std::wstring& text, int fontPx = 18) {
         bool hasOsd = (!text.empty() && d2dBgBrush && d2dFgBrush);
         bool hasScrub = (scrubState.visible && scrubState.edge != 0 && scrubState.totalPages > 0);
-        if ((!hasOsd && !hasScrub) || !d2dRt) return;
+        bool hasImgSb = (imgSbVisible && imgSbTotalH > (float)vpH + 1.0f);
+        if ((!hasOsd && !hasScrub && !hasImgSb) || !d2dRt) return;
         // Mandatory review rule: unbind D3D11 RTVs before Direct2D BeginDraw()/EndDraw()!
         ID3D11RenderTargetView* nullRtv = nullptr;
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
 
         d2dRt->BeginDraw();
+        if (hasImgSb) DrawThumbScrollbarInline(imgSbTotalH, imgSbScrollY, imgSbHover, imgSbDrag);
         if (hasOsd) DrawOsdInline(text, fontPx);
         if (hasScrub) DrawScrubBarInline();
         HRESULT hrEnd = d2dRt->EndDraw();
@@ -1277,6 +1316,48 @@ bool RendererD3D11::GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& o
 
 void RendererD3D11::SetScrubBarState(const ScrubBarState& state) {
     if (impl_) impl_->scrubState = state;
+}
+
+void RendererD3D11::SetThumbScrollbarState(bool hovering, bool dragging) {
+    if (impl_) {
+        impl_->thumbSbHover = hovering;
+        impl_->thumbSbDrag = dragging;
+    }
+}
+
+void RendererD3D11::SetImageScrollbarState(bool visible, float totalH, double scrollY, bool hovering, bool dragging) {
+    if (impl_) {
+        impl_->imgSbVisible = visible;
+        impl_->imgSbTotalH = totalH;
+        impl_->imgSbScrollY = scrollY;
+        impl_->imgSbHover = hovering;
+        impl_->imgSbDrag = dragging;
+    }
+}
+
+ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY) {
+    ThumbScrollbarRects out{};
+    if (viewW < 64 || viewH < 64 || totalH <= (float)viewH + 1.0f) return out;
+    out.visible = true;
+    out.barW = kThumbScrollbarWidthPx;
+    out.barX = (float)viewW - out.barW;
+    out.barY = 0.0f;
+    out.barH = (float)viewH;
+
+    constexpr float kCapH = 18.0f;
+    out.trackX = out.barX;
+    out.trackY = kCapH;
+    out.trackW = out.barW;
+    out.trackH = std::max(20.0f, out.barH - kCapH * 2.0f);
+
+    double maxScroll = std::max(1.0, (double)totalH - (double)viewH);
+    double visFrac = std::clamp((double)viewH / (double)totalH, 0.0, 1.0);
+    out.thumbW = 8.0f;
+    out.thumbX = out.barX + (out.barW - out.thumbW) * 0.5f;
+    out.thumbH = std::clamp((float)((double)out.trackH * visFrac), 36.0f, out.trackH);
+    double frac = std::clamp(scrollY / maxScroll, 0.0, 1.0);
+    out.thumbY = out.trackY + (float)(frac * (double)(out.trackH - out.thumbH));
+    return out;
 }
 
 ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge) {
@@ -1650,6 +1731,7 @@ bool RendererD3D11::RenderThumbnailGrid(
             }
         }
 
+        impl_->DrawThumbScrollbarInline(layout.totalH, scrollY, impl_->thumbSbHover, impl_->thumbSbDrag);
         if (!osdText.empty()) {
             impl_->DrawOsdInline(osdText, settings.osdFontSize);
         }

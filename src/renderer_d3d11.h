@@ -94,6 +94,17 @@ struct ThumbGridLayout {
     std::vector<ThumbGridCellRect> cells;
 };
 
+constexpr float kThumbScrollbarWidthPx = 16.0f;
+
+struct ThumbScrollbarRects {
+    bool visible = false;
+    float barX = 0, barY = 0, barW = 0, barH = 0;
+    float trackX = 0, trackY = 0, trackW = 0, trackH = 0;
+    float thumbX = 0, thumbY = 0, thumbW = 0, thumbH = 0;
+};
+
+ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY);
+
 // 2. D3D11 Renderer (DXGI FLIP_DISCARD + Tiled >=16px Real Halo + Cached Lanczos-3 + D2D OSD/Grid)
 class RendererD3D11 {
 public:
@@ -203,6 +214,8 @@ public:
     void SetDiagCaptureEnabled(bool enabled);
     bool GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& outCornerRgb) const;
     void SetScrubBarState(const ScrubBarState& state);
+    void SetThumbScrollbarState(bool hovering, bool dragging);
+    void SetImageScrollbarState(bool visible, float totalH, double scrollY, bool hovering, bool dragging);
 
 private:
     struct Impl;

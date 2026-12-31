@@ -109,12 +109,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_PAGE_DECODED: app->DrainCompletedDecodes(); return 0;
         case WM_APP_THUMB_DECODED:app->DrainCompletedThumbs(); return 0;
         case WM_KILLFOCUS:        return mm::app::HandleKillFocus(*app);
-        case WM_CAPTURECHANGED:   app->scrubDragging = false; return 0;
+        case WM_CAPTURECHANGED:
+            app->scrubDragging = false;
+            app->thumbScrollBarDrag = false;
+            app->imgScrollBarDrag = false;
+            return 0;
         case WM_MOUSELEAVE:
             app->mouseLeaveTracked = false;
             if (!app->scrubDragging && (app->scrubVisible || app->scrubHovering)) {
                 app->scrubVisible = false;
                 app->scrubHovering = false;
+                app->dirty = true;
+            }
+            if (!app->thumbScrollBarDrag && app->thumbScrollBarHover) {
+                app->thumbScrollBarHover = false;
+                app->dirty = true;
+            }
+            if (!app->imgScrollBarDrag && (app->imgScrollBarHover || (app->cfg.imageSidebarMode == 1 && app->imgScrollBarReveal))) {
+                app->imgScrollBarHover = false;
+                if (app->cfg.imageSidebarMode == 1) app->imgScrollBarReveal = false;
                 app->dirty = true;
             }
             return 0;
@@ -336,7 +349,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
-    wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); // IDC_ARROW
+    wc.hCursor = nullptr; // Managed explicitly in HandleSetCursor so fullscreen auto-hide works immediately
     wc.lpszClassName = L"MangaMeeyaX64Wnd";
     wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);

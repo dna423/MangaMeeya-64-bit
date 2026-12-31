@@ -16,6 +16,11 @@
 void ViewerApp::SetCursorHidden(bool hide) {
     if (hide == cursorHidden) return;
     cursorHidden = hide;
+    if (hide && cfg.imageSidebarMode == 1 && !imgScrollBarDrag && (imgScrollBarReveal || imgScrollBarHover)) {
+        imgScrollBarReveal = false;
+        imgScrollBarHover = false;
+        dirty = true;
+    }
     if (!hwnd) return;
     POINT pt{};
     RECT rc{};
@@ -23,6 +28,8 @@ void ViewerApp::SetCursorHidden(bool hide) {
         ScreenToClient(hwnd, &pt);
         if (PtInRect(&rc, pt)) {
             SetCursor(hide ? nullptr : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            // Force Windows to re-evaluate WM_SETCURSOR immediately without waiting for mouse move or redraw.
+            SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
         }
     }
 }
@@ -38,7 +45,8 @@ void ViewerApp::ResetCursorIdleTimer() {
 
 void ViewerApp::UpdateCursorAutoHide(double now) {
     // Auto-hide cursor in fullscreen after 5s without real mouse movement
-    if (fullscreen && !cursorHidden && !inMenuLoop && !fsMenuShown && !scrubDragging &&
+    if (fullscreen && !cursorHidden && !inMenuLoop && !fsMenuShown &&
+        !scrubDragging && !imgScrollBarDrag && !thumbScrollBarDrag &&
         !smokeTest && hwnd && GetForegroundWindow() == hwnd &&
         (now - lastMouseMoveSec) >= kFullscreenCursorHideSec) {
         POINT pt{};
@@ -119,6 +127,16 @@ static HMENU BuildViewingPositionMenu(int curPos) {
     return m;
 }
 
+static HMENU BuildSidebarMenu(int mode) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, IDM_SIDEBAR_NONE, L"None");
+    AppendMenuW(m, MF_STRING, IDM_SIDEBAR_AUTOHIDE, L"Auto-Hide");
+    AppendMenuW(m, MF_STRING, IDM_SIDEBAR_SHOW, L"Show");
+    int sel = IDM_SIDEBAR_NONE + std::clamp(mode, 0, 2);
+    CheckMenuRadioItem(m, IDM_SIDEBAR_NONE, IDM_SIDEBAR_SHOW, sel, MF_BYCOMMAND);
+    return m;
+}
+
 HMENU ViewerApp::BuildMainMenu() {
     HMENU bar = CreateMenu();
 
@@ -149,6 +167,7 @@ HMENU ViewerApp::BuildMainMenu() {
     AppendMenuW(mView, MF_STRING, IDM_SCALE_FITWIDTH, L"Fit Width\t2");
     AppendMenuW(mView, MF_STRING, IDM_SCALE_FITWIN, L"Fit Window\t3");
     AppendMenuW(mView, MF_POPUP, (UINT_PTR)BuildViewingPositionMenu(cfg.viewingPosition), L"Viewing Position");
+    AppendMenuW(mView, MF_POPUP, (UINT_PTR)BuildSidebarMenu(cfg.imageSidebarMode), L"Sidebar");
     AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_TWOPAGE, L"Two-Page Spread\tD");
     AppendMenuW(mView, MF_STRING, IDM_TWOPAGE_RTL, L"Spread Order: Right-to-Left (Manga)");
@@ -180,6 +199,8 @@ void ViewerApp::SyncMenuChecks() {
     chk(IDM_SCALE_FITWIN, cfg.scaleMode == 2);
     CheckMenuRadioItem(mainMenu, IDM_VIEWPOS_READING, IDM_VIEWPOS_PANLOCK,
                        IDM_VIEWPOS_READING + std::clamp(cfg.viewingPosition, 0, 6), MF_BYCOMMAND);
+    CheckMenuRadioItem(mainMenu, IDM_SIDEBAR_NONE, IDM_SIDEBAR_SHOW,
+                       IDM_SIDEBAR_NONE + std::clamp(cfg.imageSidebarMode, 0, 2), MF_BYCOMMAND);
     chk(IDM_TOGGLE_TWOPAGE, cfg.twoPageMode != 0);
     chk(IDM_TWOPAGE_RTL, cfg.twoPageRtl != 0);
     chk(IDM_TWOPAGE_LTR, cfg.twoPageRtl == 0);
@@ -249,6 +270,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     AppendMenuW(m, MF_STRING | (cfg.scaleMode == 1 ? MF_CHECKED : 0), IDM_SCALE_FITWIDTH, L"Fit Width\t2");
     AppendMenuW(m, MF_STRING | (cfg.scaleMode == 2 ? MF_CHECKED : 0), IDM_SCALE_FITWIN, L"Fit Window\t3");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildViewingPositionMenu(cfg.viewingPosition), L"Viewing Position");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSidebarMenu(cfg.imageSidebarMode), L"Sidebar");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_SETTINGS_DLG, L"Settings...");
     AppendMenuW(m, MF_STRING | (fullscreen ? MF_CHECKED : 0), IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF11");
@@ -434,6 +456,17 @@ void ViewerApp::HandleCommand(UINT id) {
             dirty = true;
             break;
         }
+        case IDM_SIDEBAR_NONE:
+        case IDM_SIDEBAR_AUTOHIDE:
+        case IDM_SIDEBAR_SHOW:
+            cfg.imageSidebarMode = (int)(id - IDM_SIDEBAR_NONE);
+            imgScrollBarReveal = (cfg.imageSidebarMode == 2);
+            imgScrollBarHover = false;
+            imgScrollBarDrag = false;
+            SyncMenuChecks();
+            mm::SaveConfigIni(configPath, cfg);
+            dirty = true;
+            break;
         case IDM_TOGGLE_FULLSCREEN: ToggleFullscreen(); break;
         case IDM_OPEN_FOLDER:
             if (!doc.sourcePath.empty()) {
@@ -663,6 +696,10 @@ LRESULT HandleKillFocus(ViewerApp& app) {
     app.holdTracker.ResetAll();
     app.leftDragging = false;
     app.scrubDragging = false;
+    app.thumbScrollBarDrag = false;
+    app.thumbScrollBarHover = false;
+    app.imgScrollBarDrag = false;
+    app.imgScrollBarHover = false;
     app.SetCursorHidden(false);
     return 0;
 }
@@ -672,6 +709,10 @@ LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
         app.holdTracker.ResetAll();
         app.leftDragging = false;
         app.scrubDragging = false;
+        app.thumbScrollBarDrag = false;
+        app.thumbScrollBarHover = false;
+        app.imgScrollBarDrag = false;
+        app.imgScrollBarHover = false;
         app.SetCursorHidden(false);
     } else {
         app.ResetCursorIdleTimer();
@@ -680,9 +721,12 @@ LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
 }
 
 LRESULT HandleSetCursor(ViewerApp& app, HWND hwnd, WPARAM wp, LPARAM lp) {
-    if (LOWORD(lp) == HTCLIENT && app.fullscreen && app.cursorHidden &&
-        !app.inMenuLoop && GetForegroundWindow() == hwnd) {
-        SetCursor(nullptr);
+    if (LOWORD(lp) == HTCLIENT) {
+        if (app.fullscreen && app.cursorHidden && !app.inMenuLoop && GetForegroundWindow() == hwnd) {
+            SetCursor(nullptr);
+        } else {
+            SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+        }
         return TRUE;
     }
     return DefWindowProcW(hwnd, WM_SETCURSOR, wp, lp);
@@ -690,13 +734,84 @@ LRESULT HandleSetCursor(ViewerApp& app, HWND hwnd, WPARAM wp, LPARAM lp) {
 
 LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
-        int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)GET_X_LPARAM(lp), (float)GET_Y_LPARAM(lp), app.thumbScrollY);
+        int mx = GET_X_LPARAM(lp);
+        int my = GET_Y_LPARAM(lp);
+        auto sb = mm::ComputeThumbScrollbarRects(
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY);
+        if (sb.visible && (float)mx >= sb.barX) {
+            app.thumbScroller.Cancel();
+            double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
+            double rowStep = std::max(60.0, (double)(app.thumbLayout.cellH + 10.0f));
+            if ((float)my < sb.trackY) {
+                app.thumbScrollY = std::clamp(app.thumbScrollY - rowStep, 0.0, maxY);
+            } else if ((float)my > sb.trackY + sb.trackH) {
+                app.thumbScrollY = std::clamp(app.thumbScrollY + rowStep, 0.0, maxY);
+            } else {
+                if ((float)my >= sb.thumbY && (float)my <= sb.thumbY + sb.thumbH) {
+                    app.thumbScrollDragGrabOffsetY = (double)my - (double)sb.thumbY;
+                } else {
+                    app.thumbScrollDragGrabOffsetY = (double)sb.thumbH * 0.5;
+                    double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
+                    double frac = std::clamp(((double)my - app.thumbScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+                    app.thumbScrollY = frac * maxY;
+                }
+                app.thumbScrollBarDrag = true;
+                app.thumbScrollBarHover = true;
+                SetCapture(hwnd);
+            }
+            int vs = 0, ve = 0;
+            app.GetVisibleThumbRange(vs, ve);
+            int focusIdx = (app.thumbSelected >= 0) ? app.thumbSelected : app.thumbLastVisited;
+            if (vs != app.lastThumbVisStart || ve != app.lastThumbVisEnd || focusIdx != app.lastThumbFocusIdx) {
+                app.thumbPool.Reprioritize(app.thumbViewGen, vs, ve);
+                app.ScheduleThumbArchivePreloads();
+            }
+            app.dirty = true;
+            return 0;
+        }
+        int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)mx, (float)my, app.thumbScrollY);
         if (hit >= 0) {
             app.SelectThumbIndex(hit, false);
             app.lastThumbOpenTimeSec = mm::GetMonotonicTimeSec();
             app.OpenSelectedThumbItem();
         }
         return 0;
+    }
+    if (app.viewMode == AppViewMode::ImageView && app.cfg.imageSidebarMode != 0 && !app.doc.pages.empty() &&
+        !(app.cfg.scrubBarEdge == 3 && app.scrubVisible)) {
+        int mx = GET_X_LPARAM(lp);
+        int my = GET_Y_LPARAM(lp);
+        double maxX = 0.0, maxY = 0.0;
+        app.GetScrollBounds(maxX, maxY);
+        float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
+        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
+        if (sb.visible && (float)mx >= sb.barX) {
+            app.CancelAllScrolls();
+            app.webtoonPageLockedToStep = false;
+            double vStep = std::max(60.0, (double)app.renderer.ViewportH() * 0.4);
+            if ((float)my < sb.trackY) {
+                app.scrollY = std::clamp(app.scrollY - vStep, 0.0, maxY);
+            } else if ((float)my > sb.trackY + sb.trackH) {
+                app.scrollY = std::clamp(app.scrollY + vStep, 0.0, maxY);
+            } else {
+                if ((float)my >= sb.thumbY && (float)my <= sb.thumbY + sb.thumbH) {
+                    app.imgScrollDragGrabOffsetY = (double)my - (double)sb.thumbY;
+                } else {
+                    app.imgScrollDragGrabOffsetY = (double)sb.thumbH * 0.5;
+                    double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
+                    double frac = std::clamp(((double)my - app.imgScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+                    app.scrollY = frac * maxY;
+                }
+                app.imgScrollBarDrag = true;
+                app.imgScrollBarReveal = true;
+                app.imgScrollBarHover = true;
+                SetCapture(hwnd);
+            }
+            app.ClampScroll();
+            if (app.webtoonMode) app.SchedulePrefetch();
+            app.dirty = true;
+            return 0;
+        }
     }
     if (app.viewMode == AppViewMode::ImageView && app.scrubVisible) {
         double frac = 0.0;
@@ -718,6 +833,18 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
 }
 
 LRESULT HandleLButtonUp(ViewerApp& app) {
+    if (app.imgScrollBarDrag) {
+        app.imgScrollBarDrag = false;
+        ReleaseCapture();
+        app.dirty = true;
+        return 0;
+    }
+    if (app.thumbScrollBarDrag) {
+        app.thumbScrollBarDrag = false;
+        ReleaseCapture();
+        app.dirty = true;
+        return 0;
+    }
     if (app.scrubDragging) {
         app.scrubDragging = false;
         ReleaseCapture();
@@ -773,6 +900,38 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
         app.scrubVisible = false;
         app.scrubHovering = false;
+        auto sb = mm::ComputeThumbScrollbarRects(
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY);
+        if (app.thumbScrollBarDrag && sb.visible) {
+            app.thumbScroller.Cancel();
+            double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
+            double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
+            double frac = std::clamp(((double)my - app.thumbScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+            app.thumbScrollY = frac * maxY;
+            int vs = 0, ve = 0;
+            app.GetVisibleThumbRange(vs, ve);
+            int focusIdx = (app.thumbSelected >= 0) ? app.thumbSelected : app.thumbLastVisited;
+            if (vs != app.lastThumbVisStart || ve != app.lastThumbVisEnd || focusIdx != app.lastThumbFocusIdx) {
+                app.thumbPool.Reprioritize(app.thumbViewGen, vs, ve);
+                app.ScheduleThumbArchivePreloads();
+            }
+            app.dirty = true;
+            return 0;
+        }
+        bool overSb = sb.visible && (float)mx >= sb.barX;
+        if (overSb != app.thumbScrollBarHover) {
+            app.thumbScrollBarHover = overSb;
+            app.dirty = true;
+        }
+        if (overSb) {
+            if (app.thumbSelected != -1) {
+                app.thumbSelected = -1;
+                app.SyncThumbSelectionFlags();
+                app.UpdateWindowTitle();
+                app.dirty = true;
+            }
+            return 0;
+        }
         int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)mx, (float)my, app.thumbScrollY);
         if (hit != app.thumbSelected) {
             app.thumbSelected = hit;
@@ -783,9 +942,46 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         }
         return 0;
     }
+    if (app.imgScrollBarDrag) {
+        double maxX = 0.0, maxY = 0.0;
+        app.GetScrollBounds(maxX, maxY);
+        float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
+        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
+        if (sb.visible) {
+            app.scroller.Cancel();
+            app.padScroller.Cancel();
+            app.webtoonPageLockedToStep = false;
+            double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
+            double frac = std::clamp(((double)my - app.imgScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+            app.scrollY = frac * maxY;
+            app.ClampScroll();
+            if (app.webtoonMode) app.SchedulePrefetch();
+            app.dirty = true;
+        }
+        return 0;
+    }
     if (app.scrubDragging) {
         app.ApplyScrubAtCursor(mx, my);
         return 0;
+    }
+    if (app.cfg.imageSidebarMode != 0 && !app.doc.pages.empty()) {
+        double maxX = 0.0, maxY = 0.0;
+        app.GetScrollBounds(maxX, maxY);
+        float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
+        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
+        bool wantReveal = sb.visible && !(app.cfg.scrubBarEdge == 3 && app.scrubVisible) &&
+                          ((app.cfg.imageSidebarMode == 2) ||
+                           (app.cfg.imageSidebarMode == 1 && mx >= app.renderer.ViewportW() - 48));
+        bool overSb = wantReveal && (float)mx >= sb.barX;
+        if (wantReveal != app.imgScrollBarReveal || overSb != app.imgScrollBarHover) {
+            app.imgScrollBarReveal = wantReveal;
+            app.imgScrollBarHover = overSb;
+            app.dirty = true;
+        }
+    } else if (app.imgScrollBarReveal || app.imgScrollBarHover) {
+        app.imgScrollBarReveal = false;
+        app.imgScrollBarHover = false;
+        app.dirty = true;
     }
     {
         bool shouldShow = app.IsInScrubRevealZone(mx, my);

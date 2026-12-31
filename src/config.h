@@ -50,6 +50,7 @@ struct AppConfig {
     int showOsd = 1;                      // 1 = Show readable top-left info banner in ImageView
     int osdFontSize = 18;                 // Bold DirectWrite OSD banner font size (px)
     int scrubBarEdge = 1;                 // 0 = Off, 1 = Bottom, 2 = Left, 3 = Right
+    int imageSidebarMode = 1;             // ImageView scrollbar: 0 = None, 1 = Auto-Hide, 2 = Show (Thumbnail view always shows)
     int twoPageMode = 0;                  // 0 = Single page, 1 = Two-page spread
     int twoPageRtl = 1;                   // 1 = Manga RTL (right=first, left=second), 0 = LTR
     int twoPageCoverSingle = 1;           // 1 = Display page 0 (cover) alone before pairing 1-2, 3-4

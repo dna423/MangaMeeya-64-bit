@@ -80,6 +80,7 @@ void ClampConfig(AppConfig& c) {
     c.showOsd = std::clamp(c.showOsd, 0, 1);
     c.osdFontSize = std::clamp(c.osdFontSize, 11, 36);
     c.scrubBarEdge = std::clamp(c.scrubBarEdge, 0, 3);
+    c.imageSidebarMode = std::clamp(c.imageSidebarMode, 0, 2);
     c.twoPageMode = std::clamp(c.twoPageMode, 0, 1);
     c.twoPageRtl = std::clamp(c.twoPageRtl, 0, 1);
     c.twoPageCoverSingle = std::clamp(c.twoPageCoverSingle, 0, 1);
@@ -369,6 +370,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "showOsd" && ParseInt(val, iv)) cfg.showOsd = iv;
             else if (key == "osdFontSize" && ParseInt(val, iv)) cfg.osdFontSize = iv;
             else if (key == "scrubBarEdge" && ParseInt(val, iv)) cfg.scrubBarEdge = iv;
+            else if (key == "imageSidebarMode" && ParseInt(val, iv)) cfg.imageSidebarMode = iv;
             else if (key == "twoPageMode" && ParseInt(val, iv)) cfg.twoPageMode = iv;
             else if (key == "twoPageRtl" && ParseInt(val, iv)) cfg.twoPageRtl = iv;
             else if (key == "twoPageCoverSingle" && ParseInt(val, iv)) cfg.twoPageCoverSingle = iv;
@@ -501,6 +503,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "showOsd=%d\r\n"
         "osdFontSize=%d\r\n"
         "scrubBarEdge=%d\r\n"
+        "imageSidebarMode=%d\r\n"
         "twoPageMode=%d\r\n"
         "twoPageRtl=%d\r\n"
         "twoPageCoverSingle=%d\r\n"
@@ -609,7 +612,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "dpadRight=%d\r\n",
         cfg.scaleMode, cfg.origin, cfg.viewingPosition, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
         cfg.linearLightLanczos, cfg.antiRinging, cfg.bgColorRgb & 0xFFFFFFu, cfg.startFullscreen,
-        cfg.showOsd, cfg.osdFontSize, cfg.scrubBarEdge, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
+        cfg.showOsd, cfg.osdFontSize, cfg.scrubBarEdge, cfg.imageSidebarMode, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
         cfg.winX, cfg.winY, cfg.winW, cfg.winH, cfg.winMaximized, cfg.allowMultiInstance,
         cfg.smoothScroll, cfg.smoothScrollSpeed, cfg.smoothScrollAccel, cfg.maxSpeedPxPerSec,
         cfg.scrollUnit, cfg.keyBoardHScrollSpeed, cfg.keyBoardVScrollSpeed,
