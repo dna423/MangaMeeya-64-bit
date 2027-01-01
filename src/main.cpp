@@ -6,6 +6,7 @@
 #include "path_sort.h"
 #include "shell_os.h"
 
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -238,6 +239,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                    label, (cur - profPrev) * 1000.0, (cur - profT0) * 1000.0);
         profPrev = cur;
     };
+
+    // Initialize STA COM once for UI thread lifetime (IFileDialog, IFileOperation, drag-drop, IMFSourceReader)
+    HRESULT hrUiCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool uiComOwned = (hrUiCom == S_OK || hrUiCom == S_FALSE);
 
     // Per-Monitor DPI v2 awareness (dynamic lookup for MinGW headers + Windows 10/11 compatibility)
     {
@@ -606,9 +611,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     app.imeWorker.Stop();
     app.thumbPool.Stop();
     app.StopWorkers();
+    app.ResetAllAnimTracks();
     app.thumbStore.Close();
     if (singleInstMutex) CloseHandle(singleInstMutex);
     mm::ShutdownLogger();
     g_app = nullptr;
+    if (uiComOwned) CoUninitialize();
     return 0;
 }

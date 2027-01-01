@@ -1286,6 +1286,8 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     thumbScrollBarDrag = false;
     CancelAllScrolls();
     thumbScroller.Cancel();
+    ResetAllAnimTracks();
+    renderer.ClearAnimSlots();
     renderer.ClearThumbTextures();
     thumbPool.CancelAll();
     cachePool.BumpImageGen();
@@ -1450,6 +1452,8 @@ void ViewerApp::EnterFavoritesThumbs(const std::wstring& selectPath) {
     thumbScrollBarDrag = false;
     CancelAllScrolls();
     thumbScroller.Cancel();
+    ResetAllAnimTracks();
+    renderer.ClearAnimSlots();
     renderer.ClearThumbTextures();
     thumbPool.CancelAll();
     cachePool.BumpImageGen();
@@ -1542,6 +1546,8 @@ void ViewerApp::EnterContainerThumbs(const std::wstring& outerArchivePath, const
     thumbScrollBarDrag = false;
     CancelAllScrolls();
     thumbScroller.Cancel();
+    ResetAllAnimTracks();
+    renderer.ClearAnimSlots();
     renderer.ClearThumbTextures();
     thumbPool.CancelAll();
     cachePool.BumpImageGen();
@@ -1620,6 +1626,8 @@ void ViewerApp::EnterArchiveThumbs() {
     thumbScrollBarDrag = false;
     CancelAllScrolls();
     thumbScroller.Cancel();
+    ResetAllAnimTracks();
+    renderer.ClearAnimSlots();
     renderer.ClearThumbTextures();
     thumbPool.CancelAll();
     cachePool.BumpThumbPreloadGen();
@@ -2750,6 +2758,19 @@ void ViewerApp::DeleteCurrentTarget() {
             thumbStore.ApplyFavoritesIndexDelta({}, { target });
             RecomputeThumbLayout();
             SyncThumbSelectionFlags();
+            // Cancel in-flight thumb jobs & bump thumbViewGen so shifted indices never receive stale covers.
+            {
+                std::lock_guard<std::mutex> lock(thumbResMtx);
+                thumbCompleted.clear();
+            }
+            std::vector<bool> skip(thumbCells.size(), false);
+            for (size_t i = 0; i < thumbCells.size(); i++) skip[i] = (thumbCells[i].frame != nullptr);
+            int vs = 0, ve = 0;
+            GetVisibleThumbRange(vs, ve);
+            thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve, skip);
+            for (size_t i = 0; i < thumbCells.size(); i++) {
+                thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
+            }
             UpdateWindowTitle();
         } else {
             EnterFolderThumbs(thumbFolderPath, L"");

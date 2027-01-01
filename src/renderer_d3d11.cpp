@@ -45,7 +45,7 @@ struct ResampleCB {
     int32_t linearLightIn;
     int32_t linearLightOut;
     float antiRinging;
-    float pad0;
+    int32_t premulIn;
 };
 
 static_assert(sizeof(QuadCB) % 16 == 0, "QuadCB must be 16-byte aligned");
@@ -201,11 +201,21 @@ struct RendererD3D11::Impl {
     ComPtr<ID3D11BlendState> bsOpaque;
     ComPtr<ID3D11BlendState> bsAlpha;
 
-    // Reusable GPU tile slots for looping GIF/WebP/AVIF/WebM playback (single, spread, or visible webtoon pages)
+    // Reusable GPU tile + staging/intermediate slots for looping GIF/WebP/AVIF/WebM playback (0 allocs/frame!)
     static constexpr int kMaxAnimSlots = 8;
     struct AnimTileSlot {
+        ComPtr<ID3D11Texture2D> srcTex;
+        ComPtr<ID3D11ShaderResourceView> srcSrv;
+        int srcW = 0;
+        int srcH = 0;
+        ComPtr<ID3D11Texture2D> midTex;
+        ComPtr<ID3D11ShaderResourceView> midSrv;
+        ComPtr<ID3D11RenderTargetView> midRtv;
+        int midW = 0;
+        int midH = 0;
         ComPtr<ID3D11Texture2D> tex;
         ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11RenderTargetView> rtv;
         uint64_t pageKey = 0;
         int cachedIdx = -1;
         int cachedW = 0;
@@ -213,6 +223,14 @@ struct RendererD3D11::Impl {
         bool cachedLinear = true;
         int cachedArMilli = 1000;
         void Reset() {
+            srcSrv.Reset();
+            srcTex.Reset();
+            srcW = srcH = 0;
+            midRtv.Reset();
+            midSrv.Reset();
+            midTex.Reset();
+            midW = midH = 0;
+            rtv.Reset();
             srv.Reset();
             tex.Reset();
             pageKey = 0;
@@ -334,6 +352,7 @@ struct RendererD3D11::Impl {
         bsOpaque.Reset();
         bsAlpha.Reset();
         for (int i = 0; i < kMaxAnimSlots; i++) animSlots[i].Reset();
+        quadCb.Reset();
         resampleCb.Reset();
         sampPoint.Reset();
         sampLinear.Reset();
@@ -752,8 +771,9 @@ struct RendererD3D11::Impl {
 
         bool lin = settings.linearLightLanczos;
         bool dataIsLinear = false;
+        bool dataIsPremul = false;
 
-        // 4. Iterative 2x2 box pre-reduction passes (stays linear in R16G16B16A16_FLOAT!)
+        // 4. Iterative 2x2 box pre-reduction passes (stays linear + premultiplied in R16G16B16A16_FLOAT!)
         for (int b = 0; b < boxHalvings; b++) {
             int nextW = std::max(1, (curW + 1) / 2);
             int nextH = std::max(1, (curH + 1) / 2);
@@ -770,8 +790,10 @@ struct RendererD3D11::Impl {
             cb.dstSize[0] = nextW; cb.dstSize[1] = nextH;
             cb.linearLightIn = (lin && !dataIsLinear) ? 1 : 0;
             cb.linearLightOut = 0;
+            cb.premulIn = (!dataIsPremul) ? 1 : 0;
             RunFullscreenPass(nextRtv.Get(), nextW, nextH, curSrv.Get(), psBox2x.Get(), cb);
             if (lin) dataIsLinear = true;
+            dataIsPremul = true;
             curTex = nextTex;
             curSrv = nextSrv;
             curW = nextW;
@@ -803,8 +825,10 @@ struct RendererD3D11::Impl {
             cb.linearLightIn = (lin && !dataIsLinear) ? 1 : 0;
             cb.linearLightOut = 0;
             cb.antiRinging = std::clamp(settings.antiRinging, 0.0f, 1.0f);
+            cb.premulIn = (!dataIsPremul) ? 1 : 0;
             RunFullscreenPass(midRtv.Get(), fullDstW, curH, curSrv.Get(), psLanczosH.Get(), cb);
             if (lin) dataIsLinear = true;
+            dataIsPremul = true;
         }
 
         // 6. Vertical Lanczos-3 pass -> cached BGRA8 output tile
@@ -830,6 +854,7 @@ struct RendererD3D11::Impl {
             cb.linearLightIn = 0;
             cb.linearLightOut = lin ? 1 : 0;
             cb.antiRinging = std::clamp(settings.antiRinging, 0.0f, 1.0f);
+            cb.premulIn = 0;
             RunFullscreenPass(outRtv.Get(), fullDstW, slice.dstH, midSrv.Get(), psLanczosV.Get(), cb);
         }
 
@@ -893,10 +918,15 @@ struct RendererD3D11::Impl {
         return (fit != tileCache.end()) ? &fit->second : nullptr;
     }
 
-    // Finds cached tiles at the closest existing resolution for zero-Lanczos interactive wheel zooming.
+    // Finds cached tiles at the closest existing resolution matching current shader settings
+    // AND covering the requested visible slice range (never returns half-covered tall pages).
     bool FindBestZoomFallbackTiles(
         uint64_t pageKey,
         int targetPreW,
+        int targetPreH,
+        int visY0,
+        int visY1,
+        const RenderSettings& settings,
         int& outBestW,
         int& outBestH,
         std::vector<const CachedTile*>& outTiles) const
@@ -904,9 +934,14 @@ struct RendererD3D11::Impl {
         outTiles.clear();
         outBestW = 0;
         outBestH = 0;
+        int arMilli = (int)std::lround(std::clamp(settings.antiRinging, 0.0f, 1.0f) * 1000.0f);
         int bestDiff = INT_MAX;
         for (const auto& kv : tileCache) {
             if (kv.first.pageKey != pageKey) continue;
+            if (kv.first.linearLight != settings.linearLightLanczos ||
+                kv.first.antiRingingMilli != arMilli) {
+                continue;
+            }
             int diff = std::abs(kv.first.dstW - targetPreW);
             if (diff < bestDiff) {
                 bestDiff = diff;
@@ -916,11 +951,35 @@ struct RendererD3D11::Impl {
         }
         if (outBestW <= 0 || outBestH <= 0) return false;
         for (const auto& kv : tileCache) {
-            if (kv.first.pageKey == pageKey && kv.first.dstW == outBestW && kv.first.dstH == outBestH) {
+            if (kv.first.pageKey == pageKey &&
+                kv.first.dstW == outBestW &&
+                kv.first.dstH == outBestH &&
+                kv.first.linearLight == settings.linearLightLanczos &&
+                kv.first.antiRingingMilli == arMilli) {
                 outTiles.push_back(&kv.second);
             }
         }
-        return !outTiles.empty();
+        if (outTiles.empty()) return false;
+        // Verify cached tiles cover [visY0, visY1] in target space before accepting fallback.
+        std::vector<std::pair<int, int>> spans;
+        spans.reserve(outTiles.size());
+        double sy = (double)targetPreH / (double)outBestH;
+        for (const CachedTile* ct : outTiles) {
+            int y0 = (int)std::floor((double)ct->dstY0 * sy);
+            int y1 = (int)std::ceil((double)(ct->dstY0 + ct->dstH) * sy);
+            spans.emplace_back(y0, y1);
+        }
+        std::sort(spans.begin(), spans.end());
+        int reqLo = std::max(0, visY0);
+        int reqHi = std::min(targetPreH, visY1);
+        int coveredTo = reqLo;
+        for (const auto& sp : spans) {
+            if (sp.second <= reqLo) continue;
+            if (sp.first > coveredTo + 4) return false;
+            coveredTo = std::max(coveredTo, sp.second);
+            if (coveredTo >= reqHi - 4) return true;
+        }
+        return (coveredTo >= reqHi - 4);
     }
 
     ID3D11ShaderResourceView* GetOrBuildAnimFrameSrv(
@@ -955,17 +1014,91 @@ struct RendererD3D11::Impl {
             : ((idx == 0) ? *page.frame : page.frame->anim->frames[(size_t)(idx - 1)]);
         if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) return slot.srv.Get();
 
-        TileSlicePlan fullSlice{};
-        fullSlice.tileIndex = 0;
-        fullSlice.dstY0 = 0;
-        fullSlice.dstH = th;
-        ComPtr<ID3D11Texture2D> newTex;
-        ComPtr<ID3D11ShaderResourceView> newSrv;
-        if (!BuildResampledTileGpu(src, nullptr, nullptr, tw, th, fullSlice, settings, newTex, newSrv)) {
-            return slot.srv.Get();
+        double srcStepX = (double)src.width / (double)tw;
+        double srcStepY = (double)src.height / (double)th;
+        // Fast zero-allocation steady-state path for <= 4x scaling (reuses persistent slot textures!).
+        if (srcStepX <= 4.0 && srcStepY <= 4.0) {
+            if (!slot.srcTex || slot.srcW != src.width || slot.srcH != src.height) {
+                slot.srcSrv.Reset();
+                slot.srcTex.Reset();
+                if (!CreateTex2D(src.width, src.height, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                 D3D11_BIND_SHADER_RESOURCE, nullptr, 0, slot.srcTex, slot.srcSrv)) {
+                    return slot.srv.Get();
+                }
+                slot.srcW = src.width;
+                slot.srcH = src.height;
+            }
+            if (!slot.midTex || slot.midW != tw || slot.midH != src.height) {
+                slot.midRtv.Reset();
+                slot.midSrv.Reset();
+                slot.midTex.Reset();
+                if (!CreateTex2D(tw, src.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                 nullptr, 0, slot.midTex, slot.midSrv, &slot.midRtv)) {
+                    return slot.srv.Get();
+                }
+                slot.midW = tw;
+                slot.midH = src.height;
+            }
+            if (!slot.tex || slot.cachedW != tw || slot.cachedH != th || !slot.rtv) {
+                slot.rtv.Reset();
+                slot.srv.Reset();
+                slot.tex.Reset();
+                if (!CreateTex2D(tw, th, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                 D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                                 nullptr, 0, slot.tex, slot.srv, &slot.rtv)) {
+                    return slot.srv.Get();
+                }
+            }
+            ctx->UpdateSubresource(slot.srcTex.Get(), 0, nullptr, src.bgra.data(), (UINT)src.stride, 0);
+            bool lin = settings.linearLightLanczos;
+            {
+                ResampleCB cb{};
+                cb.srcSize[0] = src.width; cb.srcSize[1] = src.height;
+                cb.dstSize[0] = tw; cb.dstSize[1] = src.height;
+                cb.srcStep[0] = (float)srcStepX; cb.srcStep[1] = 1.0f;
+                double kScaleX = std::max(1.0, srcStepX);
+                cb.radius[0] = (float)std::min(12.0, 3.0 * kScaleX);
+                cb.radius[1] = 3.0f;
+                cb.invKernelScale[0] = (float)(1.0 / kScaleX);
+                cb.invKernelScale[1] = 1.0f;
+                cb.linearLightIn = lin ? 1 : 0;
+                cb.linearLightOut = 0;
+                cb.antiRinging = std::clamp(settings.antiRinging, 0.0f, 1.0f);
+                cb.premulIn = 1;
+                RunFullscreenPass(slot.midRtv.Get(), tw, src.height, slot.srcSrv.Get(), psLanczosH.Get(), cb);
+            }
+            {
+                ResampleCB cb{};
+                cb.srcSize[0] = tw; cb.srcSize[1] = src.height;
+                cb.dstSize[0] = tw; cb.dstSize[1] = th;
+                cb.srcStep[0] = 1.0f; cb.srcStep[1] = (float)srcStepY;
+                double kScaleY = std::max(1.0, srcStepY);
+                cb.radius[0] = 3.0f;
+                cb.radius[1] = (float)std::min(12.0, 3.0 * kScaleY);
+                cb.invKernelScale[0] = 1.0f;
+                cb.invKernelScale[1] = (float)(1.0 / kScaleY);
+                cb.linearLightIn = 0;
+                cb.linearLightOut = lin ? 1 : 0;
+                cb.antiRinging = std::clamp(settings.antiRinging, 0.0f, 1.0f);
+                cb.premulIn = 0;
+                RunFullscreenPass(slot.rtv.Get(), tw, th, slot.midSrv.Get(), psLanczosV.Get(), cb);
+            }
+        } else {
+            // >4x downscale fallback (box pre-reduction path).
+            TileSlicePlan fullSlice{};
+            fullSlice.tileIndex = 0;
+            fullSlice.dstY0 = 0;
+            fullSlice.dstH = th;
+            ComPtr<ID3D11Texture2D> newTex;
+            ComPtr<ID3D11ShaderResourceView> newSrv;
+            if (!BuildResampledTileGpu(src, nullptr, nullptr, tw, th, fullSlice, settings, newTex, newSrv)) {
+                return slot.srv.Get();
+            }
+            slot.rtv.Reset();
+            slot.tex = std::move(newTex);
+            slot.srv = std::move(newSrv);
         }
-        slot.tex = std::move(newTex);
-        slot.srv = std::move(newSrv);
         slot.pageKey = page.pageKey;
         slot.cachedIdx = idx;
         slot.cachedW = tw;
@@ -1700,7 +1833,9 @@ bool RendererD3D11::RenderSinglePage(
             if (settings.interactiveZoom) {
                 int bw = 0, bh = 0;
                 std::vector<const CachedTile*> cached;
-                if (impl_->FindBestZoomFallbackTiles(page.pageKey, preW, bw, bh, cached)) {
+                int visPreY0 = (rot == 0) ? std::max(0, (int)std::floor(-drawY0)) : 0;
+                int visPreY1 = (rot == 0) ? std::min(preH, (int)std::ceil((double)impl_->vpH - drawY0)) : preH;
+                if (impl_->FindBestZoomFallbackTiles(page.pageKey, preW, preH, visPreY0, visPreY1, settings, bw, bh, cached)) {
                     double sy = (double)preH / (double)bh;
                     for (const CachedTile* ct : cached) {
                         if (!ct || !ct->srv) continue;
@@ -1794,7 +1929,9 @@ bool RendererD3D11::RenderTwoPageSpread(
         if (settings.interactiveZoom) {
             int bw = 0, bh = 0;
             std::vector<const CachedTile*> cached;
-            if (impl_->FindBestZoomFallbackTiles(pg.pageKey, preW, bw, bh, cached)) {
+            int visPreY0 = (rot == 0) ? std::max(0, (int)std::floor(-py0)) : 0;
+            int visPreY1 = (rot == 0) ? std::min(preH, (int)std::ceil((double)impl_->vpH - py0)) : preH;
+            if (impl_->FindBestZoomFallbackTiles(pg.pageKey, preW, preH, visPreY0, visPreY1, settings, bw, bh, cached)) {
                 double sy = (double)preH / (double)bh;
                 size_t before = draws.size();
                 for (const CachedTile* ct : cached) {
@@ -1874,7 +2011,9 @@ bool RendererD3D11::RenderWebtoonStrip(
         if (settings.interactiveZoom) {
             int bw = 0, bh = 0;
             std::vector<const CachedTile*> cached;
-            if (impl_->FindBestZoomFallbackTiles(pg.pageKey, dstW, bw, bh, cached)) {
+            int visY0 = std::max(0, (int)std::floor(-py0));
+            int visY1 = std::min(dstH, (int)std::ceil((double)impl_->vpH - py0));
+            if (impl_->FindBestZoomFallbackTiles(pg.pageKey, dstW, dstH, visY0, visY1, settings, bw, bh, cached)) {
                 double sy = (double)dstH / (double)bh;
                 size_t before = draws.size();
                 for (const CachedTile* ct : cached) {
@@ -1911,6 +2050,11 @@ bool RendererD3D11::RenderWebtoonStrip(
 
 void RendererD3D11::ClearThumbTextures() {
     if (impl_) impl_->ClearThumbCache();
+}
+
+void RendererD3D11::ClearAnimSlots() {
+    if (!impl_) return;
+    for (int i = 0; i < Impl::kMaxAnimSlots; i++) impl_->animSlots[i].Reset();
 }
 
 bool RendererD3D11::RenderThumbnailGrid(

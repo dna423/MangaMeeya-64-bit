@@ -256,7 +256,10 @@ void ViewerApp::ShowCurrentImageProperties() {
     info.afterFilterH = pg.srcH;
     GetCurrentScaledSize(info.currentDisplayW, info.currentDisplayH);
     if (pg.frame) {
-        info.cacheDecodedBytes = pg.frame->bgra.size();
+        size_t extraBytes = (pg.frame->anim ? pg.frame->anim->totalBytes : 0u) +
+                            (pg.frame->animWebpBytes ? pg.frame->animWebpBytes->size() : 0u) +
+                            (pg.frame->animWebmBytes ? pg.frame->animWebmBytes->size() : 0u);
+        info.cacheDecodedBytes = pg.frame->bgra.size() + extraBytes;
         info.cacheCompressedBytes = pg.frame->encodedBytes;
         info.decodeMs = pg.frame->decodeMs;
         std::wstring fmt = mm::Utf8ToWide(pg.frame->formatName.empty() ? "IMAGE" : pg.frame->formatName);
@@ -1244,6 +1247,7 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
         return 0;
     }
     if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0) {
+        app.CancelAllScrolls();
         double vw = (double)std::max(1, app.renderer.ViewportW());
         double vh = (double)std::max(1, app.renderer.ViewportH());
         double mx = vw * 0.5, my = vh * 0.5;
@@ -1430,9 +1434,10 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     bool matchNext = mm::MatchesKeybind(c.kbNextPage, vk, ctrlDown, shiftDown, altDown);
     bool matchPrev = mm::MatchesKeybind(c.kbPrevPage, vk, ctrlDown, shiftDown, altDown);
     if (matchNext || matchPrev) {
-        // Pan horizontally with Left/Right only when BOTH horizontal and vertical scrollbars exist.
+        // Pan horizontally with Left/Right when zoomed wider than the window in Webtoon mode,
+        // or in Normal mode when BOTH horizontal and vertical scrollbars exist.
         // Wide-only images (e.g. Fit Width spreads) flip pages immediately while Up/Down pan horizontally.
-        bool canPanX = (!app.webtoonMode && maxX > 1.0 && maxY > 1.0);
+        bool canPanX = (maxX > 1.0 && (app.webtoonMode || maxY > 1.0));
         bool atEdge = matchNext ? (app.scrollX >= maxX - 1.0) : (app.scrollX <= 1.0);
         if (!canPanX || atEdge) {
             // Always allow holding Left/Right to scrub pages (even when wtHoldToScrollEnabled=1!).

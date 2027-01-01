@@ -323,8 +323,18 @@ void ViewerApp::DrainCompletedDecodes() {
         if (!m.frame) {
             doc.pages[m.pageIndex].decodeFailed = true;
             bool isEnc = (doc.isArchive && m.pageIndex < (int)doc.arcEntries.size() && doc.arcEntries[m.pageIndex].encrypted);
-            if (isEnc && m.pageIndex == currentPage) {
-                FlashOsd(L"Password-protected archive (unsupported)", 3.0);
+            if (m.pageIndex == currentPage) {
+                if (isEnc) {
+                    FlashOsd(L"Password-protected archive (unsupported)", 3.0);
+                } else {
+                    std::wstring msg = L"Decode failed";
+                    if (!m.err.empty()) {
+                        std::wstring we = mm::Utf8ToWide(m.err);
+                        if (we.size() > 64) we = we.substr(0, 61) + L"...";
+                        msg += L": " + we;
+                    }
+                    FlashOsd(msg, 3.2);
+                }
             }
             mm::LogFmt(mm::LogLevel::Warn, "Decode failed page=%d enc=%d err=%s", m.pageIndex, isEnc ? 1 : 0, m.err.c_str());
             continue;
@@ -670,6 +680,7 @@ void ViewerApp::ResetAnimTrack(int slot) {
     tr.webmStream.reset();
     tr.streamFrame = mm::DecodedFrame{};
     tr.streamSerial = 0;
+    tr.streamFailed = false;
 }
 
 void ViewerApp::ResetAllAnimTracks() {
@@ -702,7 +713,7 @@ double ViewerApp::AnimNextWaitMs(double nowSec) const {
     double best = 0.0;
     for (int s = 0; s < kMaxAnimTracks; s++) {
         const AnimTrack& tr = animTracks[s];
-        if (tr.pageKey == 0 || tr.pageIndex < 0 || tr.pageIndex >= (int)doc.pages.size()) continue;
+        if (tr.streamFailed || tr.pageKey == 0 || tr.pageIndex < 0 || tr.pageIndex >= (int)doc.pages.size()) continue;
         const auto& pg = doc.pages[tr.pageIndex];
         if (pg.pageKey != tr.pageKey || !IsPageAnimated(pg)) continue;
         double w = (tr.nextFrameSec <= 0.0) ? 1.0 : std::max(1.0, (tr.nextFrameSec - nowSec) * 1000.0);
@@ -722,6 +733,10 @@ void ViewerApp::StepAnimations(double now) {
         }
         auto& pg = doc.pages[pageIdx];
         if (pg.frame && pg.frame->animWebmBytes) {
+            if (tr.pageKey == pg.pageKey && tr.streamFailed) {
+                tr.pageIndex = pageIdx;
+                return;
+            }
             if (tr.pageKey != pg.pageKey || !tr.webmStream) {
                 ResetAnimTrack(slot);
                 int sw = 0, sh = 0;
@@ -738,10 +753,12 @@ void ViewerApp::StepAnimations(double now) {
                         dirty = true;
                     } else {
                         tr.webmStream.reset();
+                        tr.streamFailed = true;
                         tr.nextFrameSec = 0.0;
                         mm::LogFmt(mm::LogLevel::Warn, "WebmAnimStream first frame failed: %s", sErr.c_str());
                     }
                 } else {
+                    tr.streamFailed = true;
                     tr.nextFrameSec = 0.0;
                     mm::LogFmt(mm::LogLevel::Warn, "WebmAnimStream::Create failed: %s", sErr.c_str());
                 }
@@ -753,11 +770,19 @@ void ViewerApp::StepAnimations(double now) {
                     pg.animFrameIdx = tr.streamSerial;
                     tr.nextFrameSec = now + (double)std::max(10, d) / 1000.0;
                     dirty = true;
+                } else {
+                    tr.webmStream.reset();
+                    tr.streamFailed = true;
+                    tr.nextFrameSec = 0.0;
                 }
             } else {
                 tr.pageIndex = pageIdx;
             }
         } else if (pg.frame && pg.frame->animWebpBytes) {
+            if (tr.pageKey == pg.pageKey && tr.streamFailed) {
+                tr.pageIndex = pageIdx;
+                return;
+            }
             if (tr.pageKey != pg.pageKey || !tr.stream) {
                 ResetAnimTrack(slot);
                 int sw = 0, sh = 0, fc = 0;
@@ -774,10 +799,12 @@ void ViewerApp::StepAnimations(double now) {
                         dirty = true;
                     } else {
                         tr.stream.reset();
+                        tr.streamFailed = true;
                         tr.nextFrameSec = 0.0;
                         mm::LogFmt(mm::LogLevel::Warn, "WebpAnimStream first frame failed: %s", sErr.c_str());
                     }
                 } else {
+                    tr.streamFailed = true;
                     tr.nextFrameSec = 0.0;
                     mm::LogFmt(mm::LogLevel::Warn, "WebpAnimStream::Create failed: %s", sErr.c_str());
                 }
@@ -789,6 +816,10 @@ void ViewerApp::StepAnimations(double now) {
                     pg.animFrameIdx = tr.streamSerial;
                     tr.nextFrameSec = now + (double)std::max(10, d) / 1000.0;
                     dirty = true;
+                } else {
+                    tr.stream.reset();
+                    tr.streamFailed = true;
+                    tr.nextFrameSec = 0.0;
                 }
             } else {
                 tr.pageIndex = pageIdx;

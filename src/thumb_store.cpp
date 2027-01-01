@@ -574,7 +574,7 @@ bool ThumbStore::IsOpen() const {
 
 bool ThumbStore::Lookup(const std::string& cacheKey, std::shared_ptr<DecodedFrame>& outFrame) {
     outFrame.reset();
-    if (!impl_->readStmt) return false;
+    if (!IsOpen() || !impl_->readStmt) return false;
 
     std::vector<uint8_t> blob;
     int w = 0, h = 0;
@@ -626,7 +626,7 @@ bool ThumbStore::Lookup(const std::string& cacheKey, std::shared_ptr<DecodedFram
 }
 
 void ThumbStore::PutAsync(const std::string& cacheKey, const DecodedFrame& thumbFrame, float webpQuality) {
-    if (!impl_->writeDb || thumbFrame.width <= 0 || thumbFrame.height <= 0 || thumbFrame.bgra.empty()) return;
+    if (!IsOpen() || !impl_->writeDb || thumbFrame.width <= 0 || thumbFrame.height <= 0 || thumbFrame.bgra.empty()) return;
 
     uint8_t* encoded = nullptr;
     size_t encSize = WebPEncodeBGRA(thumbFrame.bgra.data(), thumbFrame.width, thumbFrame.height,
@@ -651,7 +651,7 @@ void ThumbStore::PutAsync(const std::string& cacheKey, const DecodedFrame& thumb
 
 std::vector<FavIndexRow> ThumbStore::LoadFavoritesIndex(const std::vector<std::wstring>& rootPaths) {
     std::vector<FavIndexRow> out;
-    if (!impl_->readDb || rootPaths.empty()) return out;
+    if (!IsOpen() || !impl_->readDb || rootPaths.empty()) return out;
 
     std::lock_guard<std::mutex> lock(impl_->readMtx);
     sqlite3_stmt* st = nullptr;
@@ -707,7 +707,7 @@ bool ThumbStore::ApplyFavoritesIndexDelta(
     std::atomic<uint64_t>* cancelGen,
     uint64_t expectedGen)
 {
-    if (!impl_->writeDb) return false;
+    if (!IsOpen() || !impl_->writeDb) return false;
     if (upserts.empty() && deletePaths.empty()) return true;
 
     constexpr size_t kChunk = 4096;
@@ -789,7 +789,7 @@ bool ThumbStore::ApplyFavoritesIndexDelta(
 }
 
 bool ThumbStore::DeleteFavoritesRoot(const std::wstring& rootPath) {
-    if (!impl_->writeDb || rootPath.empty()) return false;
+    if (!IsOpen() || !impl_->writeDb || rootPath.empty()) return false;
     std::string rk = LowerUtf8ForKey(rootPath);
     std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
     sqlite3_stmt* st = nullptr;
@@ -805,7 +805,7 @@ bool ThumbStore::DeleteFavoritesRoot(const std::wstring& rootPath) {
 
 std::vector<std::pair<std::wstring, std::wstring>> ThumbStore::LoadAllImeReadings() {
     std::vector<std::pair<std::wstring, std::wstring>> out;
-    if (!impl_->readDb) return out;
+    if (!IsOpen() || !impl_->readDb) return out;
     std::lock_guard<std::mutex> lock(impl_->readMtx);
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(impl_->readDb, "SELECT text, reading FROM ime_readings;",
@@ -828,7 +828,7 @@ std::vector<std::pair<std::wstring, std::wstring>> ThumbStore::LoadAllImeReading
 }
 
 void ThumbStore::PutImeReadingsAsync(std::vector<std::pair<std::wstring, std::wstring>>&& pairs) {
-    if (!impl_->writeDb || pairs.empty()) return;
+    if (!IsOpen() || !impl_->writeDb || pairs.empty()) return;
     {
         std::lock_guard<std::mutex> lock(impl_->wMtx);
         for (auto& kv : pairs) {
@@ -840,7 +840,7 @@ void ThumbStore::PutImeReadingsAsync(std::vector<std::pair<std::wstring, std::ws
 }
 
 void ThumbStore::Flush() {
-    if (!impl_->writeDb) return;
+    if (!IsOpen() || !impl_->writeDb) return;
     std::unique_lock<std::mutex> lock(impl_->wMtx);
     uint64_t target = ++impl_->flushSeqRequested;
     impl_->wCv.notify_all();

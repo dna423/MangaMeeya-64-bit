@@ -212,6 +212,7 @@ public:
         bool& outDeviceLost);
 
     void ClearThumbTextures();
+    void ClearAnimSlots();
 
     // Offscreen test helper: resamples src (with optional prev/next neighbor frames for cross-page halo)
     // using the exact production tiled Lanczos-3 + box pre-reduction pipeline and reads back BGRA8 pixels.

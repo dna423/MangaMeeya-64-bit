@@ -20,7 +20,7 @@ cbuffer ResampleCB : register(b0) {
     int g_linearLightIn;     // 1 = convert sRGB -> linear on read
     int g_linearLightOut;    // 1 = convert linear -> sRGB on write
     float g_antiRinging;     // 0.0..1.0 local 4-tap clamp weight
-    float g_pad0;
+    int g_premulIn;          // 1 = premultiply RGB by alpha on input (first pass only)
 };
 
 struct VSOut {
@@ -74,6 +74,9 @@ float4 LoadInput(int2 coord) {
     float4 s = g_srcTex.Load(int3(coord, 0));
     if (g_linearLightIn != 0) {
         s.rgb = SrgbToLinear(s.rgb);
+    }
+    if (g_premulIn != 0) {
+        s.rgb *= s.a;
     }
     return s;
 }
@@ -189,11 +192,12 @@ float4 PSLanczosV(VSOut i) : SV_TARGET {
         res = lerp(res, clamp(res, mn, mx), g_antiRinging);
     }
 
+    res.a = saturate(res.a);
+    res.rgb = (res.a > 1e-5) ? (clamp(res.rgb, 0.0, res.a) / res.a) : float3(0.0, 0.0, 0.0);
     if (g_linearLightOut != 0) {
         res.rgb = LinearToSrgb(res.rgb);
     } else {
-        res = clamp(res, 0.0, 1.0);
+        res.rgb = clamp(res.rgb, 0.0, 1.0);
     }
-    res.a = saturate(res.a);
     return res;
 }

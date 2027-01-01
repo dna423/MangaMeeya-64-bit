@@ -297,6 +297,7 @@ public:
         std::unique_ptr<mm::WebmAnimStream> webmStream;
         mm::DecodedFrame streamFrame;
         int streamSerial = 0;
+        bool streamFailed = false;
     };
     AnimTrack animTracks[kMaxAnimTracks];
     int modalAnimDepth = 0;
