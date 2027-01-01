@@ -679,6 +679,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     pendingPreloadSiblings.reset();
     pendingPreloadDocGen = 0;
     ResetAllAnimTracks();
+    renderer.ClearAnimSlots();
 
     bool initialEncrypted = (doc.isArchive && currentPage < (int)doc.arcEntries.size() &&
                              doc.arcEntries[currentPage].encrypted);
@@ -813,6 +814,7 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     pendingPreloadSiblings.reset();
     pendingPreloadDocGen = 0;
     ResetAllAnimTracks();
+    renderer.ClearAnimSlots();
 
     if (initialHit && doc.pages[currentPage].frame) {
         const auto& p = doc.pages[currentPage];
@@ -2738,7 +2740,7 @@ void ViewerApp::DeleteCurrentTarget() {
             }
         }
     } else if (deleteThumbIdx >= 0 && viewMode == AppViewMode::FolderThumbs) {
-        if (thumbFavoritesView) {
+        if (thumbFavoritesView || !searchQuery.empty()) {
             int mapped = (deleteThumbIdx < (int)filteredMapToAll.size()) ? filteredMapToAll[deleteThumbIdx] : -1;
             if (mapped <= -2) {
                 int ci = -(mapped + 2);
@@ -2746,30 +2748,56 @@ void ViewerApp::DeleteCurrentTarget() {
                 crawledSubFrameCache.erase(ci);
                 auto lit = std::find(crawledSubFrameLru.begin(), crawledSubFrameLru.end(), ci);
                 if (lit != crawledSubFrameLru.end()) crawledSubFrameLru.erase(lit);
-            } else if (mapped >= 0 && mapped < (int)allSearchEntries.size()) {
-                allSearchEntries[mapped].index = -1;
+            } else if (mapped >= 0 && mapped < (int)allThumbItems.size()) {
+                allThumbItems.erase(allThumbItems.begin() + mapped);
+                if (mapped < (int)allThumbCells.size()) allThumbCells.erase(allThumbCells.begin() + mapped);
+                for (size_t i = 0; i < allSearchEntries.size();) {
+                    if (allSearchEntries[i].index == mapped) {
+                        allSearchEntries.erase(allSearchEntries.begin() + i);
+                    } else {
+                        if (allSearchEntries[i].index > mapped) allSearchEntries[i].index--;
+                        i++;
+                    }
+                }
             }
             if (deleteThumbIdx < (int)thumbItems.size()) thumbItems.erase(thumbItems.begin() + deleteThumbIdx);
             if (deleteThumbIdx < (int)thumbCells.size()) thumbCells.erase(thumbCells.begin() + deleteThumbIdx);
             if (deleteThumbIdx < (int)filteredMapToAll.size()) filteredMapToAll.erase(filteredMapToAll.begin() + deleteThumbIdx);
+            if (mapped >= 0) {
+                for (int& mv : filteredMapToAll) {
+                    if (mv > mapped) mv--;
+                }
+            }
             if (thumbSelected >= (int)thumbItems.size()) thumbSelected = (int)thumbItems.size() - 1;
-            if (thumbLastVisited >= (int)thumbItems.size()) thumbLastVisited = (int)thumbItems.size() - 1;
-            EnsureThumbStoreOpen();
-            thumbStore.ApplyFavoritesIndexDelta({}, { target });
+            if (thumbLastVisited == deleteThumbIdx) thumbLastVisited = -1;
+            else if (thumbLastVisited > deleteThumbIdx) thumbLastVisited--;
+            if (thumbFavoritesView) {
+                EnsureThumbStoreOpen();
+                thumbStore.ApplyFavoritesIndexDelta({}, { target });
+            }
             RecomputeThumbLayout();
             SyncThumbSelectionFlags();
             // Cancel in-flight thumb jobs & bump thumbViewGen so shifted indices never receive stale covers.
+            // Enqueue only the visible window (never thousands of off-screen search matches at once!).
             {
                 std::lock_guard<std::mutex> lock(thumbResMtx);
                 thumbCompleted.clear();
             }
-            std::vector<bool> skip(thumbCells.size(), false);
-            for (size_t i = 0; i < thumbCells.size(); i++) skip[i] = (thumbCells[i].frame != nullptr);
             int vs = 0, ve = 0;
             GetVisibleThumbRange(vs, ve);
+            int winLo = std::max(0, vs - 5);
+            int winHi = std::min((int)thumbCells.size() - 1, ve + 15);
+            std::vector<bool> skip(thumbCells.size(), true);
+            for (int i = winLo; i <= winHi; i++) {
+                skip[i] = (thumbCells[i].frame != nullptr);
+            }
+            lastSearchThumbVisStart = -1;
+            lastSearchThumbVisEnd = -1;
             thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve, skip);
             for (size_t i = 0; i < thumbCells.size(); i++) {
-                thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
+                if (!thumbCells[i].frame || thumbCells[i].thumbKey == 0) {
+                    thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
+                }
             }
             UpdateWindowTitle();
         } else {

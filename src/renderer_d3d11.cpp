@@ -990,6 +990,9 @@ struct RendererD3D11::Impl {
         int slotIdx = 0)
     {
         AnimTileSlot& slot = animSlots[std::clamp(slotIdx, 0, kMaxAnimSlots - 1)];
+        auto staleOrNull = [&]() -> ID3D11ShaderResourceView* {
+            return (slot.pageKey == page.pageKey) ? slot.srv.Get() : nullptr;
+        };
         const DecodedFrame* overrideSrc = page.animFrameOverride;
         if (!overrideSrc && (!page.frame || !page.frame->anim)) return nullptr;
         int idx = 0;
@@ -1000,8 +1003,16 @@ struct RendererD3D11::Impl {
             idx = ((page.animFrameIdx % total) + total) % total;
         }
         int arMilli = (int)std::lround(std::clamp(settings.antiRinging, 0.0f, 1.0f) * 1000.0f);
-        int tw = std::clamp(preW, 1, 16384);
-        int th = std::clamp(preH, 1, 16384);
+        // Cap animated slot dimensions proportionally at 4096 so zooming never distorts aspect or eats 400+ MB VRAM per slot.
+        static constexpr int kMaxAnimTexEdge = 4096;
+        int tw = std::max(1, preW);
+        int th = std::max(1, preH);
+        int maxDim = std::max(tw, th);
+        if (maxDim > kMaxAnimTexEdge) {
+            double s = (double)kMaxAnimTexEdge / (double)maxDim;
+            tw = std::max(1, (int)std::lround((double)tw * s));
+            th = std::max(1, (int)std::lround((double)th * s));
+        }
 
         if (slot.srv && slot.pageKey == page.pageKey &&
             (settings.interactiveZoom ||
@@ -1012,7 +1023,10 @@ struct RendererD3D11::Impl {
         const DecodedFrame& src = overrideSrc
             ? *overrideSrc
             : ((idx == 0) ? *page.frame : page.frame->anim->frames[(size_t)(idx - 1)]);
-        if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) return slot.srv.Get();
+        if (src.width <= 0 || src.height <= 0 || src.bgra.empty() ||
+            src.width > 16384 || src.height > 16384) {
+            return staleOrNull();
+        }
 
         double srcStepX = (double)src.width / (double)tw;
         double srcStepY = (double)src.height / (double)th;
@@ -1023,7 +1037,7 @@ struct RendererD3D11::Impl {
                 slot.srcTex.Reset();
                 if (!CreateTex2D(src.width, src.height, DXGI_FORMAT_B8G8R8A8_UNORM,
                                  D3D11_BIND_SHADER_RESOURCE, nullptr, 0, slot.srcTex, slot.srcSrv)) {
-                    return slot.srv.Get();
+                    return staleOrNull();
                 }
                 slot.srcW = src.width;
                 slot.srcH = src.height;
@@ -1035,7 +1049,7 @@ struct RendererD3D11::Impl {
                 if (!CreateTex2D(tw, src.height, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                  D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
                                  nullptr, 0, slot.midTex, slot.midSrv, &slot.midRtv)) {
-                    return slot.srv.Get();
+                    return staleOrNull();
                 }
                 slot.midW = tw;
                 slot.midH = src.height;
@@ -1047,7 +1061,7 @@ struct RendererD3D11::Impl {
                 if (!CreateTex2D(tw, th, DXGI_FORMAT_B8G8R8A8_UNORM,
                                  D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
                                  nullptr, 0, slot.tex, slot.srv, &slot.rtv)) {
-                    return slot.srv.Get();
+                    return staleOrNull();
                 }
             }
             ctx->UpdateSubresource(slot.srcTex.Get(), 0, nullptr, src.bgra.data(), (UINT)src.stride, 0);
@@ -1093,8 +1107,16 @@ struct RendererD3D11::Impl {
             ComPtr<ID3D11Texture2D> newTex;
             ComPtr<ID3D11ShaderResourceView> newSrv;
             if (!BuildResampledTileGpu(src, nullptr, nullptr, tw, th, fullSlice, settings, newTex, newSrv)) {
-                return slot.srv.Get();
+                return staleOrNull();
             }
+            // Drop unused <=4x staging/intermediate textures when switching down to >4x path.
+            slot.srcSrv.Reset();
+            slot.srcTex.Reset();
+            slot.srcW = slot.srcH = 0;
+            slot.midRtv.Reset();
+            slot.midSrv.Reset();
+            slot.midTex.Reset();
+            slot.midW = slot.midH = 0;
             slot.rtv.Reset();
             slot.tex = std::move(newTex);
             slot.srv = std::move(newSrv);
@@ -2050,6 +2072,12 @@ bool RendererD3D11::RenderWebtoonStrip(
 
 void RendererD3D11::ClearThumbTextures() {
     if (impl_) impl_->ClearThumbCache();
+}
+
+void RendererD3D11::ClearAnimSlot(int slotIdx) {
+    if (!impl_) return;
+    if (slotIdx < 0 || slotIdx >= Impl::kMaxAnimSlots) return;
+    impl_->animSlots[slotIdx].Reset();
 }
 
 void RendererD3D11::ClearAnimSlots() {

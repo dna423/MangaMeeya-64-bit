@@ -681,6 +681,7 @@ void ViewerApp::ResetAnimTrack(int slot) {
     tr.streamFrame = mm::DecodedFrame{};
     tr.streamSerial = 0;
     tr.streamFailed = false;
+    renderer.ClearAnimSlot(slot);
 }
 
 void ViewerApp::ResetAllAnimTracks() {

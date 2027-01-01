@@ -192,8 +192,9 @@ float4 PSLanczosV(VSOut i) : SV_TARGET {
         res = lerp(res, clamp(res, mn, mx), g_antiRinging);
     }
 
-    res.a = saturate(res.a);
-    res.rgb = (res.a > 1e-5) ? (clamp(res.rgb, 0.0, res.a) / res.a) : float3(0.0, 0.0, 0.0);
+    float rawA = res.a;
+    res.rgb = (rawA > 1e-5) ? clamp(res.rgb / rawA, 0.0, 1.0) : float3(0.0, 0.0, 0.0);
+    res.a = saturate(rawA);
     if (g_linearLightOut != 0) {
         res.rgb = LinearToSrgb(res.rgb);
     } else {

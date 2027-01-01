@@ -55,10 +55,12 @@ struct WorkerComScope {
 };
 
 // On the main UI thread, wWinMain initializes STA COM once for process lifetime.
-// Never call CoUninitialize while IMFSourceReader / IMFByteStream remain alive!
+// Balance S_FALSE so repeated WebmAnimStream::Create calls do not leak COM init refcount.
 void EnsureUiComInitialized() {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    (void)hr;
+    if (hr == S_FALSE) {
+        CoUninitialize();
+    }
 }
 
 std::string HrHex(HRESULT hr) {
@@ -68,8 +70,12 @@ std::string HrHex(HRESULT hr) {
 }
 
 struct WebmFormatInfo {
-    int width = 0;
-    int height = 0;
+    int width = 0;      // Visible display width (after aperture crop)
+    int height = 0;     // Visible display height (after aperture crop)
+    int codedW = 0;     // Coded surface width (MF_MT_FRAME_SIZE)
+    int codedH = 0;     // Coded surface height (plane offset for NV12/P010 UV plane)
+    int cropX = 0;
+    int cropY = 0;
     LONG defaultStride = 0;
     GUID subtype = MFVideoFormat_RGB32;
     bool bt709 = true;
@@ -80,8 +86,30 @@ void ReadMediaTypeInfo(IMFMediaType* mt, WebmFormatInfo& fmt) {
     if (!mt) return;
     UINT32 w = 0, h = 0;
     if (SUCCEEDED(MFGetAttributeSize(mt, MF_MT_FRAME_SIZE, &w, &h)) && w > 0 && h > 0) {
+        fmt.codedW = (int)w;
+        fmt.codedH = (int)h;
         fmt.width = (int)w;
         fmt.height = (int)h;
+        fmt.cropX = 0;
+        fmt.cropY = 0;
+    }
+    MFVideoArea area{};
+    bool hasArea = SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,
+                                         (UINT8*)&area, sizeof(area), nullptr)) ||
+                   SUCCEEDED(mt->GetBlob(MF_MT_GEOMETRIC_APERTURE,
+                                         (UINT8*)&area, sizeof(area), nullptr));
+    if (hasArea && fmt.codedW > 0 && fmt.codedH > 0) {
+        int ox = (int)area.OffsetX.value;
+        int oy = (int)area.OffsetY.value;
+        int aw = (int)area.Area.cx;
+        int ah = (int)area.Area.cy;
+        if (ox >= 0 && oy >= 0 && aw > 0 && ah > 0 &&
+            ox + aw <= fmt.codedW && oy + ah <= fmt.codedH) {
+            fmt.cropX = ox;
+            fmt.cropY = oy;
+            fmt.width = aw;
+            fmt.height = ah;
+        }
     }
     GUID sub{};
     if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &sub))) {
@@ -107,6 +135,29 @@ void ReadMediaTypeInfo(IMFMediaType* mt, WebmFormatInfo& fmt) {
     }
 }
 
+bool ValidateWebmDims(const WebmFormatInfo& fmt, int maxDecodeEdge, std::string& errOut) {
+    if (fmt.width <= 0 || fmt.height <= 0 || fmt.codedW <= 0 || fmt.codedH <= 0) {
+        errOut = "Invalid WebM frame size";
+        return false;
+    }
+    if (fmt.cropX < 0 || fmt.cropY < 0 ||
+        fmt.cropX + fmt.width > fmt.codedW ||
+        fmt.cropY + fmt.height > fmt.codedH) {
+        errOut = "Invalid WebM display aperture";
+        return false;
+    }
+    if (maxDecodeEdge > 0 && (fmt.width > maxDecodeEdge || fmt.height > maxDecodeEdge)) {
+        errOut = "WebM exceeds maxDecodeEdge";
+        return false;
+    }
+    if (uint64_t(fmt.codedW) * uint64_t(fmt.codedH) > (64ULL * 1024 * 1024) ||
+        uint64_t(fmt.width) * uint64_t(fmt.height) > (64ULL * 1024 * 1024)) {
+        errOut = "WebM dimensions out of safe bounds";
+        return false;
+    }
+    return true;
+}
+
 inline uint8_t ClampByte(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
@@ -127,17 +178,21 @@ YuvCoeffs GetYuvCoeffs(bool bt709, bool fullRange) {
 void ConvertP010ToBgra(const uint8_t* scan0, LONG pitch, const WebmFormatInfo& fmt, uint8_t* dstBgra) {
     const int w = fmt.width;
     const int h = fmt.height;
+    const int cx = fmt.cropX;
+    const int cy = fmt.cropY;
     const ptrdiff_t rowPitch = (ptrdiff_t)pitch;
-    const uint8_t* uvBase = scan0 + rowPitch * (ptrdiff_t)h;
+    const uint8_t* uvBase = scan0 + rowPitch * (ptrdiff_t)fmt.codedH;
     const YuvCoeffs c = GetYuvCoeffs(fmt.bt709, fmt.fullRange);
     const int yOff = fmt.fullRange ? 0 : 64;
     for (int y = 0; y < h; y++) {
-        const uint16_t* yRow = (const uint16_t*)(scan0 + (ptrdiff_t)y * rowPitch);
-        const uint16_t* uvRow = (const uint16_t*)(uvBase + (ptrdiff_t)(y >> 1) * rowPitch);
+        const int sy = y + cy;
+        const uint16_t* yRow = (const uint16_t*)(scan0 + (ptrdiff_t)sy * rowPitch);
+        const uint16_t* uvRow = (const uint16_t*)(uvBase + (ptrdiff_t)(sy >> 1) * rowPitch);
         uint8_t* out = dstBgra + (size_t)y * (size_t)w * 4;
         for (int x = 0; x < w; x++) {
-            const int uvIdx = (x & ~1);
-            const int yy = ((int)(yRow[x] >> 6) - yOff) * c.yScale;
+            const int sx = x + cx;
+            const int uvIdx = (sx & ~1);
+            const int yy = ((int)(yRow[sx] >> 6) - yOff) * c.yScale;
             const int cb = (int)(uvRow[uvIdx] >> 6) - 512;
             const int cr = (int)(uvRow[uvIdx + 1] >> 6) - 512;
             out[x * 4 + 0] = ClampByte((yy + c.cBU * cb + 2048) >> 12);
@@ -151,17 +206,21 @@ void ConvertP010ToBgra(const uint8_t* scan0, LONG pitch, const WebmFormatInfo& f
 void ConvertNv12ToBgra(const uint8_t* scan0, LONG pitch, const WebmFormatInfo& fmt, uint8_t* dstBgra) {
     const int w = fmt.width;
     const int h = fmt.height;
+    const int cx = fmt.cropX;
+    const int cy = fmt.cropY;
     const ptrdiff_t rowPitch = (ptrdiff_t)pitch;
-    const uint8_t* uvBase = scan0 + rowPitch * (ptrdiff_t)h;
+    const uint8_t* uvBase = scan0 + rowPitch * (ptrdiff_t)fmt.codedH;
     const YuvCoeffs c = GetYuvCoeffs(fmt.bt709, fmt.fullRange);
     const int yOff = fmt.fullRange ? 0 : 16;
     for (int y = 0; y < h; y++) {
-        const uint8_t* yRow = scan0 + (ptrdiff_t)y * rowPitch;
-        const uint8_t* uvRow = uvBase + (ptrdiff_t)(y >> 1) * rowPitch;
+        const int sy = y + cy;
+        const uint8_t* yRow = scan0 + (ptrdiff_t)sy * rowPitch;
+        const uint8_t* uvRow = uvBase + (ptrdiff_t)(sy >> 1) * rowPitch;
         uint8_t* out = dstBgra + (size_t)y * (size_t)w * 4;
         for (int x = 0; x < w; x++) {
-            const int uvIdx = (x & ~1);
-            const int yy = ((int)yRow[x] - yOff) * c.yScale;
+            const int sx = x + cx;
+            const int uvIdx = (sx & ~1);
+            const int yy = ((int)yRow[sx] - yOff) * c.yScale;
             const int cb = (int)uvRow[uvIdx] - 128;
             const int cr = (int)uvRow[uvIdx + 1] - 128;
             out[x * 4 + 0] = ClampByte((yy + c.cBU * cb + 512) >> 10);
@@ -236,17 +295,27 @@ bool CreateWebmReader(
         return false;
     }
 
-    ComPtr<IMFMediaType> reqType;
-    MFCreateMediaType(reqType.GetAddressOf());
-    if (!reqType) {
-        errOut = "MFCreateMediaType failed";
-        return false;
+    // Prefer RGB32 for 8-bit streams, but fall back to NV12 / P010 if the decoder rejects RGB32 upfront (e.g. 10-bit VP9/AV1).
+    const GUID reqSubtypes[3] = { MFVideoFormat_RGB32, MFVideoFormat_NV12, MFVideoFormat_P010 };
+    HRESULT lastHr = E_FAIL;
+    bool setOk = false;
+    for (const GUID& sub : reqSubtypes) {
+        ComPtr<IMFMediaType> reqType;
+        MFCreateMediaType(reqType.GetAddressOf());
+        if (!reqType) {
+            errOut = "MFCreateMediaType failed";
+            return false;
+        }
+        reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        reqType->SetGUID(MF_MT_SUBTYPE, sub);
+        lastHr = outReader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, reqType.Get());
+        if (SUCCEEDED(lastHr)) {
+            setOk = true;
+            break;
+        }
     }
-    reqType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    reqType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    hr = outReader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, reqType.Get());
-    if (FAILED(hr)) {
-        errOut = "WebM codec unavailable (install VP9 / Web Media Extensions) (" + HrHex(hr) + ")";
+    if (!setOk) {
+        errOut = "WebM codec unavailable (install VP9 / Web Media Extensions) (" + HrHex(lastHr) + ")";
         return false;
     }
 
@@ -275,12 +344,20 @@ bool CreateWebmReader(
 bool CopySampleToBgra(IMFSample* sample, const WebmFormatInfo& fmt, DecodedFrame& dst) {
     const int w = fmt.width;
     const int h = fmt.height;
-    if (!sample || w <= 0 || h <= 0) return false;
+    if (!sample || w <= 0 || h <= 0 || fmt.codedW <= 0 || fmt.codedH <= 0) return false;
+    if (fmt.cropX < 0 || fmt.cropY < 0 || fmt.cropX + w > fmt.codedW || fmt.cropY + h > fmt.codedH) return false;
     const bool isRgb32 = IsEqualGUID(fmt.subtype, MFVideoFormat_RGB32) ||
                          IsEqualGUID(fmt.subtype, MFVideoFormat_ARGB32);
     const bool isP010 = IsEqualGUID(fmt.subtype, MFVideoFormat_P010);
     const bool isNv12 = IsEqualGUID(fmt.subtype, MFVideoFormat_NV12);
     if (!isRgb32 && !isP010 && !isNv12) return false;
+
+    const size_t minRow = isRgb32
+        ? (size_t)(fmt.cropX + w) * 4
+        : (size_t)(((fmt.cropX + w) + 1) & ~1) * (isP010 ? 2u : 1u);
+    const size_t totalRows = isRgb32
+        ? (size_t)(fmt.cropY + h)
+        : ((size_t)fmt.codedH + (size_t)((fmt.cropY + h + 1) / 2));
 
     ComPtr<IMFMediaBuffer> buf;
     if (FAILED(sample->ConvertToContiguousBuffer(buf.GetAddressOf())) || !buf) return false;
@@ -303,43 +380,48 @@ bool CopySampleToBgra(IMFSample* sample, const WebmFormatInfo& fmt, DecodedFrame
         DWORD maxLen = 0, curLen = 0;
         if (FAILED(buf->Lock(&raw, &maxLen, &curLen)) || !raw) return false;
         locked1d = true;
-        const size_t minRow = isRgb32 ? rowBytes : (isP010 ? (size_t)w * 2 : (size_t)w);
-        const size_t totalRows = isRgb32 ? (size_t)h : ((size_t)h + (size_t)(h + 1) / 2);
-        pitch = (fmt.defaultStride != 0) ? fmt.defaultStride : (LONG)minRow;
+        const size_t defaultRow = isRgb32
+            ? (size_t)fmt.codedW * 4
+            : (size_t)((fmt.codedW + 1) & ~1) * (isP010 ? 2u : 1u);
+        pitch = (fmt.defaultStride != 0) ? fmt.defaultStride : (LONG)defaultRow;
         size_t absPitch = (size_t)(pitch < 0 ? -pitch : pitch);
         if (absPitch < minRow || absPitch * totalRows > (size_t)curLen) {
-            if (minRow * totalRows > (size_t)curLen) {
+            if (defaultRow * totalRows <= (size_t)curLen && defaultRow >= minRow) {
+                pitch = (LONG)defaultRow;
+            } else if (minRow * totalRows <= (size_t)curLen) {
+                pitch = (LONG)minRow;
+            } else {
                 buf->Unlock();
                 return false;
             }
-            pitch = (LONG)minRow;
         }
-        scan0 = (isRgb32 && pitch < 0) ? (raw + (size_t)(h - 1) * (size_t)(-pitch)) : raw;
+        scan0 = (isRgb32 && pitch < 0) ? (raw + (size_t)(fmt.codedH - 1) * (size_t)(-pitch)) : raw;
     }
 
     if (isRgb32) {
         const size_t absPitch = (size_t)(pitch < 0 ? -pitch : pitch);
-        if (absPitch < rowBytes) {
+        if (absPitch < minRow) {
             if (locked2d) buf2d->Unlock2D();
             else if (locked1d) buf->Unlock();
             return false;
         }
+        const size_t xOffBytes = (size_t)fmt.cropX * 4;
         for (int y = 0; y < h; y++) {
-            const uint8_t* srcRow = scan0 + (ptrdiff_t)y * (ptrdiff_t)pitch;
+            const uint8_t* srcRow = scan0 + (ptrdiff_t)(y + fmt.cropY) * (ptrdiff_t)pitch + xOffBytes;
             uint8_t* dstRow = dst.bgra.data() + (size_t)y * rowBytes;
             std::memcpy(dstRow, srcRow, rowBytes);
             // RGB32 leaves byte 3 undefined (often 0x00), which would vanish under straight-alpha blending!
             for (int x = 0; x < w; x++) dstRow[x * 4 + 3] = 255;
         }
     } else if (isP010) {
-        if (pitch < (LONG)(w * 2)) {
+        if (pitch < (LONG)minRow) {
             if (locked2d) buf2d->Unlock2D();
             else if (locked1d) buf->Unlock();
             return false;
         }
         ConvertP010ToBgra(scan0, pitch, fmt, dst.bgra.data());
     } else {
-        if (pitch < (LONG)w) {
+        if (pitch < (LONG)minRow) {
             if (locked2d) buf2d->Unlock2D();
             else if (locked1d) buf->Unlock();
             return false;
@@ -372,12 +454,7 @@ bool DecodeWebmFirstFrame(
     if (!CreateWebmReader(data, size, memStream, byteStream, reader, fmt, defaultDelayMs, errOut)) {
         return false;
     }
-    if (opts.maxDecodeEdge > 0 && (fmt.width > opts.maxDecodeEdge || fmt.height > opts.maxDecodeEdge)) {
-        errOut = "WebM exceeds maxDecodeEdge";
-        return false;
-    }
-    if (uint64_t(fmt.width) * uint64_t(fmt.height) > (64ULL * 1024 * 1024)) {
-        errOut = "WebM dimensions out of safe bounds";
+    if (!ValidateWebmDims(fmt, opts.maxDecodeEdge, errOut)) {
         return false;
     }
 
@@ -397,6 +474,9 @@ bool DecodeWebmFirstFrame(
             ComPtr<IMFMediaType> ct;
             if (SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, ct.GetAddressOf())) && ct) {
                 ReadMediaTypeInfo(ct.Get(), fmt);
+                if (!ValidateWebmDims(fmt, opts.maxDecodeEdge, errOut)) {
+                    return false;
+                }
             }
         }
         if (sample && CopySampleToBgra(sample.Get(), fmt, frame)) {
@@ -499,6 +579,10 @@ bool WebmAnimStream::NextFrame(DecodedFrame& reusableFrame, int& outDelayMs) {
             ComPtr<IMFMediaType> ct;
             if (SUCCEEDED(impl_->reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, ct.GetAddressOf())) && ct) {
                 ReadMediaTypeInfo(ct.Get(), impl_->fmt);
+                std::string dimErr;
+                if (!ValidateWebmDims(impl_->fmt, 16384, dimErr)) {
+                    return false;
+                }
             }
         }
         if (sample && CopySampleToBgra(sample.Get(), impl_->fmt, reusableFrame)) {

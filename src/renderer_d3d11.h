@@ -212,6 +212,7 @@ public:
         bool& outDeviceLost);
 
     void ClearThumbTextures();
+    void ClearAnimSlot(int slotIdx);
     void ClearAnimSlots();
 
     // Offscreen test helper: resamples src (with optional prev/next neighbor frames for cross-page halo)
