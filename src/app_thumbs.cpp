@@ -234,6 +234,7 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     CancelRecursiveSearchCrawl();
     thumb.containerView = false;
     thumb.favoritesView = false;
+    SetLensActive(false);
     if (thumb.enteredFromFavorites && !IsSameOrAncestorKey(thumb.favoriteReturnRootNorm, NormalizeFolderKey(folderPath))) {
         thumb.enteredFromFavorites = false;
         thumb.favoriteReturnRootNorm.clear();
@@ -332,8 +333,13 @@ void ViewerApp::EnterFavoritesThumbs(const std::wstring& selectPath) {
     CancelRecursiveSearchCrawl();
     thumb.containerView = false;
     thumb.favoritesView = true;
+    SetLensActive(false);
     thumb.enteredFromFavorites = false;
     thumb.favoriteReturnRootNorm.clear();
+    thumb.favReturnValid = false;
+    thumb.favReturnContainer = false;
+    thumb.favReturnFolder.clear();
+    thumb.favReturnImagePath.clear();
     ClearHeldFrame();
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
@@ -415,6 +421,25 @@ void ViewerApp::EnterFavoritesThumbs(const std::wstring& selectPath) {
     dirty = true;
 }
 
+bool ViewerApp::ExitFavoritesToParent() {
+    using namespace mm::app;
+    if (viewMode != AppViewMode::FolderThumbs || !thumb.favoritesView) return false;
+    int idx = (thumb.selected >= 0) ? thumb.selected : thumb.lastVisited;
+    if (idx < 0 || idx >= (int)thumb.items.size()) return false;
+    std::wstring disk = TrimTrailingSlashesW(mm::GetOuterDiskFilePath(thumb.items[idx].path));
+    if (disk.empty()) return false;
+    std::wstring parent = TrimTrailingSlashesW(GetParentDirW(disk));
+    if (parent.empty() || _wcsicmp(parent.c_str(), disk.c_str()) == 0) {
+        FlashOsd(L"Already at drive root", 1.0);
+        return true;
+    }
+    thumb.enteredFromFavorites = false;
+    thumb.favoriteReturnRootNorm.clear();
+    EnterFolderThumbs(parent, disk);
+    SyncMenuChecks();
+    return true;
+}
+
 void ViewerApp::EnterContainerThumbs(const std::wstring& outerArchivePath, const std::wstring& selectChildPath) {
     using namespace mm::app;
     if (outerArchivePath.empty()) return;
@@ -429,6 +454,7 @@ void ViewerApp::EnterContainerThumbs(const std::wstring& outerArchivePath, const
         return;
     }
     ClearHeldFrame();
+    SetLensActive(false);
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
     CancelAllScrolls();
@@ -508,6 +534,7 @@ void ViewerApp::EnterArchiveThumbs() {
     CancelRecursiveSearchCrawl();
     thumb.containerView = false;
     thumb.favoritesView = false;
+    SetLensActive(false);
     ClearHeldFrame();
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
@@ -657,7 +684,9 @@ void ViewerApp::HandleBackspace() {
         EnterFolderThumbs(parent, cur);
     } else if (viewMode == AppViewMode::FolderThumbs) {
         if (thumb.favoritesView) {
-            FlashOsd(L"Already in Favorites", 1.0);
+            if (!ExitFavoritesToParent()) {
+                FlashOsd(L"Already in Favorites", 1.0);
+            }
             return;
         }
         if (thumb.containerView) {

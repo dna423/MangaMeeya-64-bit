@@ -276,10 +276,18 @@ struct RendererD3D11::Impl {
     ComPtr<ID2D1SolidColorBrush> d2dScrubDividerBrush;
     ComPtr<ID2D1SolidColorBrush> d2dSearchBgBrush;
     ComPtr<ID2D1SolidColorBrush> d2dSearchInputBgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dLensBgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dLensBorderBrush;
+    ComPtr<ID2D1Bitmap> lensBmp;
+    ComPtr<ID2D1Layer> lensLayer;
+    int lensBmpW = 0;
+    int lensBmpH = 0;
+    std::vector<uint8_t> lensCropBuf;
     ComPtr<IDWriteTextFormat> scrubFormat;
     float dpiScale = 1.0f;
     float formatsDpiScale = 0.0f;
     ScrubBarState scrubState;
+    ZoomLensState lensState;
     bool thumbSbHover = false;
     bool thumbSbDrag = false;
     ThumbSearchBarState thumbSearchState;
@@ -341,6 +349,12 @@ struct RendererD3D11::Impl {
         d2dScrubDividerBrush.Reset();
         d2dSearchBgBrush.Reset();
         d2dSearchInputBgBrush.Reset();
+        d2dLensBgBrush.Reset();
+        d2dLensBorderBrush.Reset();
+        lensBmp.Reset();
+        lensLayer.Reset();
+        lensBmpW = 0;
+        lensBmpH = 0;
         d2dRt.Reset();
         backBufferRtv.Reset();
     }
@@ -432,6 +446,8 @@ struct RendererD3D11::Impl {
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.09f, 0.12f, 1.00f), &d2dSearchBgBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.14f, 0.16f, 0.20f, 1.00f), &d2dSearchInputBgBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.95f), &d2dScrubDividerBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.50f, 0.50f, 0.50f, 1.00f), &d2dLensBgBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.00f, 0.22f, 0.72f, 1.00f), &d2dLensBorderBrush);
                     QueryPerformanceCounter(&q4);
 
                     if (!d2dStatus.tested) {
@@ -1580,16 +1596,177 @@ struct RendererD3D11::Impl {
         }
     }
 
-    void DrawOsd(const std::wstring& text, int fontPx = 18) {
+    struct LensPageSource {
+        const DecodedFrame* src = nullptr;
+        float drawX0 = 0.0f;
+        float drawY0 = 0.0f;
+        float drawW = 0.0f;
+        float drawH = 0.0f;
+        int rotQuarters = 0;
+    };
+
+    void DrawLensInline(const std::vector<LensPageSource>& lensPages, uint32_t bgRgb) {
+        if (!lensState.active || lensPages.empty() || !d2dFactory || !d2dRt || !d2dLensBorderBrush || !d2dLensBgBrush) return;
+        float cx = lensState.cursorX;
+        float cy = lensState.cursorY;
+        float R = std::clamp(lensState.diameterPx * 0.5f, 40.0f, 300.0f) * dpiScale;
+        float Z = std::clamp(lensState.zoom, 1.2f, 8.0f);
+        if (cx + R < 0.0f || cx - R > (float)vpW || cy + R < 0.0f || cy - R > (float)vpH) return;
+
+        if (!lensLayer) {
+            if (FAILED(d2dRt->CreateLayer(nullptr, &lensLayer))) return;
+        }
+        ComPtr<ID2D1EllipseGeometry> ellipseGeo;
+        D2D1_ELLIPSE ell = D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R);
+        if (FAILED(d2dFactory->CreateEllipseGeometry(ell, &ellipseGeo)) || !ellipseGeo) return;
+
+        D2D1_RECT_F clipRc = D2D1::RectF(cx - R - 2.0f, cy - R - 2.0f, cx + R + 2.0f, cy + R + 2.0f);
+        d2dRt->PushLayer(D2D1::LayerParameters(clipRc, ellipseGeo.Get()), lensLayer.Get());
+
+        float br = ((bgRgb >> 16) & 0xFFu) / 255.0f;
+        float bg = ((bgRgb >> 8) & 0xFFu) / 255.0f;
+        float bb = (bgRgb & 0xFFu) / 255.0f;
+        d2dLensBgBrush->SetColor(D2D1::ColorF(br, bg, bb, 1.0f));
+        d2dRt->FillRectangle(clipRc, d2dLensBgBrush.Get());
+
+        float viewX0 = cx - R / Z;
+        float viewY0 = cy - R / Z;
+        float viewX1 = cx + R / Z;
+        float viewY1 = cy + R / Z;
+
+        for (const auto& p : lensPages) {
+            if (!p.src || p.src->width <= 0 || p.src->height <= 0 || p.src->bgra.empty() ||
+                p.drawW <= 0.0f || p.drawH <= 0.0f) {
+                continue;
+            }
+            float ix0 = std::max(viewX0, p.drawX0);
+            float iy0 = std::max(viewY0, p.drawY0);
+            float ix1 = std::min(viewX1, p.drawX0 + p.drawW);
+            float iy1 = std::min(viewY1, p.drawY0 + p.drawH);
+            if (ix1 <= ix0 || iy1 <= iy0) continue;
+
+            float nu0 = (ix0 - p.drawX0) / p.drawW;
+            float nv0 = (iy0 - p.drawY0) / p.drawH;
+            float nu1 = (ix1 - p.drawX0) / p.drawW;
+            float nv1 = (iy1 - p.drawY0) / p.drawH;
+            int rot = p.rotQuarters & 3;
+            float suA = 0.0f, svA = 0.0f, suB = 0.0f, svB = 0.0f;
+            if (rot == 0) {
+                suA = nu0; svA = nv0; suB = nu1; svB = nv1;
+            } else if (rot == 1) {
+                suA = nv0; svA = 1.0f - nu1; suB = nv1; svB = 1.0f - nu0;
+            } else if (rot == 2) {
+                suA = 1.0f - nu1; svA = 1.0f - nv1; suB = 1.0f - nu0; svB = 1.0f - nv0;
+            } else {
+                suA = 1.0f - nv1; svA = nu0; suB = 1.0f - nv0; svB = nu1;
+            }
+            int sw = p.src->width;
+            int sh = p.src->height;
+            int sx0 = std::clamp((int)std::floor(suA * (float)sw) - 1, 0, sw - 1);
+            int sy0 = std::clamp((int)std::floor(svA * (float)sh) - 1, 0, sh - 1);
+            int sx1 = std::clamp((int)std::ceil(suB * (float)sw) + 1, sx0 + 1, sw);
+            int sy1 = std::clamp((int)std::ceil(svB * (float)sh) + 1, sy0 + 1, sh);
+            int cropW = sx1 - sx0;
+            int cropH = sy1 - sy0;
+            if (cropW <= 0 || cropH <= 0) continue;
+
+            if (!lensBmp || cropW > lensBmpW || cropH > lensBmpH) {
+                int newW = std::max({ 512, lensBmpW, cropW });
+                int newH = std::max({ 512, lensBmpH, cropH });
+                lensBmp.Reset();
+                D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                    96.0f, 96.0f);
+                if (FAILED(d2dRt->CreateBitmap(D2D1::SizeU((UINT32)newW, (UINT32)newH), bp, &lensBmp)) || !lensBmp) {
+                    continue;
+                }
+                lensBmpW = newW;
+                lensBmpH = newH;
+            }
+
+            // Copy crop with 1px duplicate edge guard (when smaller than backing bitmap) + premultiply alpha for clean PNG edges.
+            int copyW = (cropW < lensBmpW) ? (cropW + 1) : cropW;
+            int copyH = (cropH < lensBmpH) ? (cropH + 1) : cropH;
+            lensCropBuf.resize((size_t)copyW * (size_t)copyH * 4u);
+            for (int y = 0; y < copyH; y++) {
+                int sy = std::min(sy0 + y, sy1 - 1);
+                const uint8_t* sRow = p.src->bgra.data() + (size_t)sy * (size_t)p.src->stride;
+                uint8_t* dRow = lensCropBuf.data() + (size_t)y * (size_t)copyW * 4u;
+                for (int x = 0; x < copyW; x++) {
+                    int sx = std::min(sx0 + x, sx1 - 1);
+                    const uint8_t* sp = sRow + (size_t)sx * 4u;
+                    uint8_t* dp = dRow + (size_t)x * 4u;
+                    uint8_t a = sp[3];
+                    if (a == 255) {
+                        dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                    } else if (a == 0) {
+                        dp[0] = dp[1] = dp[2] = dp[3] = 0;
+                    } else {
+                        dp[0] = (uint8_t)((sp[0] * a + 127u) / 255u);
+                        dp[1] = (uint8_t)((sp[1] * a + 127u) / 255u);
+                        dp[2] = (uint8_t)((sp[2] * a + 127u) / 255u);
+                        dp[3] = a;
+                    }
+                }
+            }
+            D2D1_RECT_U dstU = D2D1::RectU(0, 0, (UINT32)copyW, (UINT32)copyH);
+            if (FAILED(lensBmp->CopyFromMemory(&dstU, lensCropBuf.data(), (UINT32)(copyW * 4)))) continue;
+
+            float su0 = (float)sx0 / (float)sw;
+            float sv0 = (float)sy0 / (float)sh;
+            float su1 = (float)sx1 / (float)sw;
+            float sv1 = (float)sy1 / (float)sh;
+            float scu = (su0 + su1) * 0.5f;
+            float scv = (sv0 + sv1) * 0.5f;
+            float dcu = scu, dcv = scv, angle = 0.0f, unrotW = 0.0f, unrotH = 0.0f;
+            if (rot == 0) {
+                dcu = scu; dcv = scv; angle = 0.0f;
+                unrotW = (su1 - su0) * p.drawW * Z;
+                unrotH = (sv1 - sv0) * p.drawH * Z;
+            } else if (rot == 1) {
+                dcu = 1.0f - scv; dcv = scu; angle = 90.0f;
+                unrotW = (su1 - su0) * p.drawH * Z;
+                unrotH = (sv1 - sv0) * p.drawW * Z;
+            } else if (rot == 2) {
+                dcu = 1.0f - scu; dcv = 1.0f - scv; angle = 180.0f;
+                unrotW = (su1 - su0) * p.drawW * Z;
+                unrotH = (sv1 - sv0) * p.drawH * Z;
+            } else {
+                dcu = scv; dcv = 1.0f - scu; angle = 270.0f;
+                unrotW = (su1 - su0) * p.drawH * Z;
+                unrotH = (sv1 - sv0) * p.drawW * Z;
+            }
+            float lxC = cx + ((p.drawX0 + dcu * p.drawW) - cx) * Z;
+            float lyC = cy + ((p.drawY0 + dcv * p.drawH) - cy) * Z;
+            D2D1_RECT_F dstRf = D2D1::RectF(lxC - unrotW * 0.5f, lyC - unrotH * 0.5f,
+                                            lxC + unrotW * 0.5f, lyC + unrotH * 0.5f);
+            D2D1_RECT_F srcRf = D2D1::RectF(0.0f, 0.0f, (float)cropW, (float)cropH);
+            if (angle != 0.0f) {
+                d2dRt->SetTransform(D2D1::Matrix3x2F::Rotation(angle, D2D1::Point2F(lxC, lyC)));
+            }
+            d2dRt->DrawBitmap(lensBmp.Get(), dstRf, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, srcRf);
+            if (angle != 0.0f) {
+                d2dRt->SetTransform(D2D1::Matrix3x2F::Identity());
+            }
+        }
+
+        d2dRt->PopLayer();
+        d2dRt->DrawEllipse(ell, d2dLensBorderBrush.Get(), 2.5f * dpiScale);
+    }
+
+    void DrawOsd(const std::wstring& text, int fontPx = 18,
+                 const std::vector<LensPageSource>* lensPages = nullptr, uint32_t bgRgb = 0x808080) {
+        bool hasLens = (lensState.active && lensPages && !lensPages->empty());
         bool hasOsd = (!text.empty() && d2dBgBrush && d2dFgBrush);
         bool hasScrub = (scrubState.visible && scrubState.edge != 0 && scrubState.totalPages > 0);
         bool hasImgSb = (imgSbVisible && imgSbTotalH > (float)vpH + 1.0f);
-        if ((!hasOsd && !hasScrub && !hasImgSb) || !d2dRt) return;
+        if ((!hasLens && !hasOsd && !hasScrub && !hasImgSb) || !d2dRt) return;
         // Mandatory review rule: unbind D3D11 RTVs before Direct2D BeginDraw()/EndDraw()!
         ID3D11RenderTargetView* nullRtv = nullptr;
         ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
 
         d2dRt->BeginDraw();
+        if (hasLens) DrawLensInline(*lensPages, bgRgb);
         if (hasImgSb) DrawThumbScrollbarInline(imgSbTotalH, imgSbScrollY, imgSbHover, imgSbDrag);
         if (hasOsd) DrawOsdInline(text, fontPx);
         if (hasScrub) DrawScrubBarInline();
@@ -1720,6 +1897,10 @@ bool RendererD3D11::GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& o
 
 void RendererD3D11::SetScrubBarState(const ScrubBarState& state) {
     if (impl_) impl_->scrubState = state;
+}
+
+void RendererD3D11::SetZoomLensState(const ZoomLensState& state) {
+    if (impl_) impl_->lensState = state;
 }
 
 void RendererD3D11::SetThumbScrollbarState(bool hovering, bool dragging) {
@@ -1916,6 +2097,7 @@ bool RendererD3D11::RenderSinglePage(
 
     // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
     std::vector<Impl::PreparedDraw> draws;
+    std::vector<Impl::LensPageSource> lensPages;
     if (page.frame && !page.frame->bgra.empty() && dstW > 0 && dstH > 0) {
         int rot = (int)(page.rotation & 3u);
         bool odd = (rot == 1 || rot == 3);
@@ -1923,6 +2105,8 @@ bool RendererD3D11::RenderSinglePage(
         int preH = odd ? dstW : dstH;
         double drawX0 = (dstW < impl_->vpW) ? std::floor((impl_->vpW - dstW) * 0.5) : -std::floor(scrollX);
         double drawY0 = (dstH < impl_->vpH) ? std::floor((impl_->vpH - dstH) * 0.5) : -std::floor(scrollY);
+        const DecodedFrame* lensSrc = page.animFrameOverride ? page.animFrameOverride : page.frame.get();
+        lensPages.push_back({ lensSrc, (float)drawX0, (float)drawY0, (float)dstW, (float)dstH, rot });
 
         auto pushRotatedRect = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen, bool forceBilinear = false) {
             float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
@@ -1983,7 +2167,7 @@ bool RendererD3D11::RenderSinglePage(
         impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom || d.forceBilinear, d.rotQuarters);
     }
 
-    impl_->DrawOsd(osdText, settings.osdFontSize);
+    impl_->DrawOsd(osdText, settings.osdFontSize, &lensPages, settings.bgColorRgb);
     return impl_->PresentFrame(outDeviceLost);
 }
 
@@ -2015,9 +2199,14 @@ bool RendererD3D11::RenderTwoPageSpread(
     double baseY = (totalH < impl_->vpH) ? std::floor((impl_->vpH - totalH) * 0.5) : -std::floor(scrollY);
 
     std::vector<Impl::PreparedDraw> draws;
+    std::vector<Impl::LensPageSource> lensPages;
     auto collectOne = [&](const PageInput& pg, int dw, int dh, double px0, double py0, int animSlotIdx) {
         if (!pg.frame || dw <= 0 || dh <= 0) return;
         int rot = (int)(pg.rotation & 3u);
+        const DecodedFrame* lensSrc = pg.animFrameOverride ? pg.animFrameOverride : pg.frame.get();
+        if (lensSrc && !lensSrc->bgra.empty()) {
+            lensPages.push_back({ lensSrc, (float)px0, (float)py0, (float)dw, (float)dh, rot });
+        }
         bool odd = (rot == 1 || rot == 3);
         int preW = odd ? dh : dw;
         int preH = odd ? dw : dh;
@@ -2085,7 +2274,7 @@ bool RendererD3D11::RenderTwoPageSpread(
     for (const auto& d : draws) {
         impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom || d.forceBilinear, d.rotQuarters);
     }
-    impl_->DrawOsd(osdText, settings.osdFontSize);
+    impl_->DrawOsd(osdText, settings.osdFontSize, &lensPages, settings.bgColorRgb);
     return impl_->PresentFrame(outDeviceLost);
 }
 
@@ -2105,6 +2294,7 @@ bool RendererD3D11::RenderWebtoonStrip(
 
     // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
     std::vector<Impl::PreparedDraw> draws;
+    std::vector<Impl::LensPageSource> lensPages;
     double drawX0 = (targetW < impl_->vpW) ? std::floor((impl_->vpW - targetW) * 0.5) : -std::floor(scrollX);
     double viewTop = std::floor(scrollY);
 
@@ -2123,6 +2313,10 @@ bool RendererD3D11::RenderWebtoonStrip(
 
         int dstW = item.scaledW;
         int dstH = (int)std::min<int64_t>(item.scaledH, 200000); // Per-page safety ceiling
+        const DecodedFrame* lensSrc = pg.animFrameOverride ? pg.animFrameOverride : pg.frame.get();
+        if (lensSrc && !lensSrc->bgra.empty()) {
+            lensPages.push_back({ lensSrc, (float)drawX0, (float)py0, (float)dstW, (float)dstH, 0 });
+        }
         if (pg.animSlotIdx >= 0 &&
             (pg.animFrameOverride || (pg.frame->anim && !pg.frame->anim->frames.empty()))) {
             if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(pg, dstW, dstH, settings, pg.animSlotIdx)) {
@@ -2166,7 +2360,7 @@ bool RendererD3D11::RenderWebtoonStrip(
         impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom || d.forceBilinear);
     }
 
-    impl_->DrawOsd(osdText, settings.osdFontSize);
+    impl_->DrawOsd(osdText, settings.osdFontSize, &lensPages, settings.bgColorRgb);
     return impl_->PresentFrame(outDeviceLost);
 }
 

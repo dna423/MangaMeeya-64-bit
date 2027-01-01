@@ -11,6 +11,7 @@
 #include <webp/encode.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -95,15 +96,14 @@ int64_t NowUnixSec() {
 
 // Precomputed sRGB <-> Linear lookup tables for fast CPU thumbnail area downsampling
 float SrgbByteToLinear(uint8_t v) {
-    static float s_lut[256];
-    static bool s_init = false;
-    if (!s_init) {
+    static const std::array<float, 256> s_lut = []() {
+        std::array<float, 256> t{};
         for (int i = 0; i < 256; i++) {
             float c = (float)i / 255.0f;
-            s_lut[i] = (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+            t[(size_t)i] = (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
         }
-        s_init = true;
-    }
+        return t;
+    }();
     return s_lut[v];
 }
 

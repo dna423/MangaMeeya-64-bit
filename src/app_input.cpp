@@ -27,11 +27,36 @@ void ViewerApp::SetCursorHidden(bool hide) {
     if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
         ScreenToClient(hwnd, &pt);
         if (PtInRect(&rc, pt)) {
-            SetCursor(hide ? nullptr : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
+            SetCursor((hide || (ui.lensActive && ui.lensInsideClient && viewMode == AppViewMode::ImageView))
+                ? nullptr : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
             // Force Windows to re-evaluate WM_SETCURSOR immediately without waiting for mouse move or redraw.
             SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
         }
     }
+}
+
+void ViewerApp::SetLensActive(bool active) {
+    if (active && (viewMode != AppViewMode::ImageView || doc.pages.empty())) return;
+    if (active && hwnd) {
+        POINT pt{};
+        RECT rc{};
+        if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
+            ScreenToClient(hwnd, &pt);
+            ui.lensCursorX = (float)pt.x;
+            ui.lensCursorY = (float)pt.y;
+            ui.lensInsideClient = (PtInRect(&rc, pt) != 0);
+        }
+    }
+    if (active == ui.lensActive) return;
+    ui.lensActive = active;
+    if (hwnd) {
+        SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
+    dirty = true;
+}
+
+void ViewerApp::ToggleZoomLens() {
+    SetLensActive(!ui.lensActive);
 }
 
 void ViewerApp::ResetCursorIdleTimer() {
@@ -170,7 +195,7 @@ HMENU ViewerApp::BuildMainMenu() {
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)mFile, L"&File");
 
     HMENU mView = CreatePopupMenu();
-    AppendMenuW(mView, MF_STRING, IDM_FAVORITES_VIEW, L"Favorites");
+    AppendMenuW(mView, MF_STRING, IDM_FAVORITES_VIEW, L"Favorites\t/");
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_FAVORITE, L"Add / Remove Favorite\tX");
     AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mView, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
@@ -229,7 +254,10 @@ void ViewerApp::SyncMenuChecks() {
 namespace {
 struct ModalAnimGuard {
     ViewerApp& app;
-    explicit ModalAnimGuard(ViewerApp& a) : app(a) { app.BeginModalAnim(); }
+    explicit ModalAnimGuard(ViewerApp& a) : app(a) {
+        app.SetLensActive(false);
+        app.BeginModalAnim();
+    }
     ~ModalAnimGuard() { app.EndModalAnim(); }
 };
 } // namespace
@@ -286,7 +314,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     bool isFav = !doc.sourcePath.empty() && IsFavoritePath(doc.sourcePath);
     AppendMenuW(m, MF_STRING, IDM_TOGGLE_FAVORITE, isFav ? L"Remove from Favorites\tX" : L"Add to Favorites\tX");
     AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) ? MF_CHECKED : 0),
-                IDM_FAVORITES_VIEW, L"View Favorites");
+                IDM_FAVORITES_VIEW, L"View Favorites\t/");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
     AppendMenuW(m, MF_STRING, IDM_ARCHIVE_THUMBS, L"Archive Thumbnails\tF5");
@@ -343,7 +371,7 @@ void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
                     isFav ? L"Remove from Favorites\tX" : L"Add to Favorites\tX");
     }
     AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) ? MF_CHECKED : 0),
-                IDM_FAVORITES_VIEW, L"View Favorites");
+                IDM_FAVORITES_VIEW, L"View Favorites\t/");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_COPY_NAME, L"Copy Name\tCtrl+C");
     AppendMenuW(m, MF_STRING, IDM_COPY_PATH, L"Copy Full Path");
@@ -368,10 +396,48 @@ void ViewerApp::HandleCommand(UINT id) {
     switch (id) {
         case IDM_FAVORITES_VIEW:
             if (viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) {
-                if (!doc.sourcePath.empty()) OpenPath(doc.sourcePath, false);
-                else if (!cfg.favoritePaths.empty()) EnterFolderThumbs(cfg.favoritePaths[0], L"");
+                if (thumb.favReturnValid) {
+                    AppViewMode retMode = thumb.favReturnMode;
+                    bool retContainer = thumb.favReturnContainer;
+                    std::wstring retFolder = thumb.favReturnFolder;
+                    std::wstring retImg = thumb.favReturnImagePath;
+                    thumb.favReturnValid = false;
+                    // Disengage favorite lock so exiting via '/' or unchecking "View Favorites"
+                    // cleanly drops back into normal folder browsing (parent folder for archives/images).
+                    thumb.enteredFromFavorites = false;
+                    thumb.favoriteReturnRootNorm.clear();
+                    if (retMode == AppViewMode::FolderThumbs && !retFolder.empty()) {
+                        if (retContainer) EnterContainerThumbs(retFolder, L"");
+                        else EnterFolderThumbs(retFolder, L"");
+                    } else if ((retMode == AppViewMode::ImageView || retMode == AppViewMode::ArchiveThumbs) && !retImg.empty()) {
+                        std::wstring disk = mm::app::TrimTrailingSlashesW(mm::GetOuterDiskFilePath(retImg));
+                        std::wstring parent = mm::app::TrimTrailingSlashesW(mm::app::GetParentDirW(disk));
+                        if (!parent.empty() && _wcsicmp(parent.c_str(), disk.c_str()) != 0) {
+                            EnterFolderThumbs(parent, disk);
+                        } else if (!ExitFavoritesToParent()) {
+                            FlashOsd(L"Already at drive root", 1.0);
+                        }
+                    } else if (!ExitFavoritesToParent()) {
+                        FlashOsd(L"Select a favorite to exit to its folder", 1.5);
+                    }
+                } else if (!ExitFavoritesToParent()) {
+                    FlashOsd(L"Select a favorite to exit to its folder", 1.5);
+                }
             } else {
+                AppViewMode prevMode = viewMode;
+                bool prevContainer = thumb.containerView;
+                std::wstring prevFolder = thumb.folderPath;
+                std::wstring prevImg = doc.sourcePath;
                 EnterFavoritesThumbs();
+                bool hasOrigin = (prevMode == AppViewMode::FolderThumbs && !prevFolder.empty()) ||
+                                 ((prevMode == AppViewMode::ImageView || prevMode == AppViewMode::ArchiveThumbs) && !prevImg.empty());
+                if (hasOrigin) {
+                    thumb.favReturnValid = true;
+                    thumb.favReturnMode = prevMode;
+                    thumb.favReturnContainer = prevContainer;
+                    thumb.favReturnFolder = std::move(prevFolder);
+                    thumb.favReturnImagePath = std::move(prevImg);
+                }
             }
             SyncMenuChecks();
             break;
@@ -658,6 +724,16 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
         case mm::PadAction::ToggleWebtoon: ToggleWebtoonMode(); SyncMenuChecks(); break;
         case mm::PadAction::ToggleFullscreen: ToggleFullscreen(); break;
         case mm::PadAction::RotateCW: RotateCurrentPageCW(); break;
+        case mm::PadAction::MarkFavorite: ToggleFavoriteCurrent(); break;
+        case mm::PadAction::FavoritesView: HandleCommand(IDM_FAVORITES_VIEW); break;
+        case mm::PadAction::ToggleZoomLens: ToggleZoomLens(); break;
+        case mm::PadAction::CycleScaleMode: {
+            int next = (cfg.scaleMode + 1) % 3;
+            HandleCommand(next == 0 ? IDM_SCALE_ORIGINAL : (next == 1 ? IDM_SCALE_FITWIDTH : IDM_SCALE_FITWIN));
+            FlashOsd(next == 0 ? L"Scale: Original (100%)" :
+                     (next == 1 ? L"Scale: Fit Width" : L"Scale: Fit Window"), 1.0);
+            break;
+        }
         default: break;
     }
 }
@@ -674,20 +750,39 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 int cols = std::max(1, thumb.layout.cols);
                 bool hasAnchor = (thumb.selected >= 0 || thumb.lastVisited >= 0);
                 int base = (thumb.selected >= 0) ? thumb.selected : std::max(0, thumb.lastVisited);
+                auto runThumbFav = [&](bool fired, int action, bool isRepeat = false) -> bool {
+                    if (!fired || isRepeat) return false;
+                    if (action == (int)mm::PadAction::MarkFavorite) { ToggleFavoriteCurrent(); return true; }
+                    if (action == (int)mm::PadAction::FavoritesView) { HandleCommand(IDM_FAVORITES_VIEW); return true; }
+                    return false;
+                };
+                if (runThumbFav(gp.btnX, cfg.padBtnX) ||
+                    runThumbFav(gp.btnBack, cfg.padBtnBack) ||
+                    runThumbFav(gp.btnRB, cfg.padBtnRB, gp.btnRBRepeat) ||
+                    runThumbFav(gp.btnLB, cfg.padBtnLB, gp.btnLBRepeat) ||
+                    runThumbFav(gp.btnRT, cfg.padBtnRT) ||
+                    runThumbFav(gp.btnLT, cfg.padBtnLT)) {
+                    return;
+                }
+                bool rtIsHop = (cfg.padBtnRT == (int)mm::PadAction::NextContainer);
+                bool ltIsHop = (cfg.padBtnLT == (int)mm::PadAction::PrevContainer);
+                bool rbIsNav = (cfg.padBtnRB == (int)mm::PadAction::NextPage);
+                bool lbIsNav = (cfg.padBtnLB == (int)mm::PadAction::PrevPage);
                 if (gp.btnStart) ToggleFullscreen();
                 if (gp.btnB) HandleBackspace();
                 else if (gp.btnY) HandleF5();
-                else if (gp.btnRT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(1);
-                else if (gp.btnLT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(-1);
-                else if (gp.btnRT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(1, false, true);
-                else if (gp.btnLT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(-1, false, true);
+                else if (rtIsHop && gp.btnRT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(1);
+                else if (ltIsHop && gp.btnLT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(-1);
+                else if (rtIsHop && gp.btnRT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(1, false, true);
+                else if (ltIsHop && gp.btnLT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(-1, false, true);
                 else if (gp.btnA) {
                     if (thumb.selected < 0) thumb.selected = std::max(0, thumb.lastVisited);
                     OpenSelectedThumbItem();
                 }
-                // D-Pad & Left Stick X navigate thumbnails cleanly just like arrow keys!
-                if (gp.dpadRight || gp.stickRightStep || gp.btnRB) SelectThumbIndex(hasAnchor ? base + 1 : 0);
-                if (gp.dpadLeft  || gp.stickLeftStep  || gp.btnLB) SelectThumbIndex(hasAnchor ? base - 1 : 0);
+                // D-Pad & Left Stick X navigate thumbnails cleanly just like arrow keys;
+                // RB/LB only step selection when still mapped to their default Next/Prev Page actions.
+                if (gp.dpadRight || gp.stickRightStep || (rbIsNav && gp.btnRB)) SelectThumbIndex(hasAnchor ? base + 1 : 0);
+                if (gp.dpadLeft  || gp.stickLeftStep  || (lbIsNav && gp.btnLB)) SelectThumbIndex(hasAnchor ? base - 1 : 0);
                 if (gp.dpadDown) SelectThumbIndex(hasAnchor ? base + cols : 0);
                 if (gp.dpadUp)   SelectThumbIndex(hasAnchor ? base - cols : 0);
 
@@ -710,15 +805,22 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                     dirty = true;
                 }
             } else {
+                auto isRepeatableAction = [](int action) -> bool {
+                    auto a = (mm::PadAction)action;
+                    return a == mm::PadAction::NextPage || a == mm::PadAction::PrevPage ||
+                           a == mm::PadAction::ScrollDown || a == mm::PadAction::ScrollUp;
+                };
                 auto runBtn = [&](bool fired, int action, bool isRepeat = false) {
-                    if (fired && action != (int)mm::PadAction::None) ExecutePadAction(action, isRepeat);
+                    if (!fired || action == (int)mm::PadAction::None) return;
+                    if (isRepeat && !isRepeatableAction(action)) return;
+                    ExecutePadAction(action, isRepeat);
                 };
                 runBtn(gp.btnA, cfg.padBtnA);
                 runBtn(gp.btnB, cfg.padBtnB);
                 runBtn(gp.btnX, cfg.padBtnX);
                 runBtn(gp.btnY, cfg.padBtnY);
-                runBtn(gp.btnLB, cfg.padBtnLB);
-                runBtn(gp.btnRB, cfg.padBtnRB);
+                runBtn(gp.btnLB, cfg.padBtnLB, gp.btnLBRepeat);
+                runBtn(gp.btnRB, cfg.padBtnRB, gp.btnRBRepeat);
                 runBtn(gp.btnLT, cfg.padBtnLT);
                 runBtn(gp.btnRT, cfg.padBtnRT);
                 runBtn(gp.btnStart, cfg.padBtnStart);
@@ -826,6 +928,7 @@ LRESULT HandleKillFocus(ViewerApp& app) {
     app.thumb.scrollBarHover = false;
     app.overlay.imgScrollBarDrag = false;
     app.overlay.imgScrollBarHover = false;
+    app.SetLensActive(false);
     app.SetCursorHidden(false);
     return 0;
 }
@@ -839,6 +942,7 @@ LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
         app.thumb.scrollBarHover = false;
         app.overlay.imgScrollBarDrag = false;
         app.overlay.imgScrollBarHover = false;
+        app.SetLensActive(false);
         app.SetCursorHidden(false);
     } else {
         app.ResetCursorIdleTimer();
@@ -848,7 +952,11 @@ LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
 
 LRESULT HandleSetCursor(ViewerApp& app, HWND hwnd, WPARAM wp, LPARAM lp) {
     if (LOWORD(lp) == HTCLIENT) {
-        if (app.ui.fullscreen && app.ui.cursorHidden && !app.ui.inMenuLoop && GetForegroundWindow() == hwnd) {
+        bool hideForLens = (app.ui.lensActive && app.ui.lensInsideClient &&
+                            app.viewMode == AppViewMode::ImageView &&
+                            !app.ui.inMenuLoop && GetForegroundWindow() == hwnd);
+        bool hideForFs = (app.ui.fullscreen && app.ui.cursorHidden && !app.ui.inMenuLoop && GetForegroundWindow() == hwnd);
+        if (hideForLens || hideForFs) {
             SetCursor(nullptr);
         } else {
             SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
@@ -1008,6 +1116,12 @@ LRESULT HandleLButtonUp(ViewerApp& app) {
 LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
     int mx = GET_X_LPARAM(lp);
     int my = GET_Y_LPARAM(lp);
+    app.ui.lensCursorX = (float)mx;
+    app.ui.lensCursorY = (float)my;
+    app.ui.lensInsideClient = true;
+    if (app.ui.lensActive && app.viewMode == AppViewMode::ImageView) {
+        app.dirty = true;
+    }
     POINT screenPt{};
     bool gotScreen = (GetCursorPos(&screenPt) != 0);
     if (gotScreen) {
@@ -1226,7 +1340,35 @@ LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp) {
     return 0;
 }
 
-LRESULT HandleXButtonUp(ViewerApp& app, HWND hwnd, LPARAM lp) {
+LRESULT HandleMButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
+    if (app.viewMode != AppViewMode::ImageView) return 0;
+    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (mm::MatchesKeybind(app.cfg.kbZoomLens, VK_MBUTTON, ctrl, shift, alt)) {
+        app.ui.lensCursorX = (float)GET_X_LPARAM(lp);
+        app.ui.lensCursorY = (float)GET_Y_LPARAM(lp);
+        app.ui.lensInsideClient = true;
+        app.ToggleZoomLens();
+        if (app.hwnd && app.ui.lensActive) {
+            SendMessageW(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+        }
+    }
+    return 0;
+}
+
+LRESULT HandleXButtonUp(ViewerApp& app, HWND hwnd, WPARAM wp, LPARAM lp) {
+    uint32_t xvk = (GET_XBUTTON_WPARAM(wp) == XBUTTON2) ? VK_XBUTTON2 : VK_XBUTTON1;
+    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    if (app.viewMode == AppViewMode::ImageView && mm::MatchesKeybind(app.cfg.kbZoomLens, xvk, ctrl, shift, alt)) {
+        app.ui.lensCursorX = (float)GET_X_LPARAM(lp);
+        app.ui.lensCursorY = (float)GET_Y_LPARAM(lp);
+        app.ui.lensInsideClient = true;
+        app.ToggleZoomLens();
+        return TRUE;
+    }
     POINT sp = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     ClientToScreen(hwnd, &sp);
     app.ShowContextMenu(sp);
@@ -1263,6 +1405,14 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0) {
+        if (app.ui.lensActive) {
+            app.cfg.lensZoom = std::clamp(app.cfg.lensZoom * (float)std::pow(1.12, notches), 1.2f, 8.0f);
+            wchar_t lbuf[64]{};
+            std::swprintf(lbuf, 64, L"Lens zoom: %.1fx", app.cfg.lensZoom);
+            app.FlashOsd(lbuf, 0.8);
+            app.dirty = true;
+            return 0;
+        }
         app.CancelAllScrolls();
         double vw = (double)std::max(1, app.renderer.ViewportW());
         double vh = (double)std::max(1, app.renderer.ViewportH());
@@ -1361,9 +1511,11 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     if (mm::MatchesKeybind(c.kbDrillUp, vk, ctrlDown, shiftDown, altDown)) { app.HandleBackspace(); return 0; }
     if (mm::MatchesKeybind(c.kbToggleThumbs, vk, ctrlDown, shiftDown, altDown)) { app.HandleF5(); return 0; }
     if (mm::MatchesKeybind(c.kbToggleFavorite, vk, ctrlDown, shiftDown, altDown)) { app.ToggleFavoriteCurrent(); return 0; }
+    if (mm::MatchesKeybind(c.kbFavoritesView, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_FAVORITES_VIEW); return 0; }
     if (mm::MatchesKeybind(c.kbFullscreen, vk, ctrlDown, shiftDown, altDown) || wp == VK_F11) { app.ToggleFullscreen(); return 0; }
     if (wp == VK_ESCAPE) {
-        if (app.search.barOpen) app.CloseSearchBar(true);
+        if (app.ui.lensActive) app.SetLensActive(false);
+        else if (app.search.barOpen) app.CloseSearchBar(true);
         else if (app.ui.fullscreen) app.ToggleFullscreen();
         else if (app.viewMode == AppViewMode::ArchiveThumbs) {
             app.ReturnToImageView(app.thumb.selected >= 0 ? app.thumb.selected : std::max(0, app.thumb.lastVisited));
@@ -1507,6 +1659,7 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     if (mm::MatchesKeybind(c.kbScaleFitWin, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_FITWIN); return 0; }
     if (mm::MatchesKeybind(c.kbRotateCW, vk, ctrlDown, shiftDown, altDown)) { app.RotateCurrentPage(1); return 0; }
     if (mm::MatchesKeybind(c.kbRotateCCW, vk, ctrlDown, shiftDown, altDown)) { app.RotateCurrentPage(-1); return 0; }
+    if (mm::MatchesKeybind(c.kbZoomLens, vk, ctrlDown, shiftDown, altDown)) { app.ToggleZoomLens(); return 0; }
     return 0;
 }
 

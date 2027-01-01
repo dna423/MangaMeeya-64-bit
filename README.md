@@ -15,7 +15,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 - **True 64-bit Memory & High-Res Support:** Handles massive scans and tall vertical strips without 32-bit out-of-memory crashes.
 - **Full Unicode, Long-Path & Japanese Path Support:** Opens `〜` (wave dash), CJK, emoji, and `>260`-character paths natively via both `<longPathAware>` manifest and automatic `\\?\` / `\\?\UNC\` Win32 path prefixing (`ToWin32LongPath`) — working even on default Windows 10/11 installs where `LongPathsEnabled` is `0` — across loose folders and `.zip`/`.7z`/`.rar`/`.cbz`/`.cbr`/`.epub` archives with no `Unicode.spi` or wrapper hacks.
 - **Nested Archive Navigation (`kpidOffset` Zero-Copy):** Opens archives containing inner chapter archives (e.g. a cover image + `1.zip`–`11.zip`) without flattening startup times or spilling temp files to disk. `Store`-method inner ZIPs stream directly via `kpidOffset` (`RangeInStream`, zero inner RAM buffer); compressed/solid inner archives fall back automatically to an in-memory stream (`MemInStream`). Loose cover → `Right` enters `1.zip`, `Shift+Right` skips nested chapters straight to the next outer archive, `Left` from `1.zip` returns to the cover, and `Backspace` opens the outer archive's chapter/cover grid.
-- **Cross-Drive Favorites (`View → Favorites`, `X`):** Combine favorited folders and archives from any drive into one unified thumbnail view (`[Favorites]` in `config.ini`). Press `X` (rebindable) or right-click any folder/archive in Thumbnail View to add or remove it. `Backspace` / `RMB + Down` returns straight to Favorites from favorited folders, archives, and loose images opened from Favorites search. Automatically remembers Favorites across restarts (`startInFavorites` in `config.ini`) when closing on Favorites or inside any favorited path, clearing only when opening something outside Favorites (launching with a specific path still opens that target directly).
+- **Cross-Drive Favorites (`View → Favorites`, `/`, `X`):** Combine favorited folders and archives from any drive into one unified thumbnail view (`[Favorites]` in `config.ini`). Press `X` (rebindable) or right-click any folder/archive in Thumbnail View to mark/unmark it, and press `/` (rebindable) to jump into Favorites from anywhere. Pressing `Backspace` inside Favorites steps out to the highlighted favorite's real parent folder on disk (breaking the loop into normal browsing), and pressing `/` or unchecking **View Favorites** exits unlocked to the parent folder of your last viewed image/archive (or back to the folder you came from). Automatically remembers Favorites across restarts (`startInFavorites` in `config.ini`) when closing on Favorites or inside any favorited path, clearing when exiting or opening something outside Favorites.
 - **Persistent SQLite Favorites Index (`thumbs.db`):** Recursively indexes all favorited folders — **including loose image files** (e.g. large wallpaper directories) — inside the existing `SQLite WAL` `thumbs.db` with zero external daemons or background RAM when closed. Warm loads cached entries and normalized MS-IME Kanji readings off the UI thread when opening Favorites so keystroke 1 in `Ctrl+F` shows full match counts immediately, then silently reconciles disk additions/edits/deletions in the background (skipping offline/unmounted drives so cached rows are never wiped).
 - **Everything-Style Thumbnail Search (`Ctrl+F`):** Slim inline dark search bar in Thumbnail View with native Win32 IME input, live match count, `[×]` clear button, and a `Subfolders: ON/OFF` recursive crawl toggle (ON by default, cached in memory until `F5` or leaving the folder).
   - **Tokenized, symbol-agnostic matching:** Order-independent AND matching (`author space opera` matches `[author291-san]how to be dominant in a opera set space!].zip`), fullwidth ASCII/space folding, Japanese NFD/halfwidth dakuten folding, and alphanumeric fallback ignoring `♪`, `♥`, brackets, underscores, and dashes (`spaceopera` matches `space♪opera`).
@@ -36,8 +36,9 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 - **Two-Tier LRU Cache & Smart Eviction:** Tier-1 decoded `BGRA8` RAM cache + Tier-2 compressed bytes cache, single-pass batching for solid `.7z`/`.rar` archives, sibling edge preloading for seamless `Shift+Left` / `Shift+Right` archive hopping, folder-scoped eviction with a 15-container cap (keeping head/tail warm on older containers), flat off-screen thumbnail preload eviction (both Tier-1 and Tier-2), and `SQLite WAL` thumbnail store.
 - **Smooth Damped Scrolling, Custom Scrollbars & Scrub Bar:** Velocity-continuous damped scrolling with bounded inertial release coast, rate-matched arrow-key repeat pacing (zero 144 Hz sawtooth), MangaMeeya-style **Fit Width** (no-margin cover) + **Viewing Position** presets + wide-only vertical-to-horizontal panning, independent thumbnail scroll speed, custom dark Direct2D scrollbar (always visible in Thumbnail View; `View → Sidebar`: `None` / `Auto-Hide` / `Show` in Image View), and an auto-hiding scrub/jump bar dockable to Bottom, Left, or Right (drag-to-scrub pages or `%` progress in Webtoon mode).
 - **Non-Destructive Rotate (`R` / `Shift+R`) with Persistent Memory:** Zero-copy GPU UV rotation (`0° / 90° / 180° / 270° CW/CCW`, non-Webtoon) saved separately in `rotations.txt` by content **SHA-256** — survives clearing `thumbs.db`, renaming archives, or moving drives.
-- **Lazy XInput Gamepad Support:** Dynamically loads `xinput1_4.dll` (`xinput9_1_0.dll` fallback, zero static import) for Xbox / Steam Deck / XInput controllers. Scans empty slots only every `1.5 s` and uses `0%` CPU when disconnected or unfocused. Diagonals are locked off by default (first direction/axis wins; toggleable via **Allow diagonal inputs**), with separate stick/D-Pad sensitivity & acceleration plus remappable buttons.
-- **Tabbed Settings, Editable Keybinds & Controller Tab:** Native Windows 10/11 Common Controls v6 styling with seamless tab surfaces, organized into **General**, **Smooth Scroll** (with nested **Normal | Webtoon | Thumbnails** tabs, unit-aware Literal Pixels limits up to 10,000 px, and session-remembered tab/profile), **Webtoon**, **Memory**, **Keybinds** (26 shortcuts including rebindable `Shift+R` and `Ctrl+F` with press-a-key capture), and **Controller** tabs. Atomic PID-qualified writes protect `config.ini` and `rotations.txt` against truncation on abrupt exit.
+- **Full-Resolution Zoom Lens (`Middle Click`):** Toggle a circular magnifying loupe (royal-blue ring) that replaces the cursor while active inside Image View. Samples directly from the full-resolution decoded frame (including rotated pages, two-page spreads, Webtoon strips, and live animations) with `Ctrl + Mouse Wheel` live magnification (`1.2x–8.0x`). Diameter (`80–600 px`), default zoom, and keybind (`MButton`, side buttons, or any key) are configurable in **Settings**.
+- **Lazy XInput Gamepad Support:** Dynamically loads `xinput1_4.dll` (`xinput9_1_0.dll` fallback, zero static import) for Xbox / Steam Deck / XInput controllers. Scans empty slots only every `1.5 s` and uses `0%` CPU when disconnected or unfocused. Diagonals are locked off by default (first direction/axis wins; toggleable via **Allow diagonal inputs**), with separate stick/D-Pad sensitivity & acceleration plus 16 remappable actions (incl. `Mark Favorite`, `Favorites View`, `Zoom Lens (toggle)`, and `Cycle Scale Mode`). Rebinding `RB`/`LB`/`RT`/`LT` overrides their Thumbnail View defaults cleanly, and toggle actions fire once per press without hold-repeat spam.
+- **Tabbed Settings, Editable Keybinds & Controller Tab:** Native Windows 10/11 Common Controls v6 styling with seamless tab surfaces, organized into **General** (incl. Zoom Lens size/zoom), **Smooth Scroll** (with nested **Normal | Webtoon | Thumbnails** tabs, unit-aware Literal Pixels limits up to 10,000 px, and session-remembered tab/profile), **Webtoon**, **Memory**, **Keybinds** (28 shortcuts in a `2 × 14` grid including rebindable `/`, `Shift+R`, `Ctrl+F`, and `MButton`/`XButton` mouse capture), and **Controller** tabs. Atomic PID-qualified writes protect `config.ini` and `rotations.txt` against truncation on abrupt exit.
 - **Fast Cold Launch (~230–260 ms to First Image):** Parallel Page 0 preload + split `D3D11CreateDevice` / `AttachWindow` init, lazy SQLite open on `ImageView` launches, and one-shot `Present(0, 0)` on Frame 1. Includes a permanent `--profile-startup` flag for benchmarking.
 - **Clean Windows Integration:**
   - Right-click Explorer context menu for **archives & folders** (`File → Register Explorer Context Menu`); opening, dragging, or pressing `Enter` on a folder always enters Thumbnail View directly.
@@ -51,7 +52,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 
 ## Download & Quick Start
 
-Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.4`)**](../../releases):
+Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.5`)**](../../releases):
 
 1. Extract `MangaMeeyaX64.zip` anywhere.
 2. Run `MangaMeeyaX64.exe`.
@@ -69,8 +70,9 @@ Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.4`)**](..
 | Prev / Next Archive (in viewer; skips nested zips from outer cover) | `Shift + Left` / `Shift + Right` |
 | Prev / Next Sibling Folder (in folder thumbs) | `Shift + Left` / `Shift + Right` |
 | Search Thumbnails (Romaji/Kana + optional JP IME Kanji; persistent Favorites index incl. loose images) | `Ctrl + F` (in Thumbnail View; `Esc` clears & closes) |
-| Add / Remove Favorite | `X` (or right-click folder/archive in Thumbnail View) |
-| View Favorites | `View → Favorites` |
+| Mark / Unmark Favorite | `X` (or right-click folder/archive in Thumbnail View) |
+| Favorites View / Exit to Parent | `/` (or `View → Favorites`; `Backspace` inside Favorites exits to the highlighted favorite's parent folder) |
+| Zoom Lens (toggle & live zoom) | `Middle Click` (rebindable; `Ctrl + Mouse Wheel` adjusts `1.2x–8.0x` while active, `Esc` dismisses) |
 | Scroll Page / Strip (pans wide-only spreads horizontally) | `Up` / `Down`, `Mouse Wheel` |
 | Zoom | `Ctrl + Mouse Wheel` (cursor-anchored; fast bilinear preview while zooming) |
 | Folder / Outer Archive Thumbnails / Favorites (drill up) | `Backspace` (or right-drag Down from Archive/Folder Thumbs) |
@@ -88,7 +90,7 @@ Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.4`)**](..
 
 ### Gamepad Controls (XInput / Xbox / Steam Deck)
 
-All button mappings and stick/D-Pad speeds are customizable under **Options → Settings → Controller**. Diagonal inputs are disabled by default (first direction/axis wins so thumb roll does not flip pages; toggleable via **Allow diagonal inputs**). In Thumbnail View, the D-Pad always moves selection like arrow keys, `A` opens, `B` goes back, and `LT`/`RT` hop folders. *(On Steam Deck, use the right trackpad as mouse for menus.)*
+All button mappings and stick/D-Pad speeds are customizable under **Options → Settings → Controller** (including `Mark Favorite`, `Favorites View`, `Zoom Lens (toggle)`, and `Cycle Scale Mode`). Diagonal inputs are disabled by default (first direction/axis wins so thumb roll does not flip pages; toggleable via **Allow diagonal inputs**). In Thumbnail View, the D-Pad always moves selection like arrow keys, `A` opens, `B` goes back, and `RB`/`LB`/`LT`/`RT` respect rebinds cleanly. *(On Steam Deck, use the right trackpad as mouse for menus.)*
 
 | Action (Image View Default) | Input |
 | --- | --- |
@@ -105,7 +107,7 @@ All button mappings and stick/D-Pad speeds are customizable under **Options → 
 
 ## Building from Source
 
-Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.40.0` (matching the `v1.4` release train). All third-party libraries are linked statically except `7z.dll`:
+Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.50.0` (matching the `v1.5` release train). All third-party libraries are linked statically except `7z.dll`:
 
 | Dependency | Directory | Pinned Version |
 | --- | --- | --- |
@@ -128,7 +130,8 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-- `scripts/setup_deps.ps1` downloads the pinned releases above into `third_party/`, builds `build_deps/libjpeg-turbo/libjpeg.a` (static with NASM SIMD) and `build_deps/dav1d/src/libdav1d.a` (static via Meson + Ninja), and skips existing deps unless `-Force` is passed.
+- `scripts/setup_deps.ps1` downloads the pinned releases above into `third_party/`, verifies each archive against its pinned **SHA-256** hash before extraction, builds `build_deps/libjpeg-turbo/libjpeg.a` (static with NASM SIMD) and `build_deps/dav1d/src/libdav1d.a` (static via Meson + Ninja), and skips existing deps unless `-Force` is passed.
+- Automated tests live under `tests/` (`phase1_tests`–`phase4_tests`, runnable via `ctest --test-dir build --output-on-failure`).
 - Runtime note: `7z.dll` (x64) is loaded dynamically from the executable directory or `C:\Program Files\7-Zip\7z.dll`.
 - Note: `shaders/lanczos3_dxbc.h` is precompiled from `shaders/lanczos3.hlsl` via `fxc.exe /O3 /Ges`.
 

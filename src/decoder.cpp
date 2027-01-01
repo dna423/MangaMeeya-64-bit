@@ -199,7 +199,18 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
     jerr.pub.error_exit = JpegErrorExit;
     jerr.pub.output_message = JpegOutputMessageSilent;
 
+    // Declare all C++ RAII locals and lcms2 handles before setjmp so longjmp never bypasses destructors or leaks.
+    std::map<uint8_t, std::vector<uint8_t>> iccChunks;
+    std::vector<uint8_t> iccBytes;
+    DecodedFrame frame;
+    std::vector<uint8_t> cmykRow;
+    cmsHTRANSFORM xf = nullptr;
+
     if (setjmp(jerr.jmp)) {
+        if (xf) {
+            cmsDeleteTransform(xf);
+            xf = nullptr;
+        }
         errOut = jerr.msg[0] ? jerr.msg : "libjpeg decode error";
         jpeg_destroy_decompress(&cinfo);
         return false;
@@ -235,7 +246,6 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
 
     // Parse EXIF orientation + assemble multi-chunk APP2 ICC profile.
     int exifOri = 1;
-    std::map<uint8_t, std::vector<uint8_t>> iccChunks;
     uint8_t iccTotalChunks = 0;
     for (jpeg_saved_marker_ptr m = cinfo.marker_list; m; m = m->next) {
         if (m->marker == JPEG_APP0 + 1 && m->data_length > 6 &&
@@ -251,7 +261,6 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
             }
         }
     }
-    std::vector<uint8_t> iccBytes;
     if (iccTotalChunks > 0 && iccChunks.size() == iccTotalChunks) {
         for (uint8_t i = 1; i <= iccTotalChunks; i++) {
             iccBytes.insert(iccBytes.end(), iccChunks[i].begin(), iccChunks[i].end());
@@ -267,7 +276,6 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
 
     jpeg_start_decompress(&cinfo);
 
-    DecodedFrame frame;
     frame.width = (int)cinfo.output_width;
     frame.height = (int)cinfo.output_height;
     frame.stride = frame.width * 4;
@@ -281,7 +289,6 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
     } else {
         // CMYK / YCCK path: decode raw CMYK scanlines and convert -> BGRA8 via lcms2 or Adobe formula.
         bool adobeInverted = (cinfo.saw_Adobe_marker != 0);
-        cmsHTRANSFORM xf = nullptr;
         if (opts.applyIccToSrgb && !iccBytes.empty()) {
             cmsHPROFILE src = cmsOpenProfileFromMem(iccBytes.data(), (cmsUInt32Number)iccBytes.size());
             if (src && cmsGetColorSpace(src) == cmsSigCmykData) {
@@ -296,7 +303,7 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
             if (src) cmsCloseProfile(src);
         }
 
-        std::vector<uint8_t> cmykRow((size_t)frame.width * 4);
+        cmykRow.resize((size_t)frame.width * 4);
         while (cinfo.output_scanline < cinfo.output_height) {
             int y = (int)cinfo.output_scanline;
             JSAMPROW rowPtr = cmykRow.data();
@@ -329,7 +336,10 @@ bool DecodeJpeg(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
                 }
             }
         }
-        if (xf) cmsDeleteTransform(xf);
+        if (xf) {
+            cmsDeleteTransform(xf);
+            xf = nullptr;
+        }
     }
 
     jpeg_finish_decompress(&cinfo);

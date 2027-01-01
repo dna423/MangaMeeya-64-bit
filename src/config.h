@@ -33,6 +33,10 @@ enum class PadAction : int {
     ToggleWebtoon = 9,
     ToggleFullscreen = 10,
     RotateCW = 11,
+    MarkFavorite = 12,
+    FavoritesView = 13,
+    ToggleZoomLens = 14,
+    CycleScaleMode = 15,
 };
 
 // 1. Application Configuration (defaults mirror MangaMeeya.ini + v2.1 Webtoon/Scroll profile)
@@ -56,6 +60,8 @@ struct AppConfig {
     int twoPageRtl = 1;                   // 1 = Manga RTL (right=first, left=second), 0 = LTR
     int twoPageCoverSingle = 1;           // 1 = Display page 0 (cover) alone before pairing 1-2, 3-4
     int twoPageGapPx = 4;                 // Horizontal gap between spread pages
+    int lensSizePx = 240;                 // Zoom lens diameter at 100% DPI (80..600)
+    float lensZoom = 2.0f;                // Zoom lens magnification (1.2..8.0, Ctrl+Scroll adjusts live)
 
     // Window Placement Persistence
     int winX = -32000;                    // -32000 = CW_USEDEFAULT
@@ -180,7 +186,9 @@ struct AppConfig {
     uint32_t kbRotateCW       = MakeKeybind('R');             // R (non-webtoon only)
     uint32_t kbRotateCCW      = MakeKeybind('R', false, true);// Shift+R (non-webtoon only)
     uint32_t kbToggleFavorite = MakeKeybind('X');             // X (add/remove favorite folder or archive)
+    uint32_t kbFavoritesView  = MakeKeybind(0xBF);            // / (VK_OEM_2; swap to/from Favorites view)
     uint32_t kbSearch         = MakeKeybind('F', true);       // Ctrl+F (thumbnail search)
+    uint32_t kbZoomLens       = MakeKeybind(0x04);            // Middle click (VK_MBUTTON; rebindable)
 };
 
 // 2. Keybind Helpers

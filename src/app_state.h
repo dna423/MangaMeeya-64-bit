@@ -185,6 +185,11 @@ public:
         bool favoritesView = false; // True when FolderThumbs displays the cross-drive Favorites collection
         bool enteredFromFavorites = false;
         std::wstring favoriteReturnRootNorm;
+        bool favReturnValid = false;
+        AppViewMode favReturnMode = AppViewMode::ImageView;
+        bool favReturnContainer = false;
+        std::wstring favReturnFolder;
+        std::wstring favReturnImagePath;
         std::vector<mm::ThumbItem> items;
         std::vector<mm::ThumbCellInput> cells;
         mm::ThumbGridLayout layout;
@@ -315,6 +320,10 @@ public:
         int pendingResizeW = 0;
         int pendingResizeH = 0;
         bool inSizeMove = false;
+        bool lensActive = false;
+        bool lensInsideClient = false;
+        float lensCursorX = 0.0f;
+        float lensCursorY = 0.0f;
     };
 
     // Hybrid MangaDex/MangaMeeya scrub bar, scrollbar reveal & OSD flash banners
@@ -441,6 +450,7 @@ public:
     void EnterFolderThumbs(const std::wstring& folderPath, const std::wstring& selectChildPath);
     void EnterContainerThumbs(const std::wstring& outerArchivePath, const std::wstring& selectChildPath);
     void EnterFavoritesThumbs(const std::wstring& selectPath = L"");
+    bool ExitFavoritesToParent();
     void EnterArchiveThumbs();
     void ReturnToImageView(int pageIdx);
     void OpenSelectedThumbItem();
@@ -512,6 +522,8 @@ public:
 
     // 3f. Menus, Window State, Cursor Auto-Hide & Gamepad (src/app_input.cpp)
     void SetCursorHidden(bool hide);
+    void SetLensActive(bool active);
+    void ToggleZoomLens();
     void ResetCursorIdleTimer();
     void UpdateCursorAutoHide(double now);
     void ToggleFullscreen();

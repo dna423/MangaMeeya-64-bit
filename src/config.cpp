@@ -87,6 +87,8 @@ void ClampConfig(AppConfig& c) {
     c.twoPageRtl = std::clamp(c.twoPageRtl, 0, 1);
     c.twoPageCoverSingle = std::clamp(c.twoPageCoverSingle, 0, 1);
     c.twoPageGapPx = std::clamp(c.twoPageGapPx, 0, 64);
+    c.lensSizePx = std::clamp(c.lensSizePx, 80, 600);
+    c.lensZoom = std::clamp(c.lensZoom, 1.2f, 8.0f);
     c.winW = std::clamp(c.winW, 320, 16384);
     c.winH = std::clamp(c.winH, 240, 16384);
     c.winMaximized = std::clamp(c.winMaximized, 0, 1);
@@ -124,7 +126,7 @@ void ClampConfig(AppConfig& c) {
     c.padDpadScrollPct = std::clamp(c.padDpadScrollPct, 1, 200);
     c.padDpadAccel = std::clamp(c.padDpadAccel, 100.0, 100000.0);
     c.padDpadMaxSpeed = std::clamp(c.padDpadMaxSpeed, 0.0, 100000.0);
-    auto clampAct = [](int& a) { a = std::clamp(a, 0, (int)PadAction::RotateCW); };
+    auto clampAct = [](int& a) { a = std::clamp(a, 0, (int)PadAction::CycleScaleMode); };
     clampAct(c.padBtnA); clampAct(c.padBtnB); clampAct(c.padBtnX); clampAct(c.padBtnY);
     clampAct(c.padBtnLB); clampAct(c.padBtnRB); clampAct(c.padBtnLT); clampAct(c.padBtnRT);
     clampAct(c.padBtnStart); clampAct(c.padBtnBack);
@@ -155,6 +157,9 @@ struct KeyNameEntry {
 };
 
 constexpr KeyNameEntry kKeyNames[] = {
+    { VK_MBUTTON, "MButton" },
+    { VK_XBUTTON1, "XButton1" },
+    { VK_XBUTTON2, "XButton2" },
     { VK_BACK, "Back" },
     { VK_TAB, "Tab" },
     { VK_RETURN, "Enter" },
@@ -217,6 +222,7 @@ uint32_t ParseSingleKeyName(const std::string& tok) {
     if (low == "pageup") return VK_PRIOR;
     if (low == "pagedown") return VK_NEXT;
     if (low == "return") return VK_RETURN;
+    if (low == "middleclick" || low == "mbtn" || low == "midclick") return VK_MBUTTON;
     return 0;
 }
 
@@ -317,7 +323,9 @@ void ResetDefaultKeybinds(AppConfig& cfg) {
     cfg.kbRotateCW       = def.kbRotateCW;
     cfg.kbRotateCCW      = def.kbRotateCCW;
     cfg.kbToggleFavorite = def.kbToggleFavorite;
+    cfg.kbFavoritesView  = def.kbFavoritesView;
     cfg.kbSearch         = def.kbSearch;
+    cfg.kbZoomLens       = def.kbZoomLens;
 }
 
 void ResetDefaultControllerBindings(AppConfig& cfg) {
@@ -393,6 +401,8 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "twoPageRtl" && ParseInt(val, iv)) cfg.twoPageRtl = iv;
             else if (key == "twoPageCoverSingle" && ParseInt(val, iv)) cfg.twoPageCoverSingle = iv;
             else if (key == "twoPageGapPx" && ParseInt(val, iv)) cfg.twoPageGapPx = iv;
+            else if (key == "lensSizePx" && ParseInt(val, iv)) cfg.lensSizePx = iv;
+            else if (key == "lensZoom" && ParseDouble(val, dv)) cfg.lensZoom = (float)dv;
         } else if (section == "Window") {
             if (key == "winX" && ParseInt(val, iv)) cfg.winX = iv;
             else if (key == "winY" && ParseInt(val, iv)) cfg.winY = iv;
@@ -481,7 +491,9 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "rotateCW") cfg.kbRotateCW = kb;
             else if (key == "rotateCCW") cfg.kbRotateCCW = kb;
             else if (key == "toggleFavorite") cfg.kbToggleFavorite = kb;
+            else if (key == "favoritesView") cfg.kbFavoritesView = kb;
             else if (key == "search") cfg.kbSearch = kb;
+            else if (key == "zoomLens") cfg.kbZoomLens = kb;
         } else if (section == "Favorites") {
             if (key.rfind("item", 0) == 0 && !val.empty()) {
                 std::wstring wp = Utf8ToWide(val);
@@ -540,6 +552,8 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "twoPageRtl=%d\r\n"
         "twoPageCoverSingle=%d\r\n"
         "twoPageGapPx=%d\r\n"
+        "lensSizePx=%d\r\n"
+        "lensZoom=%.2f\r\n"
         "\r\n[Window]\r\n"
         "winX=%d\r\n"
         "winY=%d\r\n"
@@ -627,7 +641,9 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "rotateCW=%s\r\n"
         "rotateCCW=%s\r\n"
         "toggleFavorite=%s\r\n"
+        "favoritesView=%s\r\n"
         "search=%s\r\n"
+        "zoomLens=%s\r\n"
         "\r\n[Controller]\r\n"
         "stickMaxSpeed=%.1f\r\n"
         "stickAccel=%.1f\r\n"
@@ -657,6 +673,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
             c.scaleMode, c.origin, c.viewingPosition, c.centering, c.autoRead, c.continuousBrowsing,
             c.linearLightLanczos, c.antiRinging, c.bgColorRgb & 0xFFFFFFu, c.startFullscreen,
             c.showOsd, c.osdFontSize, c.scrubBarEdge, c.imageSidebarMode, c.twoPageMode, c.twoPageRtl, c.twoPageCoverSingle, c.twoPageGapPx,
+            c.lensSizePx, c.lensZoom,
             c.winX, c.winY, c.winW, c.winH, c.winMaximized, c.allowMultiInstance,
             c.smoothScroll, c.smoothScrollSpeed, c.smoothScrollAccel, c.maxSpeedPxPerSec,
             c.scrollUnit, c.keyBoardHScrollSpeed, c.keyBoardVScrollSpeed,
@@ -698,7 +715,9 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
             FormatKeybind(c.kbRotateCW).c_str(),
             FormatKeybind(c.kbRotateCCW).c_str(),
             FormatKeybind(c.kbToggleFavorite).c_str(),
+            FormatKeybind(c.kbFavoritesView).c_str(),
             FormatKeybind(c.kbSearch).c_str(),
+            FormatKeybind(c.kbZoomLens).c_str(),
             c.padStickMaxSpeed, c.padStickAccel, c.padStickDeadzone, c.padStickXMode,
             c.padAllowDiagonals,
             c.padDpadScrollPct, c.padDpadAccel, c.padDpadMaxSpeed,

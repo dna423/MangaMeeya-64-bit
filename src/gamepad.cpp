@@ -263,8 +263,8 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
     ev.dpadDown  = fireRepeat(2, (effB & kBtnDpadDown) != 0, &rD);
     ev.dpadUp    = fireRepeat(3, (effB & kBtnDpadUp) != 0, &rU);
     ev.dpadRepeatMask = (uint8_t)((rR ? 1 : 0) | (rL ? 2 : 0) | (rD ? 4 : 0) | (rU ? 8 : 0));
-    ev.btnRB     = fireRepeat(4, (b & kBtnRB) != 0);
-    ev.btnLB     = fireRepeat(5, (b & kBtnLB) != 0);
+    ev.btnRB     = fireRepeat(4, (b & kBtnRB) != 0, &ev.btnRBRepeat);
+    ev.btnLB     = fireRepeat(5, (b & kBtnLB) != 0, &ev.btnLBRepeat);
 
     ev.btnA     = (pressed & kBtnA) != 0;
     ev.btnB     = (pressed & kBtnB) != 0;

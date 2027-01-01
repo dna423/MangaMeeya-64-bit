@@ -508,6 +508,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     CloseSearchBar(false);
     CancelRecursiveSearchCrawl();
     thumb.containerView = false;
+    thumb.favoritesView = false;
 
     CancelAllScrolls();
     thumbPool.CancelAll();

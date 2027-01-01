@@ -32,16 +32,16 @@ $ExtractTmpDir = Join-Path $BuildDepsDir '_extract_tmp'
 
 # Exact pinned official releases (stb has no release tags, so it is pinned to an immutable commit SHA containing v2.34).
 $Dependencies = @(
-    @{ Name = 'zlib';          Version = '1.3.1';   Url = 'https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz';                                Type = 'tar.gz' },
-    @{ Name = 'libpng';        Version = '1.6.59';  Url = 'https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz';                           Type = 'tar.gz' },
-    @{ Name = 'libjpeg-turbo'; Version = '3.2.2';   Url = 'https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/3.2.2.tar.gz';                 Type = 'tar.gz' },
-    @{ Name = 'libwebp';       Version = '1.6.0';   Url = 'https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz';                        Type = 'tar.gz' },
-    @{ Name = 'lcms2';         Version = '2.20';    Url = 'https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.20.tar.gz';                           Type = 'tar.gz' },
-    @{ Name = 'libavif';       Version = '1.2.1';   Url = 'https://github.com/AOMediaCodec/libavif/archive/refs/tags/v1.2.1.tar.gz';                       Type = 'tar.gz' },
-    @{ Name = 'dav1d';         Version = '1.5.1';   Url = 'https://github.com/videolan/dav1d/archive/refs/tags/1.5.1.tar.gz';                              Type = 'tar.gz' },
-    @{ Name = 'stb';           Version = 'v2.34 (21866938dc82)'; Url = 'https://github.com/nothings/stb/archive/21866938dc8288aec83f31bb02e655a0d3847cd7.tar.gz'; Type = 'tar.gz' },
-    @{ Name = 'sqlite';        Version = '3.55.0';  Url = 'https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip';                                   Type = 'zip'    },
-    @{ Name = '7zip';          Version = '26.06';   Url = 'https://github.com/ip7z/7zip/archive/refs/tags/26.06.tar.gz';                                   Type = 'tar.gz' }
+    @{ Name = 'zlib';          Version = '1.3.1';   Url = 'https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz';                                                  Type = 'tar.gz'; Sha256 = '17E88863F3600672AB49182F217281B6FC4D3C762BDE361935E436A95214D05C' },
+    @{ Name = 'libpng';        Version = '1.6.59';  Url = 'https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz';                                             Type = 'tar.gz'; Sha256 = '2540302A1844AD2B2B501977ABECFA850F265F97B78F065A712AB4074A89F5B5' },
+    @{ Name = 'libjpeg-turbo'; Version = '3.2.2';   Url = 'https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/3.2.2.tar.gz';                                   Type = 'tar.gz'; Sha256 = '4472C52069C5E42CEB073ECF56CFB88C832227C7E04A6D2B53FE32CD47C7E4D9' },
+    @{ Name = 'libwebp';       Version = '1.6.0';   Url = 'https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz';                                          Type = 'tar.gz'; Sha256 = '93A852C2B3EFAFEE3723EFD4636DE855B46F9FE1EFDDD607E1F42F60FC8F2136' },
+    @{ Name = 'lcms2';         Version = '2.20';    Url = 'https://github.com/mm2/Little-CMS/archive/refs/tags/lcms2.20.tar.gz';                                             Type = 'tar.gz'; Sha256 = '49908A4492FE7FC886517D636474BD953EBE698D38ECD3EE5862DFA308DD43AE' },
+    @{ Name = 'libavif';       Version = '1.2.1';   Url = 'https://github.com/AOMediaCodec/libavif/archive/refs/tags/v1.2.1.tar.gz';                                         Type = 'tar.gz'; Sha256 = '9C859C7C12CCB0F407511BFE303E6A7247F5F6738F54852662C6DF8048DADDF4' },
+    @{ Name = 'dav1d';         Version = '1.5.1';   Url = 'https://github.com/videolan/dav1d/archive/refs/tags/1.5.1.tar.gz';                                                Type = 'tar.gz'; Sha256 = 'FA635E2BDB25147B1384007C83E15DE44C589582BB3B9A53FC1579CB9D74B695' },
+    @{ Name = 'stb';           Version = 'v2.34 (21866938dc82)'; Url = 'https://github.com/nothings/stb/archive/21866938dc8288aec83f31bb02e655a0d3847cd7.tar.gz';            Type = 'tar.gz'; Sha256 = '53ACAE7521C3456309E5CA44A738819040E2C458B1A8E808D2950ABBEA5E146C' },
+    @{ Name = 'sqlite';        Version = '3.55.0';  Url = 'https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip';                                                     Type = 'zip';    Sha256 = 'C3408626159420E3096FF78825648787EB92E3E1250ECBAE1EA096CFEB1FD782' },
+    @{ Name = '7zip';          Version = '26.06';   Url = 'https://github.com/ip7z/7zip/archive/refs/tags/26.06.tar.gz';                                                     Type = 'tar.gz'; Sha256 = '63BBF0EDE83E4286EC8A2905ED732A12ACC36DD4771984D870B054240CE761FA' }
 )
 
 function Write-Step {
@@ -148,6 +148,13 @@ foreach ($dep in $Dependencies) {
     if (-not (Test-Path -LiteralPath $archivePath) -or (Get-Item -LiteralPath $archivePath).Length -eq 0) {
         throw "Downloaded archive for $($dep.Name) is missing or empty: $archivePath"
     }
+
+    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+    if ($actualHash -ne $dep.Sha256) {
+        Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 mismatch for $($dep.Name) ($($dep.Version)): expected $($dep.Sha256), got $actualHash"
+    }
+    Write-Step "  [HASH] $($dep.Name) SHA-256 verified ($($actualHash.Substring(0, 12))...)"
 
     if (Test-Path -LiteralPath $ExtractTmpDir) {
         Remove-Item -LiteralPath $ExtractTmpDir -Recurse -Force

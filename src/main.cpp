@@ -205,6 +205,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_MOUSELEAVE:
             app->ui.mouseLeaveTracked = false;
+            app->ui.lensInsideClient = false;
+            if (app->ui.lensActive) app->dirty = true;
             if (!app->overlay.scrubDragging && (app->overlay.scrubVisible || app->overlay.scrubHovering)) {
                 app->overlay.scrubVisible = false;
                 app->overlay.scrubHovering = false;
@@ -240,9 +242,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDBLCLK:
         case WM_RBUTTONDOWN:      return mm::app::HandleRButtonDown(*app, hwnd, lp);
         case WM_RBUTTONUP:        return mm::app::HandleRButtonUp(*app, lp);
-        case WM_XBUTTONUP:        return mm::app::HandleXButtonUp(*app, hwnd, lp);
+        case WM_MBUTTONDOWN:      return mm::app::HandleMButtonDown(*app, hwnd, lp);
+        case WM_XBUTTONUP:        return mm::app::HandleXButtonUp(*app, hwnd, wp, lp);
         case WM_MOUSEWHEEL:       return mm::app::HandleMouseWheel(*app, wp, lp);
-        case WM_ENTERMENULOOP:    app->ui.inMenuLoop = true; app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
+        case WM_ENTERMENULOOP:    app->ui.inMenuLoop = true; app->SetLensActive(false); app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
         case WM_EXITMENULOOP:     app->ui.inMenuLoop = false; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
         case WM_TIMER:
             if (wp == kAnimModalTimerId && app->anim.modalDepth > 0 &&

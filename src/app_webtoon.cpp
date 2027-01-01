@@ -1022,6 +1022,15 @@ void ViewerApp::RenderImageViewScene(
     bool allowHeldFrame,
     bool& outUsedHeldFrame)
 {
+    mm::ZoomLensState lens{};
+    lens.active = (ui.lensActive && ui.lensInsideClient &&
+                   viewMode == AppViewMode::ImageView && !ui.inMenuLoop && !doc.pages.empty());
+    lens.cursorX = ui.lensCursorX;
+    lens.cursorY = ui.lensCursorY;
+    lens.diameterPx = (float)cfg.lensSizePx;
+    lens.zoom = cfg.lensZoom;
+    renderer.SetZoomLensState(lens);
+
     outUsedHeldFrame = false;
     auto renderHeld = [&]() {
         outUsedHeldFrame = true;

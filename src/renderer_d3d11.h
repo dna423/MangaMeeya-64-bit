@@ -54,6 +54,14 @@ struct ScrubBarState {
     std::wstring tooltipText;
 };
 
+struct ZoomLensState {
+    bool active = false;
+    float cursorX = 0.0f;
+    float cursorY = 0.0f;
+    float diameterPx = 240.0f;   // 100% DPI diameter; renderer scales by dpiScale
+    float zoom = 2.0f;           // 1.2 .. 8.0 magnification
+};
+
 struct ScrubBarRects {
     float barX = 0, barY = 0, barW = 0, barH = 0;
     float trackX = 0, trackY = 0, trackW = 0, trackH = 0;
@@ -244,6 +252,7 @@ public:
     void SetDiagCaptureEnabled(bool enabled);
     bool GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& outCornerRgb) const;
     void SetScrubBarState(const ScrubBarState& state);
+    void SetZoomLensState(const ZoomLensState& state);
     void SetThumbScrollbarState(bool hovering, bool dragging);
     void SetThumbSearchBarState(const ThumbSearchBarState& state);
     void SetImageScrollbarState(bool visible, float totalH, double scrollY, bool hovering, bool dragging);

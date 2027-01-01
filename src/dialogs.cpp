@@ -120,6 +120,8 @@ enum SettingsCtrlId : int {
     IDC_S_SCRUB_EDGE = 3032,
     IDC_S_MULTI_INST = 3031,
     IDC_S_GAMEPAD = 3034,
+    IDC_S_LENSSIZE = 3045,
+    IDC_S_LENSZOOM = 3046,
 
     // Smooth Scroll
     IDC_S_SCROLL_TAB = 3044,
@@ -203,8 +205,10 @@ constexpr KeybindFieldDesc kKeybindFields[] = {
     { L"Recycle loose image", &AppConfig::kbDeleteFile },
     { L"Rotate 90\u00B0 CW",  &AppConfig::kbRotateCW },
     { L"Rotate 90\u00B0 CCW", &AppConfig::kbRotateCCW },
-    { L"Toggle favorite",     &AppConfig::kbToggleFavorite },
+    { L"Mark Favorite",       &AppConfig::kbToggleFavorite },
+    { L"Favorites view",      &AppConfig::kbFavoritesView },
     { L"Search thumbnails",   &AppConfig::kbSearch },
+    { L"Zoom lens (toggle)",  &AppConfig::kbZoomLens },
 };
 constexpr int kKeybindCount = (int)(sizeof(kKeybindFields) / sizeof(kKeybindFields[0]));
 
@@ -244,6 +248,10 @@ constexpr const wchar_t* kPadActionNames[] = {
     L"Toggle Webtoon",
     L"Toggle Fullscreen",
     L"Rotate 90\u00B0 CW",
+    L"Mark Favorite",
+    L"Favorites View",
+    L"Zoom Lens (toggle)",
+    L"Cycle Scale Mode",
 };
 constexpr int kPadActionCount = (int)(sizeof(kPadActionNames) / sizeof(kPadActionNames[0]));
 
@@ -434,6 +442,8 @@ void PopulateSettingsControls(HWND dlg, const AppConfig& c, int scrollProfile) {
     SetDoubleText(dlg, IDC_S_ANTIRING, c.antiRinging, L"%.2f");
     SendDlgItemMessageW(dlg, IDC_S_SCRUB_EDGE, CB_SETCURSEL, (WPARAM)std::clamp(c.scrubBarEdge, 0, 3), 0);
     CheckDlgButton(dlg, IDC_S_MULTI_INST, c.allowMultiInstance ? BST_CHECKED : BST_UNCHECKED);
+    SetIntText(dlg, IDC_S_LENSSIZE, c.lensSizePx);
+    SetDoubleText(dlg, IDC_S_LENSZOOM, c.lensZoom, L"%.2f");
     CheckDlgButton(dlg, IDC_S_GAMEPAD, c.gamepadEnabled ? BST_CHECKED : BST_UNCHECKED);
 
     LoadScrollProfileControls(dlg, c, scrollProfile);
@@ -483,6 +493,8 @@ void ReadSettingsControls(HWND dlg, AppConfig& c, int scrollProfile) {
     int se = (int)SendDlgItemMessageW(dlg, IDC_S_SCRUB_EDGE, CB_GETCURSEL, 0, 0);
     if (se >= 0) c.scrubBarEdge = std::clamp(se, 0, 3);
     c.allowMultiInstance = IsDlgButtonChecked(dlg, IDC_S_MULTI_INST) == BST_CHECKED ? 1 : 0;
+    c.lensSizePx = GetIntText(dlg, IDC_S_LENSSIZE, c.lensSizePx);
+    c.lensZoom = (float)GetDoubleText(dlg, IDC_S_LENSZOOM, c.lensZoom);
     c.gamepadEnabled = IsDlgButtonChecked(dlg, IDC_S_GAMEPAD) == BST_CHECKED ? 1 : 0;
 
     SaveScrollProfileControls(dlg, c, scrollProfile);
@@ -571,6 +583,18 @@ void RunSettingsModalLoop(HWND owner, HWND dlg, SettingsState& st) {
     UpdateWindow(dlg);
     MSG msg{};
     while (!st.done && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (st.capturingKeyIdx >= 0 && (msg.message == WM_MBUTTONDOWN || msg.message == WM_XBUTTONDOWN)) {
+            uint32_t vk = (msg.message == WM_MBUTTONDOWN)
+                ? VK_MBUTTON
+                : ((HIWORD(msg.wParam) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2);
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            st.working.*(kKeybindFields[st.capturingKeyIdx].member) = MakeKeybind(vk, ctrl, shift, alt);
+            st.capturingKeyIdx = -1;
+            RefreshKeybindButtons(dlg, st.working, -1);
+            continue;
+        }
         if (st.capturingKeyIdx >= 0 && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
             uint32_t vk = (uint32_t)msg.wParam;
             if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) {
@@ -917,8 +941,8 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     int py = pageRc.top + S(8);
     int pw = (pageRc.right - pageRc.left) - S(16);
 
-    // --- Tab 0: General (Viewport & Display + Multiple Instances) ---
-    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport && Display", BS_GROUPBOX, px, py, pw, S(396));
+    // --- Tab 0: General (Viewport & Display + Multiple Instances + Zoom Lens) ---
+    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport && Display", BS_GROUPBOX, px, py, pw, S(438));
     int gx = px + S(18), gy = py + S(30);
     AddTabCtrl(st, 0, font, L"STATIC", L"Scale mode:", 0, gx, gy, S(130), S(20));
     HWND cbScale = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + S(140), gy - S(4), S(210), S(120), IDC_S_SCALE);
@@ -983,6 +1007,14 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     AddTabCtrl(st, 0, font, L"BUTTON", L"Allow Multiple Instances", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, S(240), S(22), IDC_S_MULTI_INST);
     AddTabHelpBadge(st, 0, bold, gx + S(246), gy + S(1),
                     L"When unchecked, opening another file/archive reuses this window instead of spawning a second MangaMeeyaX64 process.");
+
+    gy += S(38);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Zoom lens (px / x):", 0, gx, gy, S(130), S(20));
+    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + S(140), gy - S(3), S(72), S(24), IDC_S_LENSSIZE);
+    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + S(220), gy - S(3), S(72), S(24), IDC_S_LENSZOOM);
+    AddTabHelpBadge(st, 0, bold, gx + S(300), gy,
+                    L"Diameter (80-600 px) and magnification (1.2-8.0x) for the Zoom Lens (default: Middle Click; rebindable in Keybinds). "
+                    L"Hold Ctrl+Scroll while the lens is active to adjust magnification live.");
 
     // --- Tab 1: Smooth Scroll (with inner Normal / Webtoon / Thumbnails profile tabs) ---
     HWND sTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_TABSTOP,
@@ -1119,17 +1151,17 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     AddTabHelpBadge(st, 3, bold, mx + S(291), my,
                     L"Graphics card memory holding crisp resized pictures so scrolling stays sharp and shimmer-free.");
 
-    // --- Tab 4: Keybinds (26 actions, 2 columns x 13 rows) ---
+    // --- Tab 4: Keybinds (28 actions, 2 columns x 14 rows) ---
     AddTabCtrl(st, 4, font, L"STATIC",
-               L"Click a key button and press your new shortcut (Esc cancels).\nMouse: L=next, R=prev, X1/X2=menu.",
+               L"Click a key button, press a key or middle/side mouse click (Esc cancels).\nMouse: L=next, R=prev, X1/X2=menu.",
                0, px + S(4), py + S(2), pw - S(142), S(36));
     AddTabCtrl(st, 4, font, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
                px + pw - S(130), py + S(5), S(126), S(26), IDC_S_KB_RESET);
 
     int colW = (pw - S(18)) / 2;
     for (int i = 0; i < kKeybindCount; i++) {
-        int col = i / 13;
-        int row = i % 13;
+        int col = i / 14;
+        int row = i % 14;
         int bx = px + S(4) + col * (colW + S(14));
         int by = py + S(46) + row * S(30);
         AddTabCtrl(st, 4, font, L"STATIC", kKeybindFields[i].label, 0, bx, by + S(3), S(146), S(20));

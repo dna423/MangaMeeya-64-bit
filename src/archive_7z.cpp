@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 namespace mm {
@@ -483,7 +484,12 @@ public:
             return E_OUTOFMEMORY;
         }
         const auto* b = (const uint8_t*)data;
-        buf_.insert(buf_.end(), b, b + size);
+        try {
+            buf_.insert(buf_.end(), b, b + size);
+        } catch (const std::bad_alloc&) {
+            bombed_ = true;
+            return E_OUTOFMEMORY;
+        }
         if (processedSize) *processedSize = size;
         return S_OK;
     }

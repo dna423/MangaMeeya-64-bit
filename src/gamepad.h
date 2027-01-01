@@ -22,6 +22,8 @@ struct GamepadEvents {
     bool btnY = false;            // edge
     bool btnLB = false;           // edge + repeat
     bool btnRB = false;           // edge + repeat
+    bool btnLBRepeat = false;     // true when btnLB fired as auto-repeat
+    bool btnRBRepeat = false;     // true when btnRB fired as auto-repeat
     bool btnLT = false;           // edge
     bool btnRT = false;           // edge
     bool btnStart = false;        // edge
