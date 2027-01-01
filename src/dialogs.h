@@ -37,6 +37,7 @@ struct SettingsDialogCallbacks {
 // Returns true if user clicked OK (cfg updated). If user clicked Import/Export inside dialog,
 // handles the file picker cleanly and updates the dialog controls immediately.
 bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& activeConfigPath);
+bool IsSettingsCapturingKeybind();
 
 // 3. Image-Only File Association Dialog (never touches archive extensions!)
 bool ShowFileAssociationsDialog(void* hwndOwner, const std::wstring& exePath);

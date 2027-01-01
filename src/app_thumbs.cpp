@@ -102,13 +102,15 @@ void ViewerApp::RecomputeThumbLayout() {
     int labelH = std::max(34, (int)std::lround(34.0f * dScale));
     int gap = std::max(10, (int)std::lround(10.0f * dScale));
     int sbW = (int)std::lround(mm::kThumbScrollbarWidthPx * dScale);
+    int cellMaxW = std::max(48, (int)std::lround((float)cfg.thumbWidth * dScale));
+    int cellMaxH = std::max(48, (int)std::lround((float)cfg.thumbHeight * dScale));
     thumb.layout = mm::ComputeThumbGridLayout(
         vw, cfg.thumbColumn,
-        cfg.thumbWidth, cfg.thumbHeight, labelH, gap, (int)thumb.items.size());
+        cellMaxW, cellMaxH, labelH, gap, (int)thumb.items.size());
     if (thumb.layout.totalH + topOffset > (float)renderer.ViewportH() + 1.0f && vw > 220) {
         thumb.layout = mm::ComputeThumbGridLayout(
             vw - sbW, cfg.thumbColumn,
-            cfg.thumbWidth, cfg.thumbHeight, labelH, gap, (int)thumb.items.size());
+            cellMaxW, cellMaxH, labelH, gap, (int)thumb.items.size());
     }
     if (topOffset > 0.0f) {
         for (auto& c : thumb.layout.cells) {

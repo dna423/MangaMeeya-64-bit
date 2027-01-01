@@ -382,7 +382,11 @@ void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_SETTINGS_DLG, L"Settings...");
     SetCursorHidden(false);
-    UINT cmd = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    UINT cmd = 0;
+    {
+        ModalAnimGuard animGuard(*this);
+        cmd = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    }
     DestroyMenu(m);
     ResetCursorIdleTimer();
     if (cmd == IDM_OPEN_FOLDER_DLG + 5000) {
@@ -668,18 +672,312 @@ void ViewerApp::HandleCommand(UINT id) {
     }
 }
 
-// 3. Gamepad Action Dispatch & Analog Stick Polling
+// 3. Unified Action Dispatch (Controller & Mouse Gestures) & Gamepad Polling
+namespace {
+
+bool IsWindowInOurProcess(HWND w) {
+    if (!w) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+bool IsAnyMouseClickPadButtonHeld(const mm::AppConfig& c, const mm::GamepadEvents& gp) {
+    auto ck = [&](int action, bool down) {
+        return down && action == (int)mm::PadAction::MouseLeftClick;
+    };
+    uint16_t b = gp.buttonsHeldMask;
+    return ck(c.padBtnA, (b & 0x1000u) != 0) ||
+           ck(c.padBtnB, (b & 0x2000u) != 0) ||
+           ck(c.padBtnX, (b & 0x4000u) != 0) ||
+           ck(c.padBtnY, (b & 0x8000u) != 0) ||
+           ck(c.padBtnLB, (b & 0x0100u) != 0) ||
+           ck(c.padBtnRB, (b & 0x0200u) != 0) ||
+           ck(c.padBtnStart, (b & 0x0010u) != 0) ||
+           ck(c.padBtnBack, (b & 0x0020u) != 0) ||
+           ck(c.padBtnL3, (b & 0x0040u) != 0) ||
+           ck(c.padBtnR3, (b & 0x0080u) != 0) ||
+           ck(c.padDpadUp, (b & 0x0001u) != 0) ||
+           ck(c.padDpadDown, (b & 0x0002u) != 0) ||
+           ck(c.padDpadLeft, (b & 0x0004u) != 0) ||
+           ck(c.padDpadRight, (b & 0x0008u) != 0) ||
+           ck(c.padBtnLT, gp.ltHeld) ||
+           ck(c.padBtnRT, gp.rtHeld);
+}
+
+bool IsAnyMouseClickEdgeFired(const mm::AppConfig& c, const mm::GamepadEvents& gp) {
+    auto ck = [&](int action, bool fired, bool isRepeat = false) {
+        return fired && !isRepeat && action == (int)mm::PadAction::MouseLeftClick;
+    };
+    return ck(c.padBtnA, gp.btnA) ||
+           ck(c.padBtnB, gp.btnB) ||
+           ck(c.padBtnX, gp.btnX) ||
+           ck(c.padBtnY, gp.btnY) ||
+           ck(c.padBtnLB, gp.btnLB, gp.btnLBRepeat) ||
+           ck(c.padBtnRB, gp.btnRB, gp.btnRBRepeat) ||
+           ck(c.padBtnLT, gp.btnLT) ||
+           ck(c.padBtnRT, gp.btnRT) ||
+           ck(c.padBtnStart, gp.btnStart) ||
+           ck(c.padBtnBack, gp.btnBack) ||
+           ck(c.padBtnL3, gp.btnL3) ||
+           ck(c.padBtnR3, gp.btnR3) ||
+           ck(c.padDpadUp, gp.dpadUp, (gp.dpadRepeatMask & 8) != 0) ||
+           ck(c.padDpadDown, gp.dpadDown, (gp.dpadRepeatMask & 4) != 0) ||
+           ck(c.padDpadLeft, gp.dpadLeft, (gp.dpadRepeatMask & 2) != 0) ||
+           ck(c.padDpadRight, gp.dpadRight, (gp.dpadRepeatMask & 1) != 0);
+}
+
+bool GetSafeVisibleWindowRect(HWND w, RECT& outRc) {
+    if (!w) return false;
+    RECT winRc{};
+    RECT cliRc{};
+    if (!GetWindowRect(w, &winRc) || !GetClientRect(w, &cliRc)) return false;
+    MapWindowPoints(w, nullptr, (POINT*)&cliRc, 2);
+    RECT combined{};
+    combined.left = cliRc.left;
+    combined.top = winRc.top;
+    combined.right = cliRc.right;
+    combined.bottom = cliRc.bottom;
+    HMONITOR hMon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        if (!IntersectRect(&outRc, &combined, &mi.rcMonitor)) return false;
+        return outRc.right > outRc.left && outRc.bottom > outRc.top;
+    }
+    outRc = combined;
+    return outRc.right > outRc.left && outRc.bottom > outRc.top;
+}
+
+struct ModalBoundsCtx {
+    RECT unionRc{};
+    bool hasRect = false;
+};
+
+BOOL CALLBACK EnumModalPopupBoundsProc(HWND w, LPARAM lp) {
+    if (!IsWindowVisible(w) || IsIconic(w)) return TRUE;
+    wchar_t cls[32]{};
+    if (GetClassNameW(w, cls, 32) <= 0) return TRUE;
+    if (_wcsicmp(cls, L"#32768") == 0 || _wcsicmp(cls, L"ComboLBox") == 0) {
+        RECT r{};
+        if (GetWindowRect(w, &r) && r.right > r.left && r.bottom > r.top) {
+            auto* ctx = (ModalBoundsCtx*)lp;
+            if (!ctx->hasRect) {
+                ctx->unionRc = r;
+                ctx->hasRect = true;
+            } else {
+                RECT merged{};
+                UnionRect(&merged, &ctx->unionRc, &r);
+                ctx->unionRc = merged;
+            }
+        }
+    }
+    return TRUE;
+}
+
+void StepRightStickCursor(ViewerApp& app, const mm::GamepadEvents& gp,
+                          double now, double frameDt, HWND activeWnd, bool modalMode) {
+    double dScale = (double)app.renderer.DpiScale();
+    double cursorMaxSpeed = app.cfg.padRightStickSpeed * dScale;
+    double cursorAccel = app.cfg.padRightStickSpeed * 12.0 * dScale;
+    double targetRVX = gp.rightStickX * cursorMaxSpeed;
+    double targetRVY = gp.rightStickY * cursorMaxSpeed;
+    app.pad.rightStickVelX = mm::GamepadInput::StepAnalogVelocity(
+        app.pad.rightStickVelX, targetRVX, cursorAccel, frameDt, 0.035);
+    app.pad.rightStickVelY = mm::GamepadInput::StepAnalogVelocity(
+        app.pad.rightStickVelY, targetRVY, cursorAccel, frameDt, 0.035);
+    if (!gp.rightStickActive &&
+        std::fabs(app.pad.rightStickVelX) <= 1.0 &&
+        std::fabs(app.pad.rightStickVelY) <= 1.0) {
+        app.pad.cursorAccumX = 0.0;
+        app.pad.cursorAccumY = 0.0;
+        return;
+    }
+
+    app.pad.rightStickMoving = true;
+    app.pad.cursorAccumX += app.pad.rightStickVelX * frameDt;
+    app.pad.cursorAccumY += app.pad.rightStickVelY * frameDt;
+    int dx = (int)app.pad.cursorAccumX;
+    int dy = (int)app.pad.cursorAccumY;
+    app.pad.cursorAccumX -= (double)dx;
+    app.pad.cursorAccumY -= (double)dy;
+    if ((dx == 0 && dy == 0) || !app.hwnd) return;
+
+    POINT cur{};
+    if (!GetCursorPos(&cur)) return;
+
+    RECT clampRc{};
+    bool gotClamp = false;
+    if (modalMode) {
+        HWND baseWnd = activeWnd ? activeWnd : app.hwnd;
+        ModalBoundsCtx ctx{};
+        RECT baseRc{};
+        if (GetSafeVisibleWindowRect(baseWnd, baseRc)) {
+            ctx.unionRc = baseRc;
+            ctx.hasRect = true;
+        }
+        EnumThreadWindows(GetCurrentThreadId(), EnumModalPopupBoundsProc, (LPARAM)&ctx);
+        if (ctx.hasRect) {
+            HMONITOR hMon = MonitorFromWindow(baseWnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (hMon && GetMonitorInfoW(hMon, &mi)) {
+                gotClamp = (IntersectRect(&clampRc, &ctx.unionRc, &mi.rcMonitor) != 0);
+            } else {
+                clampRc = ctx.unionRc;
+                gotClamp = true;
+            }
+        }
+    } else {
+        gotClamp = GetSafeVisibleWindowRect(app.hwnd, clampRc);
+    }
+    if (!gotClamp || clampRc.right <= clampRc.left || clampRc.bottom <= clampRc.top) return;
+
+    int nx = std::clamp((int)cur.x + dx, (int)clampRc.left, std::max((int)clampRc.left, (int)clampRc.right - 1));
+    int ny = std::clamp((int)cur.y + dy, (int)clampRc.top, std::max((int)clampRc.top, (int)clampRc.bottom - 1));
+    if (nx == cur.x && ny == cur.y) return;
+
+    SetCursorPos(nx, ny);
+    app.pad.thumbNavUsedDpad = false;
+    app.ui.lastMouseScreenPt = { nx, ny };
+    app.ui.hasLastMouseScreenPt = true;
+    app.ui.lastMouseMoveSec = now;
+    if (!app.ui.lensActive && app.ui.cursorHidden) app.SetCursorHidden(false);
+
+    if (!modalMode && app.anim.modalDepth == 0 && !app.ui.inMenuLoop && !app.pad.mouseLeftDown) {
+        POINT cliPt{ nx, ny };
+        RECT cliRc{};
+        if (ScreenToClient(app.hwnd, &cliPt) && GetClientRect(app.hwnd, &cliRc)) {
+            if (app.ui.fullscreen && app.ui.mainMenu && cliPt.y <= 6 && !app.ui.fsMenuShown) {
+                SetMenu(app.hwnd, app.ui.mainMenu);
+                app.ui.fsMenuShown = true;
+            }
+            if (PtInRect(&cliRc, cliPt)) {
+                mm::app::HandleMouseMove(app, app.hwnd, MAKELPARAM(cliPt.x, cliPt.y));
+            }
+        }
+    }
+}
+
+} // namespace
+
+void ViewerApp::ReleaseGamepadMouseLeft() {
+    if (!pad.mouseLeftDown) return;
+    pad.mouseLeftDown = false;
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof(in));
+}
+
+void ViewerApp::PerformGamepadLeftClick() {
+    if (!hwnd || pad.mouseLeftDown) return;
+    if (viewMode != AppViewMode::ImageView && anim.modalDepth == 0 && !ui.inMenuLoop && pad.thumbNavUsedDpad) {
+        pad.thumbNavUsedDpad = false;
+        if (thumb.selected < 0) thumb.selected = std::max(0, thumb.lastVisited);
+        OpenSelectedThumbItem();
+        return;
+    }
+    POINT pt{};
+    if (GetCursorPos(&pt)) {
+        HWND under = WindowFromPoint(pt);
+        if (under && IsWindowInOurProcess(under)) {
+            HWND root = GetAncestor(under, GA_ROOT);
+            if (!root) root = under;
+            if (!IsWindowEnabled(root)) return;
+            LRESULT ht = SendMessageW(under, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y));
+            switch (ht) {
+                case HTCLOSE:
+                    PostMessageW(root, WM_SYSCOMMAND, SC_CLOSE, 0);
+                    return;
+                case HTMINBUTTON:
+                    if ((GetWindowLongW(root, GWL_STYLE) & WS_MINIMIZEBOX) != 0) {
+                        PostMessageW(root, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+                    }
+                    return;
+                case HTMAXBUTTON:
+                    if ((GetWindowLongW(root, GWL_STYLE) & WS_MAXIMIZEBOX) != 0) {
+                        PostMessageW(root, WM_SYSCOMMAND, IsZoomed(root) ? SC_RESTORE : SC_MAXIMIZE, 0);
+                    }
+                    return;
+                case HTCAPTION:
+                case HTSYSMENU:
+                case HTBORDER:
+                case HTGROWBOX:
+                case HTLEFT:
+                case HTRIGHT:
+                case HTTOP:
+                case HTTOPLEFT:
+                case HTTOPRIGHT:
+                case HTBOTTOM:
+                case HTBOTTOMLEFT:
+                case HTBOTTOMRIGHT:
+                    return;
+                default:
+                    break;
+            }
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+            if (SendInput(1, &in, sizeof(in)) == 1) {
+                pad.mouseLeftDown = true;
+            }
+            return;
+        }
+    }
+    if (anim.modalDepth > 0 || ui.inMenuLoop) return;
+    // Cursor outside our process windows: fall back safely without clicking another app or monitor.
+    if (viewMode == AppViewMode::ImageView) {
+        StepPage(1, true);
+    } else {
+        if (thumb.selected < 0) thumb.selected = std::max(0, thumb.lastVisited);
+        OpenSelectedThumbItem();
+    }
+}
+
 void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
+    bool inImage = (viewMode == AppViewMode::ImageView);
     switch ((mm::PadAction)action) {
-        case mm::PadAction::NextPage: StepPage(1, true); break;
-        case mm::PadAction::PrevPage: StepPage(-1, true); break;
+        case mm::PadAction::NextPage:
+            if (inImage) {
+                StepPage(1, true);
+            } else if (!thumb.items.empty()) {
+                bool hasAnchor = (thumb.selected >= 0 || thumb.lastVisited >= 0);
+                int base = (thumb.selected >= 0) ? thumb.selected : std::max(0, thumb.lastVisited);
+                SelectThumbIndex(hasAnchor ? base + 1 : 0);
+            }
+            break;
+        case mm::PadAction::PrevPage:
+            if (inImage) {
+                StepPage(-1, true);
+            } else if (!thumb.items.empty()) {
+                bool hasAnchor = (thumb.selected >= 0 || thumb.lastVisited >= 0);
+                int base = (thumb.selected >= 0) ? thumb.selected : std::max(0, thumb.lastVisited);
+                SelectThumbIndex(hasAnchor ? base - 1 : 0);
+            }
+            break;
         case mm::PadAction::ScrollDown:
         case mm::PadAction::ScrollUp: {
-            double vw = (double)std::max(1, renderer.ViewportW());
+            double sign = (action == (int)mm::PadAction::ScrollDown) ? 1.0 : -1.0;
             double vh = (double)std::max(1, renderer.ViewportH());
+            if (!inImage) {
+                double maxY = std::max(0.0, (double)thumb.layout.totalH - vh);
+                double step = std::max(20.0, mm::ResolveScrollStepPx(
+                    cfg.thScrollUnit, vh, (double)thumb.layout.totalH, (double)cfg.thumbScrollSpeedPct));
+                double curTY = thumb.scrollY + thumb.scroller.RemainingY();
+                double reqDY = sign * step;
+                double nextTY = std::clamp(curTY + reqDY, 0.0, maxY);
+                double applyDY = (reqDY > 0.0) ? std::max(0.0, nextTY - curTY)
+                               : (reqDY < 0.0) ? std::min(0.0, nextTY - curTY) : 0.0;
+                if (std::fabs(applyDY) >= 1e-6) {
+                    thumb.scroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), isRepeat, false);
+                    dirty = true;
+                }
+                break;
+            }
+            double vw = (double)std::max(1, renderer.ViewportW());
             double maxX = 0.0, maxY = 0.0;
             GetScrollBounds(maxX, maxY);
-            double sign = (action == (int)mm::PadAction::ScrollDown) ? 1.0 : -1.0;
             webtoonPageLockedToStep = false;
             if (mm::ShouldRedirectVerticalToHorizontal(webtoonMode, maxX, maxY)) {
                 double hBasis = std::min(vw, vh);
@@ -717,23 +1015,120 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
             }
             break;
         }
-        case mm::PadAction::NextContainer: OpenSiblingContainer(1, false, true); break;
-        case mm::PadAction::PrevContainer: OpenSiblingContainer(-1, false, true); break;
+        case mm::PadAction::NextContainer:
+            if (viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(1);
+            else OpenSiblingContainer(1, false, true);
+            break;
+        case mm::PadAction::PrevContainer:
+            if (viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(-1);
+            else OpenSiblingContainer(-1, false, true);
+            break;
         case mm::PadAction::DrillUp: HandleBackspace(); break;
         case mm::PadAction::ToggleThumbs: HandleF5(); break;
-        case mm::PadAction::ToggleWebtoon: ToggleWebtoonMode(); SyncMenuChecks(); break;
+        case mm::PadAction::ToggleWebtoon:
+            if (inImage) { ToggleWebtoonMode(); SyncMenuChecks(); }
+            break;
         case mm::PadAction::ToggleFullscreen: ToggleFullscreen(); break;
-        case mm::PadAction::RotateCW: RotateCurrentPageCW(); break;
+        case mm::PadAction::RotateCW:
+            if (inImage) RotateCurrentPage(1);
+            break;
+        case mm::PadAction::RotateCCW:
+            if (inImage) RotateCurrentPage(-1);
+            break;
         case mm::PadAction::MarkFavorite: ToggleFavoriteCurrent(); break;
         case mm::PadAction::FavoritesView: HandleCommand(IDM_FAVORITES_VIEW); break;
-        case mm::PadAction::ToggleZoomLens: ToggleZoomLens(); break;
+        case mm::PadAction::ToggleZoomLens:
+            if (!inImage) break;
+            if (!ui.lensActive && hwnd) {
+                POINT pt{};
+                RECT rc{};
+                if (GetClientRect(hwnd, &rc) && GetCursorPos(&pt)) {
+                    ScreenToClient(hwnd, &pt);
+                    if (!PtInRect(&rc, pt) && rc.right > rc.left && rc.bottom > rc.top) {
+                        POINT ctr{ (rc.right - rc.left) / 2, (rc.bottom - rc.top) / 2 };
+                        ClientToScreen(hwnd, &ctr);
+                        SetCursorPos(ctr.x, ctr.y);
+                    }
+                }
+            }
+            ToggleZoomLens();
+            break;
         case mm::PadAction::CycleScaleMode: {
+            if (!inImage) break;
             int next = (cfg.scaleMode + 1) % 3;
             HandleCommand(next == 0 ? IDM_SCALE_ORIGINAL : (next == 1 ? IDM_SCALE_FITWIDTH : IDM_SCALE_FITWIN));
             FlashOsd(next == 0 ? L"Scale: Original (100%)" :
                      (next == 1 ? L"Scale: Fit Width" : L"Scale: Fit Window"), 1.0);
             break;
         }
+        case mm::PadAction::MouseLeftClick:
+            if (!isRepeat) PerformGamepadLeftClick();
+            break;
+        case mm::PadAction::SmartThumbsOrBack:
+            if (inImage && !doc.pages.empty()) EnterArchiveThumbs();
+            else HandleBackspace();
+            break;
+        case mm::PadAction::ToggleTwoPage:
+            if (inImage) HandleCommand(IDM_TOGGLE_TWOPAGE);
+            break;
+        case mm::PadAction::ToggleLinear:
+            if (inImage) HandleCommand(IDM_TOGGLE_LINEAR);
+            break;
+        case mm::PadAction::PageJumpFwd:
+            JumpPages(cfg.pageJumpCount);
+            break;
+        case mm::PadAction::PageJumpBack:
+            JumpPages(-cfg.pageJumpCount);
+            break;
+        case mm::PadAction::FirstPage:
+            if (!inImage) {
+                if (!thumb.items.empty()) SelectThumbIndex(0);
+            } else if (!doc.pages.empty()) {
+                CancelAllScrolls();
+                currentPage = 0;
+                scrollY = 0.0;
+                AnchorPageScroll();
+                SchedulePrefetch();
+                UpdateWindowTitle();
+                dirty = true;
+            }
+            break;
+        case mm::PadAction::LastPage:
+            if (!inImage) {
+                if (!thumb.items.empty()) SelectThumbIndex((int)thumb.items.size() - 1);
+            } else if (!doc.pages.empty()) {
+                CancelAllScrolls();
+                if (webtoonMode) {
+                    double maxX = 0.0, maxY = 0.0;
+                    GetScrollBounds(maxX, maxY);
+                    scrollY = maxY;
+                } else {
+                    currentPage = (int)doc.pages.size() - 1;
+                    AnchorPageScroll();
+                }
+                SchedulePrefetch();
+                UpdateWindowTitle();
+                dirty = true;
+            }
+            break;
+        case mm::PadAction::ImageProps:
+            if (inImage && hwnd) PostMessageW(hwnd, WM_COMMAND, IDM_IMAGE_PROPS, 0);
+            break;
+        case mm::PadAction::OpenSettings:
+            if (hwnd) PostMessageW(hwnd, WM_COMMAND, IDM_SETTINGS_DLG, 0);
+            break;
+        case mm::PadAction::ContextMenu:
+            if (hwnd) PostMessageW(hwnd, WM_APP_SHOW_CTX_MENU, 0, 0);
+            break;
+        case mm::PadAction::CopyName:
+            CopyCurrentName(false);
+            break;
+        case mm::PadAction::RecycleImage:
+            DeleteCurrentTarget();
+            break;
+        case mm::PadAction::SearchThumbs:
+            if (!inImage) OpenSearchBar();
+            break;
         default: break;
     }
 }
@@ -741,80 +1136,29 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
 void ViewerApp::UpdateGamepad(double now, double frameDt) {
     // Lazy XInput Gamepad polling (after Frame 1; 0% CPU when disconnected or unfocused)
     pad.stickMoving = false;
+    pad.rightStickMoving = false;
     if (!diag.smokeTest && cfg.gamepadEnabled != 0) {
-        bool focused = (hwnd && GetForegroundWindow() == hwnd);
+        HWND activeWnd = GetForegroundWindow();
+        bool focused = (activeWnd && IsWindowInOurProcess(activeWnd));
         auto gp = pad.input.Poll(now, true, focused, cfg.padStickDeadzone,
                                cfg.padAllowDiagonals != 0, cfg.padStickXMode == 0);
         if (gp.connected) {
+            if (pad.mouseLeftDown && !IsAnyMouseClickPadButtonHeld(cfg, gp)) {
+                ReleaseGamepadMouseLeft();
+            }
+            StepRightStickCursor(*this, gp, now, frameDt, activeWnd, anim.modalDepth > 0 || ui.inMenuLoop);
+
+            auto runBtn = [&](bool fired, int action, bool isRepeat = false) {
+                if (!fired || action == (int)mm::PadAction::None) return;
+                if (isRepeat && !mm::IsRepeatablePadAction(action)) return;
+                ExecutePadAction(action, isRepeat);
+            };
+
             if (viewMode != AppViewMode::ImageView) {
                 int cols = std::max(1, thumb.layout.cols);
                 bool hasAnchor = (thumb.selected >= 0 || thumb.lastVisited >= 0);
                 int base = (thumb.selected >= 0) ? thumb.selected : std::max(0, thumb.lastVisited);
-                auto runThumbFav = [&](bool fired, int action, bool isRepeat = false) -> bool {
-                    if (!fired || isRepeat) return false;
-                    if (action == (int)mm::PadAction::MarkFavorite) { ToggleFavoriteCurrent(); return true; }
-                    if (action == (int)mm::PadAction::FavoritesView) { HandleCommand(IDM_FAVORITES_VIEW); return true; }
-                    return false;
-                };
-                if (runThumbFav(gp.btnX, cfg.padBtnX) ||
-                    runThumbFav(gp.btnBack, cfg.padBtnBack) ||
-                    runThumbFav(gp.btnRB, cfg.padBtnRB, gp.btnRBRepeat) ||
-                    runThumbFav(gp.btnLB, cfg.padBtnLB, gp.btnLBRepeat) ||
-                    runThumbFav(gp.btnRT, cfg.padBtnRT) ||
-                    runThumbFav(gp.btnLT, cfg.padBtnLT)) {
-                    return;
-                }
-                bool rtIsHop = (cfg.padBtnRT == (int)mm::PadAction::NextContainer);
-                bool ltIsHop = (cfg.padBtnLT == (int)mm::PadAction::PrevContainer);
-                bool rbIsNav = (cfg.padBtnRB == (int)mm::PadAction::NextPage);
-                bool lbIsNav = (cfg.padBtnLB == (int)mm::PadAction::PrevPage);
-                if (gp.btnStart) ToggleFullscreen();
-                if (gp.btnB) HandleBackspace();
-                else if (gp.btnY) HandleF5();
-                else if (rtIsHop && gp.btnRT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(1);
-                else if (ltIsHop && gp.btnLT && viewMode == AppViewMode::FolderThumbs) HopSiblingFolderInThumbs(-1);
-                else if (rtIsHop && gp.btnRT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(1, false, true);
-                else if (ltIsHop && gp.btnLT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(-1, false, true);
-                else if (gp.btnA) {
-                    if (thumb.selected < 0) thumb.selected = std::max(0, thumb.lastVisited);
-                    OpenSelectedThumbItem();
-                }
-                // D-Pad & Left Stick X navigate thumbnails cleanly just like arrow keys;
-                // RB/LB only step selection when still mapped to their default Next/Prev Page actions.
-                if (gp.dpadRight || gp.stickRightStep || (rbIsNav && gp.btnRB)) SelectThumbIndex(hasAnchor ? base + 1 : 0);
-                if (gp.dpadLeft  || gp.stickLeftStep  || (lbIsNav && gp.btnLB)) SelectThumbIndex(hasAnchor ? base - 1 : 0);
-                if (gp.dpadDown) SelectThumbIndex(hasAnchor ? base + cols : 0);
-                if (gp.dpadUp)   SelectThumbIndex(hasAnchor ? base - cols : 0);
 
-                double targetVY = gp.stickY * cfg.padStickMaxSpeed;
-                pad.stickVelY = mm::GamepadInput::StepAnalogVelocity(pad.stickVelY, targetVY, cfg.padStickAccel, frameDt);
-                pad.stickVelX = 0.0;
-                pad.dpadScrollActive = false;
-                if (std::fabs(pad.stickVelY) > 1.0) {
-                    pad.stickMoving = true;
-                    double maxY = std::max(0.0, (double)thumb.layout.totalH - (double)renderer.ViewportH());
-                    thumb.scroller.Cancel();
-                    thumb.scrollY = std::clamp(thumb.scrollY + pad.stickVelY * frameDt, 0.0, maxY);
-                    int vs = 0, ve = 0;
-                    GetVisibleThumbRange(vs, ve);
-                    int focusIdx = (thumb.selected >= 0) ? thumb.selected : thumb.lastVisited;
-                    if (vs != thumb.lastVisStart || ve != thumb.lastVisEnd || focusIdx != thumb.lastFocusIdx) {
-                        thumbPool.Reprioritize(thumb.viewGen, vs, ve);
-                        ScheduleThumbArchivePreloads();
-                    }
-                    dirty = true;
-                }
-            } else {
-                auto isRepeatableAction = [](int action) -> bool {
-                    auto a = (mm::PadAction)action;
-                    return a == mm::PadAction::NextPage || a == mm::PadAction::PrevPage ||
-                           a == mm::PadAction::ScrollDown || a == mm::PadAction::ScrollUp;
-                };
-                auto runBtn = [&](bool fired, int action, bool isRepeat = false) {
-                    if (!fired || action == (int)mm::PadAction::None) return;
-                    if (isRepeat && !isRepeatableAction(action)) return;
-                    ExecutePadAction(action, isRepeat);
-                };
                 runBtn(gp.btnA, cfg.padBtnA);
                 runBtn(gp.btnB, cfg.padBtnB);
                 runBtn(gp.btnX, cfg.padBtnX);
@@ -825,6 +1169,48 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 runBtn(gp.btnRT, cfg.padBtnRT);
                 runBtn(gp.btnStart, cfg.padBtnStart);
                 runBtn(gp.btnBack, cfg.padBtnBack);
+                runBtn(gp.btnL3, cfg.padBtnL3);
+                runBtn(gp.btnR3, cfg.padBtnR3);
+
+                // D-Pad & Left Stick X always navigate thumbnails cleanly like arrow keys!
+                if (viewMode != AppViewMode::ImageView) {
+                    if (gp.dpadRight || gp.stickRightStep) { SelectThumbIndex(hasAnchor ? base + 1 : 0); pad.thumbNavUsedDpad = true; }
+                    if (gp.dpadLeft  || gp.stickLeftStep)  { SelectThumbIndex(hasAnchor ? base - 1 : 0); pad.thumbNavUsedDpad = true; }
+                    if (gp.dpadDown) { SelectThumbIndex(hasAnchor ? base + cols : 0); pad.thumbNavUsedDpad = true; }
+                    if (gp.dpadUp)   { SelectThumbIndex(hasAnchor ? base - cols : 0); pad.thumbNavUsedDpad = true; }
+
+                    double targetVY = gp.stickY * cfg.padStickMaxSpeed;
+                    pad.stickVelY = mm::GamepadInput::StepAnalogVelocity(pad.stickVelY, targetVY, cfg.padStickAccel, frameDt);
+                    pad.stickVelX = 0.0;
+                    pad.dpadScrollActive = false;
+                    if (std::fabs(pad.stickVelY) > 1.0) {
+                        pad.stickMoving = true;
+                        double maxY = std::max(0.0, (double)thumb.layout.totalH - (double)renderer.ViewportH());
+                        thumb.scroller.Cancel();
+                        thumb.scrollY = std::clamp(thumb.scrollY + pad.stickVelY * frameDt, 0.0, maxY);
+                        int vs = 0, ve = 0;
+                        GetVisibleThumbRange(vs, ve);
+                        int focusIdx = (thumb.selected >= 0) ? thumb.selected : thumb.lastVisited;
+                        if (vs != thumb.lastVisStart || ve != thumb.lastVisEnd || focusIdx != thumb.lastFocusIdx) {
+                            thumbPool.Reprioritize(thumb.viewGen, vs, ve);
+                            ScheduleThumbArchivePreloads();
+                        }
+                        dirty = true;
+                    }
+                }
+            } else {
+                runBtn(gp.btnA, cfg.padBtnA);
+                runBtn(gp.btnB, cfg.padBtnB);
+                runBtn(gp.btnX, cfg.padBtnX);
+                runBtn(gp.btnY, cfg.padBtnY);
+                runBtn(gp.btnLB, cfg.padBtnLB, gp.btnLBRepeat);
+                runBtn(gp.btnRB, cfg.padBtnRB, gp.btnRBRepeat);
+                runBtn(gp.btnLT, cfg.padBtnLT);
+                runBtn(gp.btnRT, cfg.padBtnRT);
+                runBtn(gp.btnStart, cfg.padBtnStart);
+                runBtn(gp.btnBack, cfg.padBtnBack);
+                runBtn(gp.btnL3, cfg.padBtnL3);
+                runBtn(gp.btnR3, cfg.padBtnR3);
                 runBtn(gp.dpadUp, cfg.padDpadUp, (gp.dpadRepeatMask & 8) != 0);
                 runBtn(gp.dpadDown, cfg.padDpadDown, (gp.dpadRepeatMask & 4) != 0);
                 runBtn(gp.dpadLeft, cfg.padDpadLeft, (gp.dpadRepeatMask & 2) != 0);
@@ -865,12 +1251,173 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 }
             }
         } else {
+            ReleaseGamepadMouseLeft();
             pad.stickVelX = pad.stickVelY = 0.0;
+            pad.rightStickVelX = pad.rightStickVelY = 0.0;
+            pad.cursorAccumX = pad.cursorAccumY = 0.0;
             pad.dpadScrollActive = false;
+            pad.thumbNavUsedDpad = false;
         }
     } else {
+        ReleaseGamepadMouseLeft();
         pad.stickVelX = pad.stickVelY = 0.0;
+        pad.rightStickVelX = pad.rightStickVelY = 0.0;
+        pad.cursorAccumX = pad.cursorAccumY = 0.0;
         pad.dpadScrollActive = false;
+        pad.thumbNavUsedDpad = false;
+    }
+}
+
+void SendVirtualKeyTap(WORD vk) {
+    bool extended = (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+                     vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT ||
+                     vk == VK_INSERT || vk == VK_DELETE);
+    UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    DWORD baseFlags = extended ? KEYEVENTF_EXTENDEDKEY : 0;
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = vk;
+    inputs[0].ki.wScan = (WORD)scan;
+    inputs[0].ki.dwFlags = baseFlags;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = vk;
+    inputs[1].ki.wScan = (WORD)scan;
+    inputs[1].ki.dwFlags = baseFlags | KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+static bool IsModalComboOrMenuOpen(HWND activeWnd, bool& outMenuOpen, bool& outComboOpen) {
+    outMenuOpen = false;
+    outComboOpen = false;
+    if (!activeWnd) return false;
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    DWORD tid = GetWindowThreadProcessId(activeWnd, nullptr);
+    if (!GetGUIThreadInfo(tid, &gti)) return false;
+    if (gti.hwndMenuOwner != nullptr) {
+        outMenuOpen = true;
+        return true;
+    }
+    wchar_t cls[32]{};
+    if (gti.hwndCapture && GetClassNameW(gti.hwndCapture, cls, 32) > 0 &&
+        _wcsicmp(cls, L"ComboLBox") == 0) {
+        outComboOpen = true;
+        return true;
+    }
+    cls[0] = L'\0';
+    if (gti.hwndFocus && GetClassNameW(gti.hwndFocus, cls, 32) > 0 &&
+        _wcsicmp(cls, L"ComboBox") == 0 &&
+        SendMessageW(gti.hwndFocus, CB_GETDROPPEDSTATE, 0, 0) != 0) {
+        outComboOpen = true;
+        return true;
+    }
+    return false;
+}
+
+static void FocusHoveredModalControlForDpad(HWND activeWnd) {
+    if (!activeWnd) return;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    HWND under = WindowFromPoint(pt);
+    if (!under || under == activeWnd || !IsChild(activeWnd, under)) return;
+    if (!IsWindowEnabled(under) || !IsWindowVisible(under)) return;
+    if ((GetWindowLongW(under, GWL_STYLE) & WS_TABSTOP) == 0) return;
+
+    wchar_t cls[32]{};
+    GetClassNameW(under, cls, 32);
+    // Do not steal focus onto a SysTabControl32 unless hovering an actual tab button header.
+    if (_wcsicmp(cls, L"SysTabControl32") == 0) {
+        POINT tpt = pt;
+        ScreenToClient(under, &tpt);
+        struct TCHitTestInfoLocal { POINT pt; UINT flags; };
+        TCHitTestInfoLocal hti{ tpt, 0 };
+        constexpr UINT kTcmHitTest = 0x130Du;
+        if ((int)SendMessageW(under, kTcmHitTest, 0, (LPARAM)&hti) < 0) return;
+    }
+    if (GetFocus() != under) {
+        SetFocus(under);
+    }
+}
+
+void SendModalWheelNotches(int notches) {
+    if (notches == 0) return;
+    POINT pt{};
+    if (!GetCursorPos(&pt)) return;
+    HWND under = WindowFromPoint(pt);
+    if (!under || !IsWindowInOurProcess(under)) return;
+    INPUT in{};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+    in.mi.mouseData = (DWORD)(notches * WHEEL_DELTA);
+    SendInput(1, &in, sizeof(in));
+}
+
+void ViewerApp::UpdateGamepadModal(double now, double frameDt) {
+    if (!hwnd || diag.smokeTest || cfg.gamepadEnabled == 0) {
+        ReleaseGamepadMouseLeft();
+        pad.rightStickVelX = pad.rightStickVelY = 0.0;
+        pad.cursorAccumX = pad.cursorAccumY = 0.0;
+        pad.modalNavUsedDpad = false;
+        pad.modalWheelAccum = 0.0;
+        return;
+    }
+    HWND activeWnd = GetForegroundWindow();
+    bool focused = (activeWnd && IsWindowInOurProcess(activeWnd));
+    auto gp = pad.input.Poll(now, true, focused, cfg.padStickDeadzone,
+                           cfg.padAllowDiagonals != 0, cfg.padStickXMode == 0);
+    if (!gp.connected) {
+        ReleaseGamepadMouseLeft();
+        pad.rightStickVelX = pad.rightStickVelY = 0.0;
+        pad.cursorAccumX = pad.cursorAccumY = 0.0;
+        pad.modalNavUsedDpad = false;
+        pad.modalWheelAccum = 0.0;
+        return;
+    }
+    pad.rightStickMoving = false;
+    StepRightStickCursor(*this, gp, now, frameDt, activeWnd, true);
+
+    if (mm::IsSettingsCapturingKeybind()) {
+        ReleaseGamepadMouseLeft();
+        pad.modalWheelAccum = 0.0;
+        return;
+    }
+    if (gp.rightStickActive) {
+        pad.modalNavUsedDpad = false;
+    }
+    bool anyDpad = (gp.dpadUp || gp.dpadDown || gp.dpadLeft || gp.dpadRight);
+    bool menuOpen = false, comboOpen = false;
+    IsModalComboOrMenuOpen(activeWnd, menuOpen, comboOpen);
+    if (anyDpad && !menuOpen && !comboOpen) {
+        FocusHoveredModalControlForDpad(activeWnd);
+    }
+    if (gp.dpadUp)    { SendVirtualKeyTap(VK_UP);    pad.modalNavUsedDpad = true; }
+    if (gp.dpadDown)  { SendVirtualKeyTap(VK_DOWN);  pad.modalNavUsedDpad = true; }
+    if (gp.dpadLeft)  { SendVirtualKeyTap(VK_LEFT);  pad.modalNavUsedDpad = true; }
+    if (gp.dpadRight) { SendVirtualKeyTap(VK_RIGHT); pad.modalNavUsedDpad = true; }
+
+    if (pad.mouseLeftDown && !IsAnyMouseClickPadButtonHeld(cfg, gp)) {
+        ReleaseGamepadMouseLeft();
+    }
+    if (IsAnyMouseClickEdgeFired(cfg, gp)) {
+        if (pad.modalNavUsedDpad && (menuOpen || comboOpen)) {
+            SendVirtualKeyTap(VK_RETURN);
+            pad.modalNavUsedDpad = false;
+        } else {
+            PerformGamepadLeftClick();
+        }
+    }
+    if (std::fabs(gp.stickY) > 0.001) {
+        pad.modalWheelAccum += (-gp.stickY) * 14.0 * frameDt;
+        if (std::fabs(pad.modalWheelAccum) >= 1.0) {
+            int notches = (int)pad.modalWheelAccum;
+            pad.modalWheelAccum -= (double)notches;
+            SendModalWheelNotches(notches);
+        }
+    } else {
+        pad.modalWheelAccum = 0.0;
+    }
+    if (gp.btnB) {
+        SendVirtualKeyTap(VK_ESCAPE);
     }
 }
 
@@ -1130,6 +1677,7 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
             app.ui.hasLastMouseScreenPt = true;
             app.ui.lastMouseMoveSec = mm::GetMonotonicTimeSec();
         } else if (screenPt.x != app.ui.lastMouseScreenPt.x || screenPt.y != app.ui.lastMouseScreenPt.y) {
+            app.pad.thumbNavUsedDpad = false;
             app.ui.lastMouseScreenPt = screenPt;
             app.ui.lastMouseMoveSec = mm::GetMonotonicTimeSec();
             if (app.ui.cursorHidden) app.SetCursorHidden(false);
@@ -1306,20 +1854,20 @@ LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp) {
         POINT cur = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int dx = cur.x - app.ui.rightDownPt.x;
         int dy = cur.y - app.ui.rightDownPt.y;
-        if (std::abs(dy) >= app.cfg.gestureThresholdPx && std::abs(dy) > std::abs(dx)) {
-            if (dy < 0) {
-                mm::Log(mm::LogLevel::Info, "Gesture UP -> toggle fullscreen");
-                app.ToggleFullscreen();
+        int thresh = std::max(10, (int)std::lround((float)app.cfg.gestureThresholdPx * app.renderer.DpiScale()));
+        if (std::max(std::abs(dx), std::abs(dy)) >= thresh) {
+            const char* dirName = "";
+            int chosenAction = (int)mm::PadAction::None;
+            if (std::abs(dy) >= std::abs(dx)) {
+                if (dy < 0) { dirName = "UP"; chosenAction = app.cfg.gestureUp; }
+                else        { dirName = "DOWN"; chosenAction = app.cfg.gestureDown; }
             } else {
-                if (app.viewMode == AppViewMode::ImageView && !app.doc.pages.empty()) {
-                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> current archive/folder image thumbs (F5)");
-                    app.EnterArchiveThumbs();
-                } else {
-                    // Both ArchiveThumbs (.zip grid) and FolderThumbs back out cleanly one level!
-                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> back out one level (Backspace)");
-                    app.HandleBackspace();
-                }
+                if (dx < 0) { dirName = "LEFT"; chosenAction = app.cfg.gestureLeft; }
+                else        { dirName = "RIGHT"; chosenAction = app.cfg.gestureRight; }
             }
+            mm::LogFmt(mm::LogLevel::Info, "Gesture %s -> action=%d (dx=%d dy=%d thresh=%d)",
+                       dirName, chosenAction, dx, dy, thresh);
+            app.ExecutePadAction(chosenAction, false);
         } else if (app.viewMode == AppViewMode::ImageView) {
             // Short right-click -> previous page (matches MangaMeeya; context menu is XButton1/2)
             app.StepPage(-1, true);
@@ -1512,6 +2060,8 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     if (mm::MatchesKeybind(c.kbToggleThumbs, vk, ctrlDown, shiftDown, altDown)) { app.HandleF5(); return 0; }
     if (mm::MatchesKeybind(c.kbToggleFavorite, vk, ctrlDown, shiftDown, altDown)) { app.ToggleFavoriteCurrent(); return 0; }
     if (mm::MatchesKeybind(c.kbFavoritesView, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_FAVORITES_VIEW); return 0; }
+    if (mm::MatchesKeybind(c.kbPageJumpFwd, vk, ctrlDown, shiftDown, altDown)) { app.JumpPages(c.pageJumpCount); return 0; }
+    if (mm::MatchesKeybind(c.kbPageJumpBack, vk, ctrlDown, shiftDown, altDown)) { app.JumpPages(-c.pageJumpCount); return 0; }
     if (mm::MatchesKeybind(c.kbFullscreen, vk, ctrlDown, shiftDown, altDown) || wp == VK_F11) { app.ToggleFullscreen(); return 0; }
     if (wp == VK_ESCAPE) {
         if (app.ui.lensActive) app.SetLensActive(false);
@@ -1618,15 +2168,9 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
         if (app.webtoonMode) app.SchedulePrefetch();
         return 0;
     }
-    if (mm::MatchesKeybind(c.kbPageJumpFwd, vk, ctrlDown, shiftDown, altDown) ||
-        (!ctrlDown && !shiftDown && !altDown && wp == VK_SPACE)) {
+    if (!ctrlDown && !shiftDown && !altDown && wp == VK_SPACE) {
         if (app.webtoonMode) app.IssueScrollStep(0.0, vh * 0.9);
         else app.StepPage(1, true);
-        return 0;
-    }
-    if (mm::MatchesKeybind(c.kbPageJumpBack, vk, ctrlDown, shiftDown, altDown)) {
-        if (app.webtoonMode) app.IssueScrollStep(0.0, -vh * 0.9);
-        else app.StepPage(-1, true);
         return 0;
     }
     if (mm::MatchesKeybind(c.kbFirstPage, vk, ctrlDown, shiftDown, altDown)) {

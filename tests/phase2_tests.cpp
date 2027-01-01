@@ -1175,21 +1175,195 @@ void TestAuditFixRegressions() {
               "LoadConfigIni roundtrips kbFavoritesView");
     }
 
-    // 10. Controller parity actions clamp ceiling
+    // 10. Controller parity actions clamp ceiling, defaults, and L3/R3 INI roundtrip
     {
         mm::AppConfig pc;
+        Check(pc.padBtnA == (int)mm::PadAction::MouseLeftClick &&
+                  pc.padBtnL3 == (int)mm::PadAction::None &&
+                  pc.padBtnR3 == (int)mm::PadAction::ToggleZoomLens,
+              "Controller defaults map A=MouseLeftClick, L3=None, R3=ToggleZoomLens");
         pc.padBtnX = (int)mm::PadAction::MarkFavorite;
         pc.padBtnY = (int)mm::PadAction::FavoritesView;
         pc.padBtnBack = (int)mm::PadAction::ToggleZoomLens;
         pc.padBtnStart = (int)mm::PadAction::CycleScaleMode;
-        pc.padBtnA = 99;
+        pc.padBtnL3 = (int)mm::PadAction::MarkFavorite;
+        pc.padBtnR3 = (int)mm::PadAction::MouseLeftClick;
+        pc.padBtnA = (int)mm::PadAction::SearchThumbs; // Disallowed on controller -> resets to None
+        pc.padBtnB = 99;                                // Out of range -> resets to None
         mm::ClampConfig(pc);
         Check(pc.padBtnX == (int)mm::PadAction::MarkFavorite &&
                   pc.padBtnY == (int)mm::PadAction::FavoritesView &&
                   pc.padBtnBack == (int)mm::PadAction::ToggleZoomLens &&
                   pc.padBtnStart == (int)mm::PadAction::CycleScaleMode &&
-                  pc.padBtnA == (int)mm::PadAction::CycleScaleMode,
-              "ClampConfig allows new PadAction entries through CycleScaleMode (15)");
+                  pc.padBtnA == (int)mm::PadAction::None &&
+                  pc.padBtnB == (int)mm::PadAction::None,
+              "ClampConfig resets disallowed and out-of-range controller bindings to None");
+        std::wstring pini = MakeTempFilePathW(L"pad_l3r3.ini");
+        TempFileGuard piniGuard{ pini };
+        Check(mm::SaveConfigIni(pini, pc), "SaveConfigIni writes btnL3/btnR3");
+        mm::AppConfig ploaded;
+        Check(mm::LoadConfigIni(pini, ploaded) &&
+                  ploaded.padBtnL3 == (int)mm::PadAction::MarkFavorite &&
+                  ploaded.padBtnR3 == (int)mm::PadAction::MouseLeftClick,
+              "LoadConfigIni roundtrips btnL3 and btnR3");
+    }
+
+    // 11. Unified ActionMeta registry, unbound Page Jump + pageJumpCount, and 4-way [Gestures] config
+    {
+        const auto& meta = mm::GetActionMetaList();
+        bool seen[31]{};
+        bool metaOk = (meta.size() == 31);
+        bool noneBothOk = false;
+        bool clickNoGest = false;
+        int padHiddenCount = 0;
+        for (const auto& m : meta) {
+            int id = (int)m.id;
+            if (id < 0 || id > 30 || seen[id] || !m.label || !m.label[0]) {
+                metaOk = false;
+                break;
+            }
+            seen[id] = true;
+            if (m.id == mm::PadAction::None) noneBothOk = (m.allowPad && m.allowGesture);
+            if (m.id == mm::PadAction::MouseLeftClick) clickNoGest = (m.allowPad && !m.allowGesture);
+            bool isFiltered = (m.id == mm::PadAction::SearchThumbs ||
+                               m.id == mm::PadAction::CopyName ||
+                               m.id == mm::PadAction::RecycleImage ||
+                               m.id == mm::PadAction::ToggleLinear ||
+                               m.id == mm::PadAction::ImageProps);
+            if (isFiltered) {
+                if (!m.allowPad && m.allowGesture) padHiddenCount++;
+                else metaOk = false;
+            } else if (!m.allowPad) {
+                metaOk = false;
+            }
+        }
+        Check(metaOk && noneBothOk && clickNoGest && padHiddenCount == 5 &&
+                  mm::IsRepeatablePadAction((int)mm::PadAction::NextPage) &&
+                  mm::IsRepeatablePadAction((int)mm::PadAction::PrevPage) &&
+                  mm::IsRepeatablePadAction((int)mm::PadAction::ScrollDown) &&
+                  mm::IsRepeatablePadAction((int)mm::PadAction::ScrollUp) &&
+                  mm::IsRepeatablePadAction((int)mm::PadAction::PageJumpFwd) &&
+                  mm::IsRepeatablePadAction((int)mm::PadAction::PageJumpBack) &&
+                  !mm::IsRepeatablePadAction((int)mm::PadAction::ToggleFullscreen) &&
+                  !mm::IsRepeatablePadAction((int)mm::PadAction::MouseLeftClick),
+              "GetActionMetaList covers 0..30 uniquely, filters 5 non-pad actions, and flags repeat rules");
+
+        mm::AppConfig gc;
+        Check(gc.pageJumpCount == 10 &&
+                  gc.kbPageJumpFwd == 0 &&
+                  gc.kbPageJumpBack == 0 &&
+                  gc.gestureUp == (int)mm::PadAction::ToggleFullscreen &&
+                  gc.gestureDown == (int)mm::PadAction::SmartThumbsOrBack &&
+                  gc.gestureLeft == (int)mm::PadAction::FavoritesView &&
+                  gc.gestureRight == (int)mm::PadAction::ToggleWebtoon,
+              "Defaults: pageJumpCount=10, kbPageJump unbound, 4-way gestures match spec");
+
+        gc.pageJumpCount = 9999;
+        gc.gestureUp = (int)mm::PadAction::MouseLeftClick;
+        gc.gestureDown = 999;
+        mm::ClampConfig(gc);
+        Check(gc.pageJumpCount == 500 &&
+                  gc.gestureUp == (int)mm::PadAction::None &&
+                  gc.gestureDown == (int)mm::PadAction::None,
+              "ClampConfig clamps pageJumpCount (1..500) and resets disallowed/invalid gestures to None");
+
+        gc.pageJumpCount = 15;
+        gc.gestureThresholdPx = 52;
+        gc.gestureUp = (int)mm::PadAction::PageJumpBack;
+        gc.gestureDown = (int)mm::PadAction::PageJumpFwd;
+        gc.gestureLeft = (int)mm::PadAction::ContextMenu;
+        gc.gestureRight = (int)mm::PadAction::OpenSettings;
+        std::wstring gini = MakeTempFilePathW(L"gestures_cfg.ini");
+        TempFileGuard giniGuard{ gini };
+        Check(mm::SaveConfigIni(gini, gc), "SaveConfigIni writes [Gestures] and pageJumpCount");
+        std::string rawIni;
+        HANDLE hf = CreateFileW(gini.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD fsz = GetFileSize(hf, nullptr), rd = 0;
+            rawIni.resize(fsz);
+            ReadFile(hf, rawIni.data(), fsz, &rd, nullptr);
+            CloseHandle(hf);
+        }
+        Check(rawIni.find("[Gestures]") != std::string::npos &&
+                  rawIni.find("gestureThresholdPx=") == std::string::npos &&
+                  rawIni.find("thresholdPx=52") != std::string::npos &&
+                  rawIni.find("pageJumpCount=15") != std::string::npos,
+              "SaveConfigIni stores thresholdPx only under [Gestures] (not duplicated in [Scroll])");
+
+        mm::AppConfig gloaded;
+        Check(mm::LoadConfigIni(gini, gloaded) &&
+                  gloaded.pageJumpCount == 15 &&
+                  gloaded.gestureThresholdPx == 52 &&
+                  gloaded.gestureUp == (int)mm::PadAction::PageJumpBack &&
+                  gloaded.gestureDown == (int)mm::PadAction::PageJumpFwd &&
+                  gloaded.gestureLeft == (int)mm::PadAction::ContextMenu &&
+                  gloaded.gestureRight == (int)mm::PadAction::OpenSettings,
+              "LoadConfigIni roundtrips [Gestures] and pageJumpCount");
+
+        // Legacy [Scroll] gestureThresholdPx fallback when [Gestures] is absent
+        std::wstring legIni = MakeTempFilePathW(L"gestures_legacy.ini");
+        TempFileGuard legGuard{ legIni };
+        const char* legContent = "[Scroll]\r\ngestureThresholdPx=47\r\n";
+        HANDLE lf = CreateFileW(legIni.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD lw = 0;
+        if (lf != INVALID_HANDLE_VALUE) { WriteFile(lf, legContent, (DWORD)strlen(legContent), &lw, nullptr); CloseHandle(lf); }
+        mm::AppConfig legLoaded;
+        Check(mm::LoadConfigIni(legIni, legLoaded) && legLoaded.gestureThresholdPx == 47,
+              "LoadConfigIni falls back to legacy [Scroll] gestureThresholdPx when [Gestures] absent");
+
+        // Precedence: [Gestures] thresholdPx wins even when [Scroll] appears after [Gestures]
+        std::wstring precIni = MakeTempFilePathW(L"gestures_prec.ini");
+        TempFileGuard precGuard{ precIni };
+        const char* precContent = "[Gestures]\r\nthresholdPx=61\r\n[Scroll]\r\ngestureThresholdPx=47\r\n";
+        HANDLE pf = CreateFileW(precIni.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        DWORD pw2 = 0;
+        if (pf != INVALID_HANDLE_VALUE) { WriteFile(pf, precContent, (DWORD)strlen(precContent), &pw2, nullptr); CloseHandle(pf); }
+        mm::AppConfig precLoaded;
+        Check(mm::LoadConfigIni(precIni, precLoaded) && precLoaded.gestureThresholdPx == 61,
+              "LoadConfigIni prefers [Gestures] thresholdPx over legacy [Scroll] gestureThresholdPx");
+    }
+
+    // 12. Right-stick radial cubic cursor curve & padRightStickSpeed clamp/INI roundtrip
+    {
+        double ox = 9.0, oy = 9.0;
+        mm::GamepadInput::ShapeRadialCursorStick(0.10, 0.10, 0.22, ox, oy);
+        Check(ox == 0.0 && oy == 0.0,
+              "ShapeRadialCursorStick zeroes input inside radial deadzone");
+
+        // Diagonal full tilt (1, 1) has magnitude capped at 1.0 (no sqrt(2) boost)
+        double dx = 0.0, dy = 0.0;
+        mm::GamepadInput::ShapeRadialCursorStick(1.0, 1.0, 0.22, dx, dy);
+        double dMag = std::hypot(dx, dy);
+        Check(std::fabs(dMag - 1.0) < 1e-6 && std::fabs(dx - dy) < 1e-6,
+              "ShapeRadialCursorStick caps diagonal full-tilt magnitude at 1.0");
+
+        // Mid-tilt blended cubic response is strictly smaller than linear & monotonic
+        double mx1 = 0.0, my1 = 0.0, mx2 = 0.0, my2 = 0.0;
+        mm::GamepadInput::ShapeRadialCursorStick(0.45, 0.0, 0.22, mx1, my1);
+        mm::GamepadInput::ShapeRadialCursorStick(0.75, 0.0, 0.22, mx2, my2);
+        double linMid = (0.45 - 0.22) / (1.0 - 0.22);
+        Check(mx1 > 0.0 && mx1 < linMid && mx2 > mx1 && std::fabs(my1) < 1e-9,
+              "ShapeRadialCursorStick gives gentle monotonic cubic precision at mid-tilt");
+
+        mm::AppConfig rc;
+        Check(std::fabs(rc.padRightStickSpeed - 700.0) < 0.01,
+              "padRightStickSpeed defaults to 700 px/s");
+        rc.padRightStickSpeed = 50.0;
+        mm::ClampConfig(rc);
+        Check(std::fabs(rc.padRightStickSpeed - 200.0) < 0.01,
+              "ClampConfig floors padRightStickSpeed at 200");
+        rc.padRightStickSpeed = 9000.0;
+        mm::ClampConfig(rc);
+        Check(std::fabs(rc.padRightStickSpeed - 2500.0) < 0.01,
+              "ClampConfig caps padRightStickSpeed at 2500");
+
+        rc.padRightStickSpeed = 1000.0;
+        std::wstring rini = MakeTempFilePathW(L"rstick_speed.ini");
+        TempFileGuard riniGuard{ rini };
+        Check(mm::SaveConfigIni(rini, rc), "SaveConfigIni writes rightStickSpeed");
+        mm::AppConfig rloaded;
+        Check(mm::LoadConfigIni(rini, rloaded) && std::fabs(rloaded.padRightStickSpeed - 1000.0) < 0.01,
+              "LoadConfigIni roundtrips rightStickSpeed");
     }
 }
 

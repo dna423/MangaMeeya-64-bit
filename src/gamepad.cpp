@@ -34,6 +34,8 @@ constexpr uint16_t kBtnDpadLeft  = 0x0004u;
 constexpr uint16_t kBtnDpadRight = 0x0008u;
 constexpr uint16_t kBtnStart     = 0x0010u;
 constexpr uint16_t kBtnBack      = 0x0020u;
+constexpr uint16_t kBtnLThumb    = 0x0040u;
+constexpr uint16_t kBtnRThumb    = 0x0080u;
 constexpr uint16_t kBtnLB        = 0x0100u;
 constexpr uint16_t kBtnRB        = 0x0200u;
 constexpr uint16_t kBtnA         = 0x1000u;
@@ -120,6 +122,21 @@ void GamepadInput::ApplyStickLock(double rawX, double rawY, double deadzone,
         outY = sy;
         allowDigitalX = true;
     }
+}
+
+void GamepadInput::ShapeRadialCursorStick(double rawX, double rawY, double deadzone,
+                                          double& outX, double& outY) {
+    double dz = std::clamp(deadzone, 0.05, 0.55);
+    double mag = std::hypot(rawX, rawY);
+    if (mag <= dz) {
+        outX = 0.0;
+        outY = 0.0;
+        return;
+    }
+    double norm = (std::min(1.0, mag) - dz) / (1.0 - dz);
+    double shaped = 0.12 * norm + 0.88 * norm * norm * norm;
+    outX = (rawX / mag) * shaped;
+    outY = (rawY / mag) * shaped;
 }
 
 double GamepadInput::StepAnalogVelocity(double curVel, double targetVel,
@@ -213,6 +230,12 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
             held.stickX = cachedEvents_.stickX;
             held.stickY = cachedEvents_.stickY;
             held.stickActive = cachedEvents_.stickActive;
+            held.rightStickX = cachedEvents_.rightStickX;
+            held.rightStickY = cachedEvents_.rightStickY;
+            held.rightStickActive = cachedEvents_.rightStickActive;
+            held.buttonsHeldMask = cachedEvents_.buttonsHeldMask;
+            held.ltHeld = cachedEvents_.ltHeld;
+            held.rtHeld = cachedEvents_.rtHeld;
             held.dpadHeld = cachedEvents_.dpadHeld;
             return held;
         }
@@ -272,8 +295,13 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
     ev.btnY     = (pressed & kBtnY) != 0;
     ev.btnStart = (pressed & kBtnStart) != 0;
     ev.btnBack  = (pressed & kBtnBack) != 0;
+    ev.btnL3    = (pressed & kBtnLThumb) != 0;
+    ev.btnR3    = (pressed & kBtnRThumb) != 0;
     ev.btnRT    = (rt && !prevRt_);
     ev.btnLT    = (lt && !prevLt_);
+    ev.buttonsHeldMask = b;
+    ev.ltHeld   = lt;
+    ev.rtHeld   = rt;
 
     double rawX = (double)g.sThumbLX / 32767.0;
     double rawY = -(double)g.sThumbLY / 32767.0;
@@ -285,6 +313,12 @@ GamepadEvents GamepadInput::Poll(double nowSec, bool enabled, bool windowFocused
     // Distinct edge+repeat page flips for left stick horizontal (> 0.55 raw magnitude)
     ev.stickRightStep = fireRepeat(6, allowDigitalX && rawX > kStickDigitalThresh);
     ev.stickLeftStep  = fireRepeat(7, allowDigitalX && rawX < -kStickDigitalThresh);
+
+    // Right analog stick (radial blended-cubic curve for precise 2D cursor control)
+    double rawRX = (double)g.sThumbRX / 32767.0;
+    double rawRY = -(double)g.sThumbRY / 32767.0;
+    ShapeRadialCursorStick(rawRX, rawRY, deadzone, ev.rightStickX, ev.rightStickY);
+    ev.rightStickActive = (std::fabs(ev.rightStickX) > 0.001 || std::fabs(ev.rightStickY) > 0.001);
 
     prevButtons_ = b;
     prevLt_ = lt;

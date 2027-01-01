@@ -36,9 +36,9 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 - **Two-Tier LRU Cache & Smart Eviction:** Tier-1 decoded `BGRA8` RAM cache + Tier-2 compressed bytes cache, single-pass batching for solid `.7z`/`.rar` archives, sibling edge preloading for seamless `Shift+Left` / `Shift+Right` archive hopping, folder-scoped eviction with a 15-container cap (keeping head/tail warm on older containers), flat off-screen thumbnail preload eviction (both Tier-1 and Tier-2), and `SQLite WAL` thumbnail store.
 - **Smooth Damped Scrolling, Custom Scrollbars & Scrub Bar:** Velocity-continuous damped scrolling with bounded inertial release coast, rate-matched arrow-key repeat pacing (zero 144 Hz sawtooth), MangaMeeya-style **Fit Width** (no-margin cover) + **Viewing Position** presets + wide-only vertical-to-horizontal panning, independent thumbnail scroll speed, custom dark Direct2D scrollbar (always visible in Thumbnail View; `View → Sidebar`: `None` / `Auto-Hide` / `Show` in Image View), and an auto-hiding scrub/jump bar dockable to Bottom, Left, or Right (drag-to-scrub pages or `%` progress in Webtoon mode).
 - **Non-Destructive Rotate (`R` / `Shift+R`) with Persistent Memory:** Zero-copy GPU UV rotation (`0° / 90° / 180° / 270° CW/CCW`, non-Webtoon) saved separately in `rotations.txt` by content **SHA-256** — survives clearing `thumbs.db`, renaming archives, or moving drives.
-- **Full-Resolution Zoom Lens (`Middle Click`):** Toggle a circular magnifying loupe (royal-blue ring) that replaces the cursor while active inside Image View. Samples directly from the full-resolution decoded frame (including rotated pages, two-page spreads, Webtoon strips, and live animations) with `Ctrl + Mouse Wheel` live magnification (`1.2x–8.0x`). Diameter (`80–600 px`), default zoom, and keybind (`MButton`, side buttons, or any key) are configurable in **Settings**.
-- **Lazy XInput Gamepad Support:** Dynamically loads `xinput1_4.dll` (`xinput9_1_0.dll` fallback, zero static import) for Xbox / Steam Deck / XInput controllers. Scans empty slots only every `1.5 s` and uses `0%` CPU when disconnected or unfocused. Diagonals are locked off by default (first direction/axis wins; toggleable via **Allow diagonal inputs**), with separate stick/D-Pad sensitivity & acceleration plus 16 remappable actions (incl. `Mark Favorite`, `Favorites View`, `Zoom Lens (toggle)`, and `Cycle Scale Mode`). Rebinding `RB`/`LB`/`RT`/`LT` overrides their Thumbnail View defaults cleanly, and toggle actions fire once per press without hold-repeat spam.
-- **Tabbed Settings, Editable Keybinds & Controller Tab:** Native Windows 10/11 Common Controls v6 styling with seamless tab surfaces, organized into **General** (incl. Zoom Lens size/zoom), **Smooth Scroll** (with nested **Normal | Webtoon | Thumbnails** tabs, unit-aware Literal Pixels limits up to 10,000 px, and session-remembered tab/profile), **Webtoon**, **Memory**, **Keybinds** (28 shortcuts in a `2 × 14` grid including rebindable `/`, `Shift+R`, `Ctrl+F`, and `MButton`/`XButton` mouse capture), and **Controller** tabs. Atomic PID-qualified writes protect `config.ini` and `rotations.txt` against truncation on abrupt exit.
+- **Full-Resolution Zoom Lens (`Middle Click`):** Toggle a circular magnifying loupe (royal-blue ring) that replaces the cursor while active inside Image View. Samples directly from the full-resolution decoded frame (including rotated pages, two-page spreads, Webtoon strips, and eager/streaming live animations) with `Ctrl + Mouse Wheel` live magnification (`1.2x–8.0x`). Instant double-click re-toggling is supported. Diameter (`80–600 px`), default zoom, and keybind (`MButton`, side buttons, or any key) are configurable in **Settings**.
+- **Lazy XInput Gamepad Support & Cursor Control:** Dynamically loads `xinput1_4.dll` (`xinput9_1_0.dll` fallback, zero static import) for Xbox / Steam Deck / XInput controllers. Scans empty slots only every `1.5 s` and uses `0%` CPU when disconnected or unfocused. Features a radial blended-cubic **Right-Stick cursor** (active inside menus & dialogs with safe visible-window and popup clamping, caption-button routing, and preset speed dropdown: `Slow` / `Normal` / `Fast` / `Very Fast`), hold-to-drag `Left Click (Cursor)` on `A` (with D-Pad-vs-cursor latch in Thumbnail View), **Left-Stick** wheel scrolling inside menus/dialogs, extended **D-Pad** navigation on hovered controls and open dropdowns, `L3`/`R3` bindings, and 25 controller-mappable actions from the unified action registry. Diagonals are locked off by default (**Allow diagonal D-Pad / Stick**).
+- **Tabbed Settings, Editable Keybinds, Gestures & Controller Tabs:** Native Windows 10/11 Common Controls v6 styling with lazy tab loading and idle background pre-warming (plus lazy action dropdowns for fast opening), organized into **General** (incl. Zoom Lens size/zoom), **Smooth Scroll** (with nested **Normal | Webtoon | Thumbnails** tabs, unit-aware Literal Pixels limits up to 10,000 px, and session-remembered tab/profile), **Webtoon**, **Memory**, **Keybinds** (28 shortcuts in a `2 × 14` grid incl. rebindable `/`, `Shift+R`, `Ctrl+F`, `Jump X p. fwd` / back, and `MButton`/`XButton` capture), **Gestures** (4-way right-drag gesture mapping + DPI-scaled threshold across 30 unified actions), and **Controller** tabs. Atomic PID-qualified writes protect `config.ini` and `rotations.txt` against truncation on abrupt exit.
 - **Fast Cold Launch (~230–260 ms to First Image):** Parallel Page 0 preload + split `D3D11CreateDevice` / `AttachWindow` init, lazy SQLite open on `ImageView` launches, and one-shot `Present(0, 0)` on Frame 1. Includes a permanent `--profile-startup` flag for benchmarking.
 - **Clean Windows Integration:**
   - Right-click Explorer context menu for **archives & folders** (`File → Register Explorer Context Menu`); opening, dragging, or pressing `Enter` on a folder always enters Thumbnail View directly.
@@ -52,7 +52,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 
 ## Download & Quick Start
 
-Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.5`)**](../../releases):
+Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.6`)**](../../releases):
 
 1. Extract `MangaMeeyaX64.zip` anywhere.
 2. Run `MangaMeeyaX64.exe`.
@@ -90,11 +90,14 @@ Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.5`)**](..
 
 ### Gamepad Controls (XInput / Xbox / Steam Deck)
 
-All button mappings and stick/D-Pad speeds are customizable under **Options → Settings → Controller** (including `Mark Favorite`, `Favorites View`, `Zoom Lens (toggle)`, and `Cycle Scale Mode`). Diagonal inputs are disabled by default (first direction/axis wins so thumb roll does not flip pages; toggleable via **Allow diagonal inputs**). In Thumbnail View, the D-Pad always moves selection like arrow keys, `A` opens, `B` goes back, and `RB`/`LB`/`LT`/`RT` respect rebinds cleanly. *(On Steam Deck, use the right trackpad as mouse for menus.)*
+All button mappings, Right-Stick cursor speed presets, and stick/D-Pad physics are customizable under **Options → Settings → Controller** (25 controller actions from the unified action registry). Diagonal inputs are disabled by default (**Allow diagonal D-Pad / Stick**). Right Stick moves the cursor across windows, menus, and dialogs (clamped to the visible window plus open dropdowns/menus); hold `A` to click/drag, or use `B` to close an active menu/dialog/dropdown. In Thumbnail View, the D-Pad selects items and `A` opens the selected item (or clicks under the cursor after moving the Right Stick or mouse).
 
 | Action (Image View Default) | Input |
 | --- | --- |
-| Next / Previous Page | `A` / `RB` / `D-Pad Right` / `Stick Right` — `LB` / `D-Pad Left` / `Stick Left` |
+| Left Click (Cursor) / Confirm Dropdown / Open Selected Thumbnail | `A` |
+| Right-Stick Cursor (radial cubic curve, menus & dialogs) | `Right Analog Stick` |
+| Toggle Zoom Lens | `R3` (Right Stick click) |
+| Next / Previous Page | `RB` / `D-Pad Right` / `Stick Right` — `LB` / `D-Pad Left` / `Stick Left` |
 | Prev / Next Archive or Folder | `LT` / `RT` |
 | Scroll Page / Strip | `D-Pad Up` / `D-Pad Down` or `Left Analog Stick` |
 | Back / Parent Folder Thumbnails | `B` |
@@ -107,7 +110,7 @@ All button mappings and stick/D-Pad speeds are customizable under **Options → 
 
 ## Building from Source
 
-Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.50.0` (matching the `v1.5` release train). All third-party libraries are linked statically except `7z.dll`:
+Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.60.0` (matching the `v1.6` release train). All third-party libraries are linked statically except `7z.dll`:
 
 | Dependency | Directory | Pinned Version |
 | --- | --- | --- |

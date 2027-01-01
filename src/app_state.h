@@ -78,6 +78,7 @@ constexpr UINT WM_APP_PAGE_DECODED = WM_APP + 10;
 constexpr UINT WM_APP_THUMB_DECODED = WM_APP + 11;
 constexpr UINT WM_APP_SEARCH_BATCH = WM_APP + 12;
 constexpr UINT WM_APP_SEARCH_READINGS = WM_APP + 13;
+constexpr UINT WM_APP_SHOW_CTX_MENU = WM_APP + 14;
 constexpr UINT IDC_THUMB_SEARCH_EDIT = 4001;
 constexpr UINT_PTR kAnimModalTimerId = 9101;
 constexpr ULONG_PTR kCopyDataOpenTag = 0x4D4D5836UL; // "MMX6"
@@ -176,6 +177,16 @@ public:
         double stickVelX = 0.0;
         double stickVelY = 0.0;
         bool stickMoving = false;
+        double rightStickVelX = 0.0;
+        double rightStickVelY = 0.0;
+        double cursorAccumX = 0.0;
+        double cursorAccumY = 0.0;
+        bool rightStickMoving = false;
+        bool mouseLeftDown = false;
+        double modalLastTickSec = 0.0;
+        bool modalNavUsedDpad = false;
+        bool thumbNavUsedDpad = false;
+        double modalWheelAccum = 0.0;
         bool dpadScrollActive = false;
     };
 
@@ -434,6 +445,7 @@ public:
     void RotateCurrentPage(int delta);
     void RotateCurrentPageCW();
     void StepPage(int delta, bool allowContinuous = true);
+    void JumpPages(int signedCount);
     void CopyCurrentName(bool fullPath = false);
     void DeleteCurrentTarget();
 
@@ -535,5 +547,8 @@ public:
     void ShowThumbContextMenu(POINT screenPt);
     void HandleCommand(UINT id);
     void ExecutePadAction(int action, bool isRepeat = false);
+    void PerformGamepadLeftClick();
+    void ReleaseGamepadMouseLeft();
     void UpdateGamepad(double now, double frameDt);
+    void UpdateGamepadModal(double now, double frameDt);
 };

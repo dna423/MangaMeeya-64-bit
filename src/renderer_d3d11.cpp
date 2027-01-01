@@ -2081,6 +2081,20 @@ bool RendererD3D11::RecreateDevice(std::string& errOut) {
     return impl_->CreatePipeline(errOut);
 }
 
+namespace {
+
+const DecodedFrame* ResolveActivePageFrame(const PageInput& pg) {
+    if (pg.animFrameOverride) return pg.animFrameOverride;
+    if (pg.frame && pg.frame->anim && !pg.frame->anim->frames.empty()) {
+        int total = 1 + (int)pg.frame->anim->frames.size();
+        int idx = ((pg.animFrameIdx % total) + total) % total;
+        return (idx == 0) ? pg.frame.get() : &pg.frame->anim->frames[(size_t)(idx - 1)];
+    }
+    return pg.frame.get();
+}
+
+} // namespace
+
 bool RendererD3D11::RenderSinglePage(
     const PageInput& page,
     int dstW,
@@ -2105,8 +2119,10 @@ bool RendererD3D11::RenderSinglePage(
         int preH = odd ? dstW : dstH;
         double drawX0 = (dstW < impl_->vpW) ? std::floor((impl_->vpW - dstW) * 0.5) : -std::floor(scrollX);
         double drawY0 = (dstH < impl_->vpH) ? std::floor((impl_->vpH - dstH) * 0.5) : -std::floor(scrollY);
-        const DecodedFrame* lensSrc = page.animFrameOverride ? page.animFrameOverride : page.frame.get();
-        lensPages.push_back({ lensSrc, (float)drawX0, (float)drawY0, (float)dstW, (float)dstH, rot });
+        const DecodedFrame* lensSrc = ResolveActivePageFrame(page);
+        if (lensSrc && !lensSrc->bgra.empty()) {
+            lensPages.push_back({ lensSrc, (float)drawX0, (float)drawY0, (float)dstW, (float)dstH, rot });
+        }
 
         auto pushRotatedRect = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen, bool forceBilinear = false) {
             float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
@@ -2203,7 +2219,7 @@ bool RendererD3D11::RenderTwoPageSpread(
     auto collectOne = [&](const PageInput& pg, int dw, int dh, double px0, double py0, int animSlotIdx) {
         if (!pg.frame || dw <= 0 || dh <= 0) return;
         int rot = (int)(pg.rotation & 3u);
-        const DecodedFrame* lensSrc = pg.animFrameOverride ? pg.animFrameOverride : pg.frame.get();
+        const DecodedFrame* lensSrc = ResolveActivePageFrame(pg);
         if (lensSrc && !lensSrc->bgra.empty()) {
             lensPages.push_back({ lensSrc, (float)px0, (float)py0, (float)dw, (float)dh, rot });
         }
@@ -2313,7 +2329,7 @@ bool RendererD3D11::RenderWebtoonStrip(
 
         int dstW = item.scaledW;
         int dstH = (int)std::min<int64_t>(item.scaledH, 200000); // Per-page safety ceiling
-        const DecodedFrame* lensSrc = pg.animFrameOverride ? pg.animFrameOverride : pg.frame.get();
+        const DecodedFrame* lensSrc = ResolveActivePageFrame(pg);
         if (lensSrc && !lensSrc->bgra.empty()) {
             lensPages.push_back({ lensSrc, (float)drawX0, (float)py0, (float)dstW, (float)dstH, 0 });
         }

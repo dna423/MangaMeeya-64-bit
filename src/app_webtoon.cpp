@@ -549,10 +549,10 @@ bool ViewerApp::IsInScrubRevealZone(int mx, int my) const {
     if (cfg.scrubBarEdge == 0 || viewMode != AppViewMode::ImageView || doc.pages.empty()) return false;
     int vw = std::max(1, renderer.ViewportW());
     int vh = std::max(1, renderer.ViewportH());
-    constexpr int kZonePx = 64;
-    if (cfg.scrubBarEdge == 1) return my >= vh - kZonePx;
-    if (cfg.scrubBarEdge == 2) return mx <= kZonePx;
-    if (cfg.scrubBarEdge == 3) return mx >= vw - kZonePx;
+    const int zonePx = std::max(64, (int)std::lround(64.0f * renderer.DpiScale()));
+    if (cfg.scrubBarEdge == 1) return my >= vh - zonePx;
+    if (cfg.scrubBarEdge == 2) return mx <= zonePx;
+    if (cfg.scrubBarEdge == 3) return mx >= vw - zonePx;
     return false;
 }
 
@@ -735,6 +735,9 @@ void ViewerApp::ResetAllAnimTracks() {
 
 void ViewerApp::BeginModalAnim() {
     anim.modalDepth++;
+    pad.modalLastTickSec = 0.0;
+    pad.modalNavUsedDpad = false;
+    pad.modalWheelAccum = 0.0;
     if (anim.modalDepth == 1 && hwnd) {
         SetTimer(hwnd, kAnimModalTimerId, 16, nullptr);
     }
@@ -742,6 +745,9 @@ void ViewerApp::BeginModalAnim() {
 
 void ViewerApp::EndModalAnim() {
     if (anim.modalDepth > 0) anim.modalDepth--;
+    pad.modalLastTickSec = 0.0;
+    pad.modalNavUsedDpad = false;
+    pad.modalWheelAccum = 0.0;
     if (anim.modalDepth == 0 && hwnd) {
         KillTimer(hwnd, kAnimModalTimerId);
     }

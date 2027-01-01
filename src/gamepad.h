@@ -28,11 +28,19 @@ struct GamepadEvents {
     bool btnRT = false;           // edge
     bool btnStart = false;        // edge
     bool btnBack = false;         // edge
+    bool btnL3 = false;           // edge (left stick press)
+    bool btnR3 = false;           // edge (right stick press)
+    uint16_t buttonsHeldMask = 0; // raw XInput wButtons bitmask currently held down
+    bool ltHeld = false;          // true while left trigger >= threshold
+    bool rtHeld = false;          // true while right trigger >= threshold
     bool stickLeftStep = false;   // left stick X < -thresh (edge + repeat for page flip)
     bool stickRightStep = false;  // left stick X > +thresh (edge + repeat for page flip)
     double stickX = 0.0;          // Left analog [-1..1] with configurable deadzone & quadratic curve
     double stickY = 0.0;          // Left analog [-1..1] (positive = down)
     bool stickActive = false;     // True while stick is pushed beyond deadzone
+    double rightStickX = 0.0;     // Right analog [-1..1] (always allows 2D diagonals for cursor movement)
+    double rightStickY = 0.0;     // Right analog [-1..1] (positive = down)
+    bool rightStickActive = false;// True while right stick is pushed beyond deadzone
 };
 
 class GamepadInput {
@@ -55,6 +63,9 @@ public:
                                bool stickXIsDigital, bool allowDiagonals,
                                int& lockedAxis, double& outX, double& outY,
                                bool& allowDigitalX);
+    // Pure radial blended-cubic curve for cursor control (0.12*norm + 0.88*norm^3, no sqrt(2) diagonal boost).
+    static void ShapeRadialCursorStick(double rawX, double rawY, double deadzone,
+                                       double& outX, double& outY);
     // Pure velocity stepper: snappy accel/reversal, smooth exponential coast on release/ease-back.
     static double StepAnalogVelocity(double curVel, double targetVel,
                                      double accelPxPerSec2, double frameDt,

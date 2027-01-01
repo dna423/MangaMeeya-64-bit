@@ -89,6 +89,7 @@ void ClampConfig(AppConfig& c) {
     c.twoPageGapPx = std::clamp(c.twoPageGapPx, 0, 64);
     c.lensSizePx = std::clamp(c.lensSizePx, 80, 600);
     c.lensZoom = std::clamp(c.lensZoom, 1.2f, 8.0f);
+    c.pageJumpCount = std::clamp(c.pageJumpCount, 1, 500);
     c.winW = std::clamp(c.winW, 320, 16384);
     c.winH = std::clamp(c.winH, 240, 16384);
     c.winMaximized = std::clamp(c.winMaximized, 0, 1);
@@ -120,17 +121,33 @@ void ClampConfig(AppConfig& c) {
     c.gamepadEnabled = std::clamp(c.gamepadEnabled, 0, 1);
     c.padStickMaxSpeed = std::clamp(c.padStickMaxSpeed, 50.0, 20000.0);
     c.padStickAccel = std::clamp(c.padStickAccel, 100.0, 100000.0);
+    c.padRightStickSpeed = std::clamp(c.padRightStickSpeed, 200.0, 2500.0);
     c.padStickDeadzone = std::clamp(c.padStickDeadzone, 0.05, 0.55);
     c.padStickXMode = std::clamp(c.padStickXMode, 0, 1);
     c.padAllowDiagonals = std::clamp(c.padAllowDiagonals, 0, 1);
     c.padDpadScrollPct = std::clamp(c.padDpadScrollPct, 1, 200);
     c.padDpadAccel = std::clamp(c.padDpadAccel, 100.0, 100000.0);
     c.padDpadMaxSpeed = std::clamp(c.padDpadMaxSpeed, 0.0, 100000.0);
-    auto clampAct = [](int& a) { a = std::clamp(a, 0, (int)PadAction::CycleScaleMode); };
+    auto clampAct = [](int& a) {
+        bool ok = false;
+        for (const auto& m : GetActionMetaList()) {
+            if ((int)m.id == a && m.allowPad) { ok = true; break; }
+        }
+        if (!ok) a = (int)PadAction::None;
+    };
     clampAct(c.padBtnA); clampAct(c.padBtnB); clampAct(c.padBtnX); clampAct(c.padBtnY);
     clampAct(c.padBtnLB); clampAct(c.padBtnRB); clampAct(c.padBtnLT); clampAct(c.padBtnRT);
     clampAct(c.padBtnStart); clampAct(c.padBtnBack);
+    clampAct(c.padBtnL3); clampAct(c.padBtnR3);
     clampAct(c.padDpadUp); clampAct(c.padDpadDown); clampAct(c.padDpadLeft); clampAct(c.padDpadRight);
+    auto clampGest = [](int& a) {
+        bool ok = false;
+        for (const auto& m : GetActionMetaList()) {
+            if ((int)m.id == a && m.allowGesture) { ok = true; break; }
+        }
+        if (!ok) a = (int)PadAction::None;
+    };
+    clampGest(c.gestureUp); clampGest(c.gestureDown); clampGest(c.gestureLeft); clampGest(c.gestureRight);
     c.thumbColumn = std::clamp(c.thumbColumn, 1, 20);
     c.thumbWidth = std::clamp(c.thumbWidth, 48, 1024);
     c.thumbHeight = std::clamp(c.thumbHeight, 48, 1024);
@@ -252,7 +269,51 @@ uint32_t Win32BgrToRgb(int colorref) {
 
 } // namespace
 
-// 2. Keybind Helpers
+// 2. Keybind & Unified Action Helpers
+const std::vector<ActionMeta>& GetActionMetaList() {
+    static const std::vector<ActionMeta> kList = {
+        { PadAction::None,              L"None",                      true, true,  false },
+        { PadAction::NextPage,          L"Next Page",                 true, true,  true  },
+        { PadAction::PrevPage,          L"Prev Page",                 true, true,  true  },
+        { PadAction::ScrollDown,        L"Scroll Down",               true, true,  true  },
+        { PadAction::ScrollUp,          L"Scroll Up",                 true, true,  true  },
+        { PadAction::NextContainer,     L"Next Zip/Folder",           true, true,  false },
+        { PadAction::PrevContainer,     L"Prev Zip/Folder",           true, true,  false },
+        { PadAction::DrillUp,           L"Back / Parent Grid",        true, true,  false },
+        { PadAction::ToggleThumbs,      L"Toggle Thumbnails",         true, true,  false },
+        { PadAction::ToggleWebtoon,     L"Toggle Webtoon",            true, true,  false },
+        { PadAction::ToggleFullscreen,  L"Toggle Fullscreen",         true, true,  false },
+        { PadAction::RotateCW,          L"Rotate 90\u00B0 CW",        true, true,  false },
+        { PadAction::MarkFavorite,      L"Mark Favorite",             true, true,  false },
+        { PadAction::FavoritesView,     L"Favorites View",            true, true,  false },
+        { PadAction::ToggleZoomLens,    L"Zoom Lens (toggle)",        true, true,  false },
+        { PadAction::CycleScaleMode,    L"Cycle Scale Mode",          true, true,  false },
+        { PadAction::MouseLeftClick,    L"Left Click (Cursor)",       true, false, false },
+        { PadAction::SmartThumbsOrBack, L"Thumbnails / Back (Smart)", true, true,  false },
+        { PadAction::RotateCCW,         L"Rotate 90\u00B0 CCW",       true, true,  false },
+        { PadAction::ToggleTwoPage,     L"Two-Page Spread",           true, true,  false },
+        { PadAction::ToggleLinear,      L"Linear Lanczos-3",          false, true,  false },
+        { PadAction::PageJumpFwd,       L"Jump Forward X Pages",      true,  true,  true  },
+        { PadAction::PageJumpBack,      L"Jump Back X Pages",         true,  true,  true  },
+        { PadAction::FirstPage,         L"First Page",                true,  true,  false },
+        { PadAction::LastPage,          L"Last Page",                 true,  true,  false },
+        { PadAction::ImageProps,        L"Image Properties",          false, true,  false },
+        { PadAction::OpenSettings,      L"Open Settings",             true,  true,  false },
+        { PadAction::ContextMenu,       L"Context Menu",              true,  true,  false },
+        { PadAction::CopyName,          L"Copy Archive/Folder Name",  false, true,  false },
+        { PadAction::RecycleImage,      L"Recycle Loose Image",       false, true,  false },
+        { PadAction::SearchThumbs,      L"Search Thumbnails (Ctrl+F)",false, true,  false },
+    };
+    return kList;
+}
+
+bool IsRepeatablePadAction(int action) {
+    for (const auto& m : GetActionMetaList()) {
+        if ((int)m.id == action) return m.repeatable;
+    }
+    return false;
+}
+
 std::string FormatKeybind(uint32_t kb) {
     uint32_t vk = kb & kKeyVkMask;
     if (vk == 0) return "None";
@@ -326,12 +387,23 @@ void ResetDefaultKeybinds(AppConfig& cfg) {
     cfg.kbFavoritesView  = def.kbFavoritesView;
     cfg.kbSearch         = def.kbSearch;
     cfg.kbZoomLens       = def.kbZoomLens;
+    cfg.pageJumpCount    = def.pageJumpCount;
+}
+
+void ResetDefaultGestures(AppConfig& cfg) {
+    AppConfig def;
+    cfg.gestureThresholdPx = def.gestureThresholdPx;
+    cfg.gestureUp = def.gestureUp;
+    cfg.gestureDown = def.gestureDown;
+    cfg.gestureLeft = def.gestureLeft;
+    cfg.gestureRight = def.gestureRight;
 }
 
 void ResetDefaultControllerBindings(AppConfig& cfg) {
     AppConfig def;
     cfg.padStickMaxSpeed = def.padStickMaxSpeed;
     cfg.padStickAccel = def.padStickAccel;
+    cfg.padRightStickSpeed = def.padRightStickSpeed;
     cfg.padStickDeadzone = def.padStickDeadzone;
     cfg.padStickXMode = def.padStickXMode;
     cfg.padAllowDiagonals = def.padAllowDiagonals;
@@ -343,6 +415,7 @@ void ResetDefaultControllerBindings(AppConfig& cfg) {
     cfg.padBtnLB = def.padBtnLB; cfg.padBtnRB = def.padBtnRB;
     cfg.padBtnLT = def.padBtnLT; cfg.padBtnRT = def.padBtnRT;
     cfg.padBtnStart = def.padBtnStart; cfg.padBtnBack = def.padBtnBack;
+    cfg.padBtnL3 = def.padBtnL3; cfg.padBtnR3 = def.padBtnR3;
     cfg.padDpadUp = def.padDpadUp; cfg.padDpadDown = def.padDpadDown;
     cfg.padDpadLeft = def.padDpadLeft; cfg.padDpadRight = def.padDpadRight;
 }
@@ -359,6 +432,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
 
     std::string section;
     bool clearedFavorites = false;
+    bool sawGesturesThreshold = false;
     std::istringstream iss(text);
     std::string line;
     while (std::getline(iss, line)) {
@@ -403,6 +477,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "twoPageGapPx" && ParseInt(val, iv)) cfg.twoPageGapPx = iv;
             else if (key == "lensSizePx" && ParseInt(val, iv)) cfg.lensSizePx = iv;
             else if (key == "lensZoom" && ParseDouble(val, dv)) cfg.lensZoom = (float)dv;
+            else if (key == "pageJumpCount" && ParseInt(val, iv)) cfg.pageJumpCount = iv;
         } else if (section == "Window") {
             if (key == "winX" && ParseInt(val, iv)) cfg.winX = iv;
             else if (key == "winY" && ParseInt(val, iv)) cfg.winY = iv;
@@ -423,8 +498,19 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "holdToScrollEnabled" && ParseInt(val, iv)) cfg.holdToScrollEnabled = iv;
             else if (key == "holdDelayMs" && ParseInt(val, iv)) cfg.holdDelayMs = iv;
             else if (key == "mangaHoldSpeedPxPerSec" && ParseDouble(val, dv)) cfg.mangaHoldSpeedPxPerSec = dv;
-            else if (key == "gestureThresholdPx" && ParseInt(val, iv)) cfg.gestureThresholdPx = iv;
+            else if (key == "gestureThresholdPx" && ParseInt(val, iv)) {
+                if (!sawGesturesThreshold) cfg.gestureThresholdPx = iv;
+            }
             else if (key == "gamepadEnabled" && ParseInt(val, iv)) cfg.gamepadEnabled = iv;
+        } else if (section == "Gestures") {
+            if (key == "up" && ParseInt(val, iv)) cfg.gestureUp = iv;
+            else if (key == "down" && ParseInt(val, iv)) cfg.gestureDown = iv;
+            else if (key == "left" && ParseInt(val, iv)) cfg.gestureLeft = iv;
+            else if (key == "right" && ParseInt(val, iv)) cfg.gestureRight = iv;
+            else if (key == "thresholdPx" && ParseInt(val, iv)) {
+                cfg.gestureThresholdPx = iv;
+                sawGesturesThreshold = true;
+            }
         } else if (section == "Webtoon") {
             if (key == "autoWebtoonRatio" && ParseDouble(val, dv)) cfg.autoWebtoonRatio = (float)dv;
             else if (key == "webtoonFitWidthPct" && ParseInt(val, iv)) cfg.webtoonFitWidthPct = iv;
@@ -502,6 +588,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
         } else if (section == "Controller") {
             if (key == "stickMaxSpeed" && ParseDouble(val, dv)) cfg.padStickMaxSpeed = dv;
             else if (key == "stickAccel" && ParseDouble(val, dv)) cfg.padStickAccel = dv;
+            else if (key == "rightStickSpeed" && ParseDouble(val, dv)) cfg.padRightStickSpeed = dv;
             else if (key == "stickDeadzone" && ParseDouble(val, dv)) cfg.padStickDeadzone = dv;
             else if (key == "stickXMode" && ParseInt(val, iv)) cfg.padStickXMode = iv;
             else if (key == "allowDiagonals" && ParseInt(val, iv)) cfg.padAllowDiagonals = iv;
@@ -518,6 +605,8 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "btnRT" && ParseInt(val, iv)) cfg.padBtnRT = iv;
             else if (key == "btnStart" && ParseInt(val, iv)) cfg.padBtnStart = iv;
             else if (key == "btnBack" && ParseInt(val, iv)) cfg.padBtnBack = iv;
+            else if (key == "btnL3" && ParseInt(val, iv)) cfg.padBtnL3 = iv;
+            else if (key == "btnR3" && ParseInt(val, iv)) cfg.padBtnR3 = iv;
             else if (key == "dpadUp" && ParseInt(val, iv)) cfg.padDpadUp = iv;
             else if (key == "dpadDown" && ParseInt(val, iv)) cfg.padDpadDown = iv;
             else if (key == "dpadLeft" && ParseInt(val, iv)) cfg.padDpadLeft = iv;
@@ -554,6 +643,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "twoPageGapPx=%d\r\n"
         "lensSizePx=%d\r\n"
         "lensZoom=%.2f\r\n"
+        "pageJumpCount=%d\r\n"
         "\r\n[Window]\r\n"
         "winX=%d\r\n"
         "winY=%d\r\n"
@@ -574,8 +664,13 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "holdToScrollEnabled=%d\r\n"
         "holdDelayMs=%d\r\n"
         "mangaHoldSpeedPxPerSec=%.1f\r\n"
-        "gestureThresholdPx=%d\r\n"
         "gamepadEnabled=%d\r\n"
+        "\r\n[Gestures]\r\n"
+        "up=%d\r\n"
+        "down=%d\r\n"
+        "left=%d\r\n"
+        "right=%d\r\n"
+        "thresholdPx=%d\r\n"
         "\r\n[Webtoon]\r\n"
         "autoWebtoonRatio=%.2f\r\n"
         "webtoonFitWidthPct=%d\r\n"
@@ -647,6 +742,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "\r\n[Controller]\r\n"
         "stickMaxSpeed=%.1f\r\n"
         "stickAccel=%.1f\r\n"
+        "rightStickSpeed=%.0f\r\n"
         "stickDeadzone=%.2f\r\n"
         "stickXMode=%d\r\n"
         "allowDiagonals=%d\r\n"
@@ -663,6 +759,8 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "btnRT=%d\r\n"
         "btnStart=%d\r\n"
         "btnBack=%d\r\n"
+        "btnL3=%d\r\n"
+        "btnR3=%d\r\n"
         "dpadUp=%d\r\n"
         "dpadDown=%d\r\n"
         "dpadLeft=%d\r\n"
@@ -673,13 +771,14 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
             c.scaleMode, c.origin, c.viewingPosition, c.centering, c.autoRead, c.continuousBrowsing,
             c.linearLightLanczos, c.antiRinging, c.bgColorRgb & 0xFFFFFFu, c.startFullscreen,
             c.showOsd, c.osdFontSize, c.scrubBarEdge, c.imageSidebarMode, c.twoPageMode, c.twoPageRtl, c.twoPageCoverSingle, c.twoPageGapPx,
-            c.lensSizePx, c.lensZoom,
+            c.lensSizePx, c.lensZoom, c.pageJumpCount,
             c.winX, c.winY, c.winW, c.winH, c.winMaximized, c.allowMultiInstance,
             c.smoothScroll, c.smoothScrollSpeed, c.smoothScrollAccel, c.maxSpeedPxPerSec,
             c.scrollUnit, c.keyBoardHScrollSpeed, c.keyBoardVScrollSpeed,
             c.mouseWheelHScrollSpeed, c.mouseWheelVScrollSpeed,
             c.holdToScrollEnabled, c.holdDelayMs, c.mangaHoldSpeedPxPerSec,
-            c.gestureThresholdPx, c.gamepadEnabled,
+            c.gamepadEnabled,
+            c.gestureUp, c.gestureDown, c.gestureLeft, c.gestureRight, c.gestureThresholdPx,
             c.autoWebtoonRatio, c.webtoonFitWidthPct, c.webtoonScrollStepPct,
             c.webtoonWheelStepPct, c.webtoonHoldSpeedPxPerSec, c.webtoonGapPx,
             c.wtSmoothScroll, c.wtSmoothScrollAccel, c.wtMaxSpeedPxPerSec,
@@ -718,12 +817,13 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
             FormatKeybind(c.kbFavoritesView).c_str(),
             FormatKeybind(c.kbSearch).c_str(),
             FormatKeybind(c.kbZoomLens).c_str(),
-            c.padStickMaxSpeed, c.padStickAccel, c.padStickDeadzone, c.padStickXMode,
+            c.padStickMaxSpeed, c.padStickAccel, c.padRightStickSpeed, c.padStickDeadzone, c.padStickXMode,
             c.padAllowDiagonals,
             c.padDpadScrollPct, c.padDpadAccel, c.padDpadMaxSpeed,
             c.padBtnA, c.padBtnB, c.padBtnX, c.padBtnY,
             c.padBtnLB, c.padBtnRB, c.padBtnLT, c.padBtnRT,
             c.padBtnStart, c.padBtnBack,
+            c.padBtnL3, c.padBtnR3,
             c.padDpadUp, c.padDpadDown, c.padDpadLeft, c.padDpadRight);
     };
     int needed = fmtAll(nullptr, 0);

@@ -19,7 +19,7 @@ constexpr uint32_t MakeKeybind(uint32_t vk, bool ctrl = false, bool shift = fals
            (alt ? kKeyModAlt : 0u);
 }
 
-// Controller button actions (shared by Controller tab & GamepadInput dispatch)
+// Unified action enum shared by Controller & 4-Way Mouse Gestures (preserve exact IDs 0..16!)
 enum class PadAction : int {
     None = 0,
     NextPage = 1,
@@ -37,7 +37,33 @@ enum class PadAction : int {
     FavoritesView = 13,
     ToggleZoomLens = 14,
     CycleScaleMode = 15,
+    MouseLeftClick = 16,
+    SmartThumbsOrBack = 17,
+    RotateCCW = 18,
+    ToggleTwoPage = 19,
+    ToggleLinear = 20,
+    PageJumpFwd = 21,
+    PageJumpBack = 22,
+    FirstPage = 23,
+    LastPage = 24,
+    ImageProps = 25,
+    OpenSettings = 26,
+    ContextMenu = 27,
+    CopyName = 28,
+    RecycleImage = 29,
+    SearchThumbs = 30,
 };
+
+struct ActionMeta {
+    PadAction id;
+    const wchar_t* label;
+    bool allowPad;
+    bool allowGesture;
+    bool repeatable;
+};
+
+const std::vector<ActionMeta>& GetActionMetaList();
+bool IsRepeatablePadAction(int action);
 
 // 1. Application Configuration (defaults mirror MangaMeeya.ini + v2.1 Webtoon/Scroll profile)
 struct AppConfig {
@@ -62,6 +88,7 @@ struct AppConfig {
     int twoPageGapPx = 4;                 // Horizontal gap between spread pages
     int lensSizePx = 240;                 // Zoom lens diameter at 100% DPI (80..600)
     float lensZoom = 2.0f;                // Zoom lens magnification (1.2..8.0, Ctrl+Scroll adjusts live)
+    int pageJumpCount = 10;               // Configurable N-page skip for Page Jump Fwd/Back (1..500)
 
     // Window Placement Persistence
     int winX = -32000;                    // -32000 = CW_USEDEFAULT
@@ -102,20 +129,25 @@ struct AppConfig {
     int wtHoldToScrollEnabled = 0;
     int wtHoldDelayMs = 100;
 
-    // Mouse Gestures & Gamepad (vertical right-drag only: Up=Fullscreen, Down=Folder Thumbs)
+    // Mouse Gestures & Gamepad (4-way right-drag gestures + lazy dynamic xinput1_4.dll)
     int gestureThresholdPx = 30;
+    int gestureUp = (int)PadAction::ToggleFullscreen;
+    int gestureDown = (int)PadAction::SmartThumbsOrBack;
+    int gestureLeft = (int)PadAction::FavoritesView;
+    int gestureRight = (int)PadAction::ToggleWebtoon;
     int gamepadEnabled = 1;               // Lazy dynamic xinput1_4.dll (0% CPU when disconnected/unfocused)
 
     // Controller Physics & Remappable Buttons ([Controller])
     double padStickMaxSpeed = 1600.0;     // px/s at full stick deflection
     double padStickAccel = 12000.0;       // px/s^2 velocity ramp for stick scrolling
+    double padRightStickSpeed = 700.0;    // px/s max right-stick cursor speed (200..2500)
     double padStickDeadzone = 0.22;       // 0.05..0.50
     int padStickXMode = 0;                // 0 = Prev/Next Page (edge+repeat), 1 = Pan Horizontal
     int padAllowDiagonals = 0;            // 0 = first-direction/axis lock (no diagonals), 1 = allow diagonals
     int padDpadScrollPct = 40;            // % viewport per D-Pad Up/Down step
     double padDpadAccel = 30000.0;        // px/s^2 for D-Pad SmoothScroller
     double padDpadMaxSpeed = 30000.0;     // px/s cap for D-Pad SmoothScroller
-    int padBtnA = (int)PadAction::NextPage;
+    int padBtnA = (int)PadAction::MouseLeftClick;
     int padBtnB = (int)PadAction::DrillUp;
     int padBtnX = (int)PadAction::ToggleWebtoon;
     int padBtnY = (int)PadAction::ToggleThumbs;
@@ -125,6 +157,8 @@ struct AppConfig {
     int padBtnRT = (int)PadAction::NextContainer;
     int padBtnStart = (int)PadAction::ToggleFullscreen;
     int padBtnBack = (int)PadAction::RotateCW;
+    int padBtnL3 = (int)PadAction::None;
+    int padBtnR3 = (int)PadAction::ToggleZoomLens;
     int padDpadUp = (int)PadAction::ScrollUp;
     int padDpadDown = (int)PadAction::ScrollDown;
     int padDpadLeft = (int)PadAction::PrevPage;
@@ -167,8 +201,8 @@ struct AppConfig {
     uint32_t kbScrollUp      = MakeKeybind(0x26);             // Up
     uint32_t kbNextContainer = MakeKeybind(0x27, false, true);// Shift+Right
     uint32_t kbPrevContainer = MakeKeybind(0x25, false, true);// Shift+Left
-    uint32_t kbPageJumpFwd   = MakeKeybind(0x22);             // PgDn
-    uint32_t kbPageJumpBack  = MakeKeybind(0x21);             // PgUp
+    uint32_t kbPageJumpFwd   = 0;                             // Unbound by default (rebindable; skips pageJumpCount)
+    uint32_t kbPageJumpBack  = 0;                             // Unbound by default (rebindable; skips pageJumpCount)
     uint32_t kbFirstPage     = MakeKeybind(0x24);             // Home
     uint32_t kbLastPage      = MakeKeybind(0x23);             // End
     uint32_t kbDrillUp       = MakeKeybind(0x08);             // Back
@@ -197,6 +231,7 @@ std::wstring FormatKeybindW(uint32_t kb);
 uint32_t ParseKeybind(const std::string& text);
 bool MatchesKeybind(uint32_t kb, uint32_t vk, bool ctrl, bool shift, bool alt);
 void ResetDefaultKeybinds(AppConfig& cfg);
+void ResetDefaultGestures(AppConfig& cfg);
 void ResetDefaultControllerBindings(AppConfig& cfg);
 
 // 3. Load / Save & Legacy MangaMeeya.ini Import

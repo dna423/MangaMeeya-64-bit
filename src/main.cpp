@@ -109,6 +109,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     switch (msg) {
         case WM_ENTERSIZEMOVE:
+            app->ReleaseGamepadMouseLeft();
             app->ui.inSizeMove = true;
             return 0;
         case WM_EXITSIZEMOVE:
@@ -222,6 +223,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->dirty = true;
             }
             return 0;
+        case WM_ACTIVATEAPP:
+            if (wp == FALSE) app->ReleaseGamepadMouseLeft();
+            return 0;
         case WM_ACTIVATE:         return mm::app::HandleWindowActivate(*app, wp);
         case WM_SETCURSOR:        return mm::app::HandleSetCursor(*app, hwnd, wp, lp);
         case WM_COMMAND:
@@ -242,17 +246,36 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDBLCLK:
         case WM_RBUTTONDOWN:      return mm::app::HandleRButtonDown(*app, hwnd, lp);
         case WM_RBUTTONUP:        return mm::app::HandleRButtonUp(*app, lp);
+        case WM_MBUTTONDBLCLK:
         case WM_MBUTTONDOWN:      return mm::app::HandleMButtonDown(*app, hwnd, lp);
         case WM_XBUTTONUP:        return mm::app::HandleXButtonUp(*app, hwnd, wp, lp);
         case WM_MOUSEWHEEL:       return mm::app::HandleMouseWheel(*app, wp, lp);
+        case WM_APP_SHOW_CTX_MENU: {
+            POINT sp{};
+            RECT wrc{};
+            GetCursorPos(&sp);
+            if (GetWindowRect(hwnd, &wrc) && wrc.right > wrc.left && wrc.bottom > wrc.top) {
+                sp.x = std::clamp((int)sp.x, (int)wrc.left, (int)wrc.right - 1);
+                sp.y = std::clamp((int)sp.y, (int)wrc.top, (int)wrc.bottom - 1);
+            }
+            if (app->viewMode == AppViewMode::ImageView) app->ShowContextMenu(sp);
+            else app->ShowThumbContextMenu(sp);
+            return 0;
+        }
         case WM_ENTERMENULOOP:    app->ui.inMenuLoop = true; app->SetLensActive(false); app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
-        case WM_EXITMENULOOP:     app->ui.inMenuLoop = false; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
+        case WM_EXITMENULOOP:     app->ui.inMenuLoop = false; app->pad.modalLastTickSec = 0.0; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
         case WM_TIMER:
-            if (wp == kAnimModalTimerId && app->anim.modalDepth > 0 &&
-                app->viewMode == AppViewMode::ImageView) {
+            if (wp == kAnimModalTimerId && app->anim.modalDepth > 0) {
                 double now = mm::GetMonotonicTimeSec();
-                app->StepAnimations(now);
-                if (app->dirty) app->RenderCurrentFrameOnly(now);
+                double dt = (app->pad.modalLastTickSec > 0.0)
+                    ? std::clamp(now - app->pad.modalLastTickSec, 0.001, 0.05)
+                    : 0.016;
+                app->pad.modalLastTickSec = now;
+                app->UpdateGamepadModal(now, dt);
+                if (app->viewMode == AppViewMode::ImageView) {
+                    app->StepAnimations(now);
+                    if (app->dirty) app->RenderCurrentFrameOnly(now);
+                }
                 return 0;
             }
             break;
@@ -268,6 +291,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            app->ReleaseGamepadMouseLeft();
             KillTimer(hwnd, kAnimModalTimerId);
             app->CancelRecursiveSearchCrawl();
             if (app->search.editHwnd) {
@@ -679,7 +703,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         if (!running) break;
 
         if (!app.dirty && !app.scroller.IsActive() && !app.pad.scroller.IsActive() && !app.thumb.scroller.IsActive() &&
-            !app.pad.stickMoving && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.diag.smokeTest) {
+            !app.pad.stickMoving && !app.pad.rightStickMoving && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.diag.smokeTest) {
             DWORD waitMs = app.pad.input.IsConnected() ? 8u : 16u;
             double animWaitMs = app.AnimNextWaitMs(mm::GetMonotonicTimeSec());
             if (animWaitMs > 0.0 && animWaitMs < (double)waitMs) {

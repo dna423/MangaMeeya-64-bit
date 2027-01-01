@@ -1018,6 +1018,64 @@ void ViewerApp::StepPage(int delta, bool allowContinuous) {
     dirty = true;
 }
 
+void ViewerApp::JumpPages(int signedCount) {
+    if (signedCount == 0) return;
+    if (viewMode != AppViewMode::ImageView) {
+        if (thumb.items.empty()) return;
+        int cols = std::max(1, thumb.layout.cols);
+        int base = (thumb.selected >= 0) ? thumb.selected : std::max(0, thumb.lastVisited);
+        int delta = (signedCount > 0 ? 1 : -1) * cols * 3;
+        SelectThumbIndex(base + delta);
+        return;
+    }
+    if (doc.pages.empty()) return;
+    int n = (int)doc.pages.size();
+    int target = currentPage;
+    if (signedCount > 0) {
+        int lastShown = currentPage;
+        if (cfg.twoPageMode != 0 && !webtoonMode) {
+            int f = -1, s = -1, l = -1, r = -1;
+            GetCurrentSpreadIndices(f, s, l, r);
+            lastShown = std::max(currentPage, s);
+        }
+        if (lastShown >= n - 1) {
+            if (cfg.continuousBrowsing != 0) OpenSiblingContainer(1, false, false, true);
+            else FlashOsd(L"End of archive", 1.0);
+            return;
+        }
+        target = std::min(n - 1, currentPage + signedCount);
+    } else {
+        if (currentPage <= 0) {
+            if (cfg.continuousBrowsing != 0) OpenSiblingContainer(-1, true);
+            else FlashOsd(L"Start of archive", 1.0);
+            return;
+        }
+        target = std::max(0, currentPage + signedCount);
+    }
+    if (target == currentPage) return;
+    if (!doc.pages[target].frame) {
+        SnapshotHeldFrame();
+    }
+    if (!webtoonMode) SavePanLockPosition();
+    currentPage = target;
+    if (doc.pages[currentPage].frame) {
+        ClearHeldFrame();
+    }
+    CancelAllScrolls();
+    if (webtoonMode && currentPage < (int)doc.webtoonLayout.size()) {
+        scrollY = (double)doc.webtoonLayout[currentPage].yTop;
+        webtoonPageLockedToStep = true;
+    } else {
+        webtoonPageLockedToStep = false;
+        AnchorPageScroll();
+    }
+    ClampScroll();
+    SchedulePrefetch();
+    ApplyScrollConfig();
+    UpdateWindowTitle();
+    dirty = true;
+}
+
 // 4. File Actions (Copy Name / Safe Recycle Loose Image)
 void ViewerApp::CopyCurrentName(bool fullPath) {
     using namespace mm::app;
