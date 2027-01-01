@@ -10,6 +10,9 @@ namespace mm {
 // 1. Unicode & Japanese Kana Normalization
 std::wstring FoldJapaneseDakutenNFC(std::wstring_view in);
 std::wstring NormalizeSeparatorsW(std::wstring_view in);
+// Prepends \\?\ (or \\?\UNC\) with normalized absolute separators when path.size() >= 248.
+// Use strictly for raw Win32 file/directory APIs, never for Shell APIs or display strings.
+std::wstring ToWin32LongPath(std::wstring_view path);
 std::wstring DecodeArchiveNameBytes(const char* raw, size_t len, bool isUtf8Flag);
 std::string WideToUtf8(std::wstring_view w);
 std::wstring Utf8ToWide(std::string_view s);

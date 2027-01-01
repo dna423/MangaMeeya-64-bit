@@ -28,7 +28,7 @@ std::wstring MakeBadgeForExt(std::wstring_view ext) {
 }
 
 bool ReadFileBytesSmall(const std::wstring& path, std::vector<uint8_t>& out, size_t maxBytes = 128u * 1024u * 1024u) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+    HANDLE h = CreateFileW(ToWin32LongPath(path).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -88,7 +88,7 @@ bool ResolveFolderCoverBytes(
     pat.push_back(L'*');
 
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    HANDLE h = FindFirstFileW(ToWin32LongPath(pat).c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
 
     std::vector<ArchiveSortKey> imgKeys, arcKeys, dirKeys;
@@ -176,7 +176,7 @@ bool QueryFileMeta(const std::wstring& path, uint64_t& outSize, uint64_t& outMti
     outMtimeUtc = 0;
     std::wstring diskPath = GetOuterDiskFilePath(path);
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(diskPath.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!GetFileAttributesExW(ToWin32LongPath(diskPath).c_str(), GetFileExInfoStandard, &fad)) return false;
     outSize = (uint64_t(fad.nFileSizeHigh) << 32) | uint64_t(fad.nFileSizeLow);
     outMtimeUtc = (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
     return true;
@@ -186,7 +186,7 @@ bool FolderHasDirectImages(const std::wstring& folderPath) {
     std::wstring base = TrimSlash(folderPath);
     std::wstring pat = base + (base.back() == L'\\' ? L"" : L"\\") + L"*";
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    HANDLE h = FindFirstFileW(ToWin32LongPath(pat).c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
     bool found = false;
     do {
@@ -208,7 +208,7 @@ std::vector<ThumbItem> ListFolderThumbItems(const std::wstring& folderPath, int 
     std::wstring pat = base + (base.back() == L'\\' ? L"" : L"\\") + L"*";
 
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    HANDLE h = FindFirstFileW(ToWin32LongPath(pat).c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return {};
 
     std::vector<ThumbItem> rawFolders;
@@ -363,7 +363,7 @@ bool MakeThumbItemForPath(const std::wstring& rawPath, int thumbMaxDim, ThumbIte
     std::wstring path = TrimSlash(rawPath);
     if (path.empty()) return false;
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(GetOuterDiskFilePath(path).c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!GetFileAttributesExW(ToWin32LongPath(GetOuterDiskFilePath(path)).c_str(), GetFileExInfoStandard, &fad)) return false;
     bool isDir = !IsVirtualArchivePathW(path) && ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
     uint64_t fsz = (uint64_t(fad.nFileSizeHigh) << 32) | uint64_t(fad.nFileSizeLow);
     uint64_t mtime = (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
@@ -433,7 +433,7 @@ bool CrawlFolderImpl(
         if (depth > maxDepth) return;
         std::wstring pat = dir + (dir.back() == L'\\' ? L"" : L"\\") + L"*";
         WIN32_FIND_DATAW fd{};
-        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        HANDLE h = FindFirstFileW(ToWin32LongPath(pat).c_str(), &fd);
         if (h == INVALID_HANDLE_VALUE) return;
         if (depth == 0) rootOpened = true;
         std::vector<DirFrame> subDirs;
@@ -728,7 +728,10 @@ struct ThumbLoaderPool::Impl {
                 // Pick lowest priority job (closest to current visible viewport)
                 auto bestIt = queue.begin();
                 for (auto it = queue.begin(); it != queue.end(); ++it) {
-                    if (it->priority < bestIt->priority) bestIt = it;
+                    if (it->priority < bestIt->priority ||
+                        (it->priority == bestIt->priority && it->index < bestIt->index)) {
+                        bestIt = it;
+                    }
                 }
                 job = std::move(*bestIt);
                 if (bestIt != queue.end() - 1) *bestIt = std::move(queue.back());

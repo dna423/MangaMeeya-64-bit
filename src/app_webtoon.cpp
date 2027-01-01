@@ -40,25 +40,25 @@ void ViewerApp::SnapshotHeldFrame() {
             if (p.frame) { anyDecoded = true; break; }
         }
         if (!anyDecoded) return;
-        heldFrameValid = true;
-        heldWebtoonMode = true;
-        heldWebtoonPages = doc.pages;
-        heldWebtoonLayout = doc.webtoonLayout;
-        heldWebtoonTargetW = GetWebtoonTargetW();
-        heldScrollX = scrollX;
-        heldScrollY = scrollY;
-        heldPage = mm::PageInput{};
+        held.valid = true;
+        held.webtoonMode = true;
+        held.webtoonPages = doc.pages;
+        held.webtoonLayout = doc.webtoonLayout;
+        held.webtoonTargetW = GetWebtoonTargetW();
+        held.scrollX = scrollX;
+        held.scrollY = scrollY;
+        held.page = mm::PageInput{};
     } else {
         if (currentPage < 0 || currentPage >= (int)doc.pages.size()) return;
         if (!doc.pages[currentPage].frame) return;
-        heldFrameValid = true;
-        heldWebtoonMode = false;
-        heldPage = doc.pages[currentPage];
-        GetCurrentScaledSize(heldDstW, heldDstH);
-        heldScrollX = scrollX;
-        heldScrollY = scrollY;
-        heldWebtoonPages.clear();
-        heldWebtoonLayout.clear();
+        held.valid = true;
+        held.webtoonMode = false;
+        held.page = doc.pages[currentPage];
+        GetCurrentScaledSize(held.dstW, held.dstH);
+        held.scrollX = scrollX;
+        held.scrollY = scrollY;
+        held.webtoonPages.clear();
+        held.webtoonLayout.clear();
     }
 }
 
@@ -87,7 +87,7 @@ void ViewerApp::ApplyScrollConfig() {
     tp.initialSpeedPxPerSec = 0.0;
     tp.accelPxPerSec2 = cfg.thSmoothScrollAccel;
     tp.maxSpeedPxPerSec = cfg.thMaxSpeedPxPerSec;
-    thumbScroller.SetParams(tp);
+    thumb.scroller.SetParams(tp);
 
     // Separate controller D-Pad scroll profile (independent from keyboard/mouse!)
     mm::ScrollPhysicsParams pp;
@@ -98,21 +98,21 @@ void ViewerApp::ApplyScrollConfig() {
     pp.accelPxPerSec2 = cfg.padDpadAccel;
     pp.maxSpeedPxPerSec = cfg.padDpadMaxSpeed;
     pp.initialRepeatDtSec = 0.11; // Matches kRepeatPeriodSec in gamepad.cpp (no initial surge)
-    padScroller.SetParams(pp);
+    pad.scroller.SetParams(pp);
 }
 
 void ViewerApp::CancelAllScrolls() {
     scroller.Cancel();
-    padScroller.Cancel();
-    padStickVelX = 0.0;
-    padStickVelY = 0.0;
-    padStickMoving = false;
-    padDpadScrollActive = false;
+    pad.scroller.Cancel();
+    pad.stickVelX = 0.0;
+    pad.stickVelY = 0.0;
+    pad.stickMoving = false;
+    pad.dpadScrollActive = false;
 }
 
 void ViewerApp::FlashOsd(const std::wstring& msg, double sec) {
-    osdFlashText = msg;
-    osdFlashUntilSec = mm::GetMonotonicTimeSec() + sec;
+    overlay.osdFlashText = msg;
+    overlay.osdFlashUntilSec = mm::GetMonotonicTimeSec() + sec;
     dirty = true;
 }
 
@@ -354,7 +354,7 @@ void ViewerApp::DrainCompletedDecodes() {
         p.rotation = rotationStore.Get(m.frame->contentHash);
         p.frame = m.frame;
         if (m.pageIndex == currentPage || webtoonMode) {
-            heldFrameValid = false;
+            held.valid = false;
         }
 
         // Optional auto-detect Webtoon Mode on first decoded page
@@ -546,8 +546,8 @@ void ViewerApp::ApplyScrubAtCursor(int mx, int my) {
     double frac = 0.0;
     int page = 0;
     HitTestScrubBar(mx, my, frac, page, true);
-    scrubHoverPct = frac;
-    scrubHoverPage = page;
+    overlay.scrubHoverPct = frac;
+    overlay.scrubHoverPage = page;
     if (webtoonMode) {
         webtoonPageLockedToStep = false;
         double maxX = 0.0, maxY = 0.0;
@@ -559,7 +559,7 @@ void ViewerApp::ApplyScrubAtCursor(int mx, int my) {
     } else if (page != currentPage) {
         if (!doc.pages[page].frame) SnapshotHeldFrame();
         currentPage = page;
-        if (doc.pages[currentPage].frame) heldFrameValid = false;
+        if (doc.pages[currentPage].frame) held.valid = false;
         CancelAllScrolls();
         AnchorPageScroll();
         ClampScroll();
@@ -574,7 +574,7 @@ void ViewerApp::ApplyScrubAtCursor(int mx, int my) {
 mm::ScrubBarState ViewerApp::BuildScrubBarState() const {
     mm::ScrubBarState st;
     if (cfg.scrubBarEdge == 0 || viewMode != AppViewMode::ImageView || doc.pages.empty()) return st;
-    st.visible = scrubVisible || scrubDragging;
+    st.visible = overlay.scrubVisible || overlay.scrubDragging;
     if (!st.visible) return st;
     st.edge = cfg.scrubBarEdge;
     st.webtoonMode = webtoonMode;
@@ -585,13 +585,13 @@ mm::ScrubBarState ViewerApp::BuildScrubBarState() const {
         GetScrollBounds(maxX, maxY);
         st.webtoonPct = (maxY > 1.0) ? std::clamp(scrollY / maxY, 0.0, 1.0) : 0.0;
     }
-    st.hovering = scrubHovering;
-    st.hoverPage = scrubHoverPage;
-    st.hoverPct = scrubHoverPct;
-    st.dragging = scrubDragging;
-    if (scrubHovering || scrubDragging) {
-        st.tooltipText = FormatScrubTooltip(scrubHoverPage >= 0 ? scrubHoverPage : currentPage,
-                                            scrubDragging ? (webtoonMode ? st.webtoonPct : scrubHoverPct) : scrubHoverPct);
+    st.hovering = overlay.scrubHovering;
+    st.hoverPage = overlay.scrubHoverPage;
+    st.hoverPct = overlay.scrubHoverPct;
+    st.dragging = overlay.scrubDragging;
+    if (overlay.scrubHovering || overlay.scrubDragging) {
+        st.tooltipText = FormatScrubTooltip(overlay.scrubHoverPage >= 0 ? overlay.scrubHoverPage : currentPage,
+                                            overlay.scrubDragging ? (webtoonMode ? st.webtoonPct : overlay.scrubHoverPct) : overlay.scrubHoverPct);
     }
     return st;
 }
@@ -619,15 +619,15 @@ void ViewerApp::UpdateWindowTitle() {
     if (!hwnd) return;
     wchar_t buf[512]{};
     if (viewMode == AppViewMode::FolderThumbs) {
-        int disp = (thumbSelected >= 0) ? (thumbSelected + 1) : (thumbLastVisited >= 0 ? (thumbLastVisited + 1) : 0);
-        std::wstring label = thumbFavoritesView ? L"Favorites" : mm::app::GetLeafNameW(thumbFolderPath);
+        int disp = (thumb.selected >= 0) ? (thumb.selected + 1) : (thumb.lastVisited >= 0 ? (thumb.lastVisited + 1) : 0);
+        std::wstring label = thumb.favoritesView ? L"Favorites" : mm::app::GetLeafNameW(thumb.folderPath);
         std::swprintf(buf, 512, L"[Thumbs %d/%zu] %s  -  MangaMeeyaX64",
-                      thumbItems.empty() ? 0 : disp, thumbItems.size(),
+                      thumb.items.empty() ? 0 : disp, thumb.items.size(),
                       label.c_str());
     } else if (viewMode == AppViewMode::ArchiveThumbs) {
-        int disp = (thumbSelected >= 0) ? (thumbSelected + 1) : (thumbLastVisited >= 0 ? (thumbLastVisited + 1) : 0);
+        int disp = (thumb.selected >= 0) ? (thumb.selected + 1) : (thumb.lastVisited >= 0 ? (thumb.lastVisited + 1) : 0);
         std::swprintf(buf, 512, L"[Pages %d/%zu] %s  -  MangaMeeyaX64",
-                      thumbItems.empty() ? 0 : disp, thumbItems.size(),
+                      thumb.items.empty() ? 0 : disp, thumb.items.size(),
                       doc.displayTitle.c_str());
     } else if (doc.pages.empty()) {
         std::swprintf(buf, 512, L"MangaMeeyaX64");
@@ -640,15 +640,15 @@ void ViewerApp::UpdateWindowTitle() {
 }
 
 std::wstring ViewerApp::BuildOsdText(double nowSec) const {
-    if (nowSec < osdFlashUntilSec && !osdFlashText.empty()) {
-        return osdFlashText;
+    if (nowSec < overlay.osdFlashUntilSec && !overlay.osdFlashText.empty()) {
+        return overlay.osdFlashText;
     }
     // Keep thumbnail rows clean & unobstructed (counts live in the window title bar)
     if (viewMode == AppViewMode::FolderThumbs || viewMode == AppViewMode::ArchiveThumbs) {
         return L"";
     }
     if (doc.pages.empty()) return L"Drop an archive or folder to open";
-    if (cfg.showOsd == 0 || nowSec >= archiveOsdUntilSec) return L"";
+    if (cfg.showOsd == 0 || nowSec >= overlay.archiveOsdUntilSec) return L"";
     wchar_t buf[512]{};
     if (cfg.twoPageMode != 0 && !webtoonMode) {
         int p1 = -1, p2 = -1, l = -1, r = -1;
@@ -664,14 +664,9 @@ std::wstring ViewerApp::BuildOsdText(double nowSec) const {
     return buf;
 }
 
-bool ViewerApp::HasPendingOsdTimer(double nowSec) const {
-    return (nowSec < osdFlashUntilSec) ||
-           (viewMode == AppViewMode::ImageView && cfg.showOsd != 0 && nowSec < archiveOsdUntilSec);
-}
-
 void ViewerApp::ResetAnimTrack(int slot) {
-    if (slot < 0 || slot >= kMaxAnimTracks) return;
-    AnimTrack& tr = animTracks[slot];
+    if (slot < 0 || slot >= AnimState::kMaxTracks) return;
+    AnimState::Track& tr = anim.tracks[slot];
     tr.pageKey = 0;
     tr.pageIndex = -1;
     tr.frameIdx = 0;
@@ -685,19 +680,19 @@ void ViewerApp::ResetAnimTrack(int slot) {
 }
 
 void ViewerApp::ResetAllAnimTracks() {
-    for (int i = 0; i < kMaxAnimTracks; i++) ResetAnimTrack(i);
+    for (int i = 0; i < AnimState::kMaxTracks; i++) ResetAnimTrack(i);
 }
 
 void ViewerApp::BeginModalAnim() {
-    modalAnimDepth++;
-    if (modalAnimDepth == 1 && hwnd) {
+    anim.modalDepth++;
+    if (anim.modalDepth == 1 && hwnd) {
         SetTimer(hwnd, kAnimModalTimerId, 16, nullptr);
     }
 }
 
 void ViewerApp::EndModalAnim() {
-    if (modalAnimDepth > 0) modalAnimDepth--;
-    if (modalAnimDepth == 0 && hwnd) {
+    if (anim.modalDepth > 0) anim.modalDepth--;
+    if (anim.modalDepth == 0 && hwnd) {
         KillTimer(hwnd, kAnimModalTimerId);
     }
 }
@@ -712,8 +707,8 @@ static bool IsPageAnimated(const mm::PageInput& pg) {
 double ViewerApp::AnimNextWaitMs(double nowSec) const {
     if (viewMode != AppViewMode::ImageView || doc.pages.empty()) return 0.0;
     double best = 0.0;
-    for (int s = 0; s < kMaxAnimTracks; s++) {
-        const AnimTrack& tr = animTracks[s];
+    for (int s = 0; s < AnimState::kMaxTracks; s++) {
+        const AnimState::Track& tr = anim.tracks[s];
         if (tr.streamFailed || tr.pageKey == 0 || tr.pageIndex < 0 || tr.pageIndex >= (int)doc.pages.size()) continue;
         const auto& pg = doc.pages[tr.pageIndex];
         if (pg.pageKey != tr.pageKey || !IsPageAnimated(pg)) continue;
@@ -727,7 +722,7 @@ void ViewerApp::StepAnimations(double now) {
     if (viewMode != AppViewMode::ImageView || doc.pages.empty()) return;
 
     auto stepOne = [&](int slot, int pageIdx) {
-        AnimTrack& tr = animTracks[slot];
+        AnimState::Track& tr = anim.tracks[slot];
         if (pageIdx < 0 || pageIdx >= (int)doc.pages.size()) {
             if (tr.pageKey != 0 || tr.stream || tr.webmStream) ResetAnimTrack(slot);
             return;
@@ -864,7 +859,7 @@ void ViewerApp::StepAnimations(double now) {
     };
 
     if (webtoonMode) {
-        int visPages[kMaxAnimTracks]{};
+        int visPages[AnimState::kMaxTracks]{};
         int visCount = 0;
         double viewTop = std::floor(scrollY);
         double viewBot = viewTop + (double)std::max(1, renderer.ViewportH());
@@ -874,18 +869,18 @@ void ViewerApp::StepAnimations(double now) {
             double py1 = (double)(item.yTop + item.scaledH);
             if (py1 < viewTop - 32.0 || py0 > viewBot + 32.0) continue;
             if (!IsPageAnimated(doc.pages[item.pageIndex])) continue;
-            if (visCount < kMaxAnimTracks) visPages[visCount++] = item.pageIndex;
+            if (visCount < AnimState::kMaxTracks) visPages[visCount++] = item.pageIndex;
         }
 
         // Release any track whose page scrolled out of the visible viewport (zero off-screen decoders!).
-        bool slotUsed[kMaxAnimTracks]{};
-        int pageAssignedSlot[kMaxAnimTracks];
+        bool slotUsed[AnimState::kMaxTracks]{};
+        int pageAssignedSlot[AnimState::kMaxTracks];
         for (int i = 0; i < visCount; i++) pageAssignedSlot[i] = -1;
-        for (int s = 0; s < kMaxAnimTracks; s++) {
-            if (animTracks[s].pageKey == 0) continue;
+        for (int s = 0; s < AnimState::kMaxTracks; s++) {
+            if (anim.tracks[s].pageKey == 0) continue;
             int found = -1;
             for (int i = 0; i < visCount; i++) {
-                if (doc.pages[visPages[i]].pageKey == animTracks[s].pageKey) {
+                if (doc.pages[visPages[i]].pageKey == anim.tracks[s].pageKey) {
                     found = i;
                     break;
                 }
@@ -901,7 +896,7 @@ void ViewerApp::StepAnimations(double now) {
         for (int i = 0; i < visCount; i++) {
             int s = pageAssignedSlot[i];
             if (s < 0) {
-                for (int fs = 0; fs < kMaxAnimTracks; fs++) {
+                for (int fs = 0; fs < AnimState::kMaxTracks; fs++) {
                     if (!slotUsed[fs]) {
                         s = fs;
                         slotUsed[fs] = true;
@@ -919,13 +914,13 @@ void ViewerApp::StepAnimations(double now) {
         GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
         stepOne(0, lIdx);
         stepOne(1, rIdx);
-        for (int s = 2; s < kMaxAnimTracks; s++) {
-            if (animTracks[s].pageKey != 0 || animTracks[s].stream || animTracks[s].webmStream) ResetAnimTrack(s);
+        for (int s = 2; s < AnimState::kMaxTracks; s++) {
+            if (anim.tracks[s].pageKey != 0 || anim.tracks[s].stream || anim.tracks[s].webmStream) ResetAnimTrack(s);
         }
     } else {
         stepOne(0, currentPage);
-        for (int s = 1; s < kMaxAnimTracks; s++) {
-            if (animTracks[s].pageKey != 0 || animTracks[s].stream || animTracks[s].webmStream) ResetAnimTrack(s);
+        for (int s = 1; s < AnimState::kMaxTracks; s++) {
+            if (anim.tracks[s].pageKey != 0 || anim.tracks[s].stream || anim.tracks[s].webmStream) ResetAnimTrack(s);
         }
     }
 }
@@ -940,13 +935,13 @@ struct ScopedWebtoonAnimPatches {
         int origSlotIdx = -1;
     };
     std::vector<mm::PageInput>& pages;
-    Saved saved[ViewerApp::kMaxAnimTracks];
+    Saved saved[ViewerApp::AnimState::kMaxTracks];
     int count = 0;
 
-    ScopedWebtoonAnimPatches(std::vector<mm::PageInput>& pgs, const ViewerApp::AnimTrack tracks[ViewerApp::kMaxAnimTracks])
+    ScopedWebtoonAnimPatches(std::vector<mm::PageInput>& pgs, const ViewerApp::AnimState::Track tracks[ViewerApp::AnimState::kMaxTracks])
         : pages(pgs)
     {
-        for (int s = 0; s < ViewerApp::kMaxAnimTracks; s++) {
+        for (int s = 0; s < ViewerApp::AnimState::kMaxTracks; s++) {
             const auto& tr = tracks[s];
             if (tr.pageKey == 0 || tr.pageIndex < 0 || tr.pageIndex >= (int)pages.size()) continue;
             auto& pg = pages[tr.pageIndex];
@@ -971,9 +966,9 @@ struct ScopedWebtoonAnimPatches {
 } // namespace
 
 void ViewerApp::RenderCurrentFrameOnly(double nowSec) {
-    if (inModalRender || viewMode != AppViewMode::ImageView || doc.pages.empty()) return;
+    if (anim.inModalRender || viewMode != AppViewMode::ImageView || doc.pages.empty()) return;
     if (!renderer.IsInitialized()) return;
-    inModalRender = true;
+    anim.inModalRender = true;
     dirty = false;
 
     mm::RenderSettings rs;
@@ -985,13 +980,13 @@ void ViewerApp::RenderCurrentFrameOnly(double nowSec) {
     rs.osdFontSize = cfg.osdFontSize;
 
     std::wstring osd = BuildOsdText(nowSec);
-    osdWasVisible = !osd.empty();
+    overlay.osdWasVisible = !osd.empty();
     renderer.SetScrubBarState(BuildScrubBarState());
     bool devLost = false;
     mm::PageInput empty;
 
     auto applyOverride = [&](int slot, mm::PageInput& outPg) {
-        const AnimTrack& tr = animTracks[(slot == 1) ? 1 : 0];
+        const AnimState::Track& tr = anim.tracks[(slot == 1) ? 1 : 0];
         if ((tr.stream || tr.webmStream) && tr.pageKey == outPg.pageKey && !tr.streamFrame.bgra.empty()) {
             outPg.animFrameOverride = &tr.streamFrame;
             outPg.animFrameIdx = tr.streamSerial;
@@ -999,7 +994,7 @@ void ViewerApp::RenderCurrentFrameOnly(double nowSec) {
     };
 
     if (webtoonMode) {
-        ScopedWebtoonAnimPatches patches(doc.pages, animTracks);
+        ScopedWebtoonAnimPatches patches(doc.pages, anim.tracks);
         renderer.RenderWebtoonStrip(doc.pages, doc.webtoonLayout, GetWebtoonTargetW(), scrollY, rs, osd, devLost, scrollX);
     } else if (cfg.twoPageMode != 0) {
         int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
@@ -1034,7 +1029,7 @@ void ViewerApp::RenderCurrentFrameOnly(double nowSec) {
         std::string err;
         if (renderer.RecreateDevice(err)) dirty = true;
     }
-    inModalRender = false;
+    anim.inModalRender = false;
 }
 
 // 6. Frame Loop, Physics Stepping & Rendering
@@ -1075,19 +1070,19 @@ void ViewerApp::FrameTick() {
             }
         }
     }
-    if (viewMode != AppViewMode::ImageView && searchBarOpen) {
-        if (searchRefilterPending && now >= searchNextRefilterSec) {
+    if (viewMode != AppViewMode::ImageView && search.barOpen) {
+        if (search.refilterPending && now >= search.nextRefilterSec) {
             ApplySearchFilter(false);
-            searchNextRefilterSec = now + 0.12;
-        } else if (!searchQuery.empty()) {
+            search.nextRefilterSec = now + 0.12;
+        } else if (!search.query.empty()) {
             EnsureVisibleSearchThumbsLoaded();
         }
     }
 
     UpdateGamepad(now, frameDt);
 
-    if (viewMode == AppViewMode::ImageView && padScroller.IsActive()) {
-        auto pr = padScroller.Tick(now);
+    if (viewMode == AppViewMode::ImageView && pad.scroller.IsActive()) {
+        auto pr = pad.scroller.Tick(now);
         scrollX += pr.dx;
         scrollY += pr.dy;
         ClampScroll();
@@ -1101,15 +1096,15 @@ void ViewerApp::FrameTick() {
     }
 
     if (viewMode != AppViewMode::ImageView) {
-        if (thumbScroller.IsActive()) {
-            auto r = thumbScroller.Tick(now);
-            thumbScrollY += r.dy;
+        if (thumb.scroller.IsActive()) {
+            auto r = thumb.scroller.Tick(now);
+            thumb.scrollY += r.dy;
             ClampThumbScroll();
             int vs = 0, ve = 0;
             GetVisibleThumbRange(vs, ve);
-            int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
-            if (vs != lastThumbVisStart || ve != lastThumbVisEnd || focusIdx != lastThumbFocusIdx) {
-                thumbPool.Reprioritize(thumbViewGen, vs, ve);
+            int focusIdx = (thumb.selected >= 0) ? thumb.selected : thumb.lastVisited;
+            if (vs != thumb.lastVisStart || ve != thumb.lastVisEnd || focusIdx != thumb.lastFocusIdx) {
+                thumbPool.Reprioritize(thumb.viewGen, vs, ve);
                 ScheduleThumbArchivePreloads();
             }
             dirty = true;
@@ -1154,13 +1149,13 @@ void ViewerApp::FrameTick() {
     // Trigger exactly ONE redraw the instant an active OSD/banner timer expires (fixes frozen toasts!)
     std::wstring osdNow = BuildOsdText(now);
     bool osdNowVisible = !osdNow.empty();
-    if (osdWasVisible && !osdNowVisible) {
+    if (overlay.osdWasVisible && !osdNowVisible) {
         dirty = true;
     }
 
-    if (dirty || smokeTest) {
+    if (dirty || diag.smokeTest) {
         dirty = false;
-        osdWasVisible = osdNowVisible;
+        overlay.osdWasVisible = osdNowVisible;
         mm::RenderSettings rs;
         rs.linearLightLanczos = (cfg.linearLightLanczos != 0);
         rs.antiRinging = cfg.antiRinging;
@@ -1179,50 +1174,50 @@ void ViewerApp::FrameTick() {
             float imgTotalH = (float)(sbMaxY + (double)std::max(1, renderer.ViewportH()));
             bool imgSbVis = (viewMode == AppViewMode::ImageView && !doc.pages.empty() && sbMaxY > 1.0 &&
                              ((cfg.imageSidebarMode == 2) ||
-                              (cfg.imageSidebarMode == 1 && (imgScrollBarReveal || imgScrollBarDrag))));
-            renderer.SetImageScrollbarState(imgSbVis, imgTotalH, scrollY, imgScrollBarHover, imgScrollBarDrag);
+                              (cfg.imageSidebarMode == 1 && (overlay.imgScrollBarReveal || overlay.imgScrollBarDrag))));
+            renderer.SetImageScrollbarState(imgSbVis, imgTotalH, scrollY, overlay.imgScrollBarHover, overlay.imgScrollBarDrag);
         }
-        bool profMeasureUpload = (profileStartup && !profFirstImageLogged && viewMode == AppViewMode::ImageView &&
+        bool profMeasureUpload = (diag.profileStartup && !diag.profFirstImageLogged && viewMode == AppViewMode::ImageView &&
                                   !doc.pages.empty() && doc.pages[currentPage].frame != nullptr);
         double profRenderT0 = profMeasureUpload ? mm::GetMonotonicTimeSec() : 0.0;
         if (viewMode != AppViewMode::ImageView) {
-            renderer.SetThumbScrollbarState(thumbScrollBarHover, thumbScrollBarDrag);
+            renderer.SetThumbScrollbarState(thumb.scrollBarHover, thumb.scrollBarDrag);
             mm::ThumbSearchBarState sbs;
-            if (searchBarOpen) {
+            if (search.barOpen) {
                 sbs.visible = true;
-                sbs.subfolders = searchSubfolders;
-                sbs.hoverClear = searchClearHover;
-                sbs.hoverSubfolders = searchSubHover;
-                size_t totalBase = allThumbItems.size() + (searchSubfolders ? crawledSubItems.size() : 0);
+                sbs.subfolders = search.subfolders;
+                sbs.hoverClear = search.clearHover;
+                sbs.hoverSubfolders = search.subHover;
+                size_t totalBase = search.allItems.size() + (search.subfolders ? search.crawledSubItems.size() : 0);
                 wchar_t cbuf[96]{};
-                if (searchSubfolders && crawlStarted && !crawlComplete) {
-                    swprintf_s(cbuf, L"%zu / %zu...", thumbItems.size(), totalBase);
+                if (search.subfolders && search.crawlStarted && !search.crawlComplete) {
+                    swprintf_s(cbuf, L"%zu / %zu...", thumb.items.size(), totalBase);
                 } else {
-                    swprintf_s(cbuf, L"%zu / %zu", thumbItems.size(), totalBase);
+                    swprintf_s(cbuf, L"%zu / %zu", thumb.items.size(), totalBase);
                 }
                 sbs.countText = cbuf;
-                if (thumbItems.empty() && !searchQuery.empty()) {
-                    sbs.emptyMessage = L"No matches for \"" + searchQuery + L"\" \u2014 press Esc to clear.";
+                if (thumb.items.empty() && !search.query.empty()) {
+                    sbs.emptyMessage = L"No matches for \"" + search.query + L"\" \u2014 press Esc to clear.";
                 }
             }
             renderer.SetThumbSearchBarState(sbs);
-            renderer.RenderThumbnailGrid(thumbCells, thumbLayout, thumbScrollY, rs, osd, devLost);
+            renderer.RenderThumbnailGrid(thumb.cells, thumb.layout, thumb.scrollY, rs, osd, devLost);
         } else if (webtoonMode) {
             bool anyCurrent = false;
             for (const auto& p : doc.pages) {
                 if (p.frame) { anyCurrent = true; break; }
             }
-            if (!anyCurrent && heldFrameValid) {
+            if (!anyCurrent && held.valid) {
                 usedHeldFrame = true;
-                if (heldWebtoonMode) {
-                    renderer.RenderWebtoonStrip(heldWebtoonPages, heldWebtoonLayout, heldWebtoonTargetW, heldScrollY, rs, osd, devLost, heldScrollX);
+                if (held.webtoonMode) {
+                    renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
                 } else {
-                    renderer.RenderSinglePage(heldPage, heldDstW, heldDstH, heldScrollX, heldScrollY, rs, osd, devLost);
+                    renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
                 }
             } else {
-                if (anyCurrent) heldFrameValid = false;
+                if (anyCurrent) held.valid = false;
                 {
-                    ScopedWebtoonAnimPatches patches(doc.pages, animTracks);
+                    ScopedWebtoonAnimPatches patches(doc.pages, anim.tracks);
                     renderer.RenderWebtoonStrip(doc.pages, doc.webtoonLayout, GetWebtoonTargetW(), scrollY, rs, osd, devLost, scrollX);
                 }
                 // Keep currentPage synced with viewport center during free scrolling
@@ -1242,34 +1237,34 @@ void ViewerApp::FrameTick() {
             GetCurrentScaledSize(dw, dh);
             mm::PageInput empty;
             const mm::PageInput& pg = (currentPage >= 0 && currentPage < (int)doc.pages.size()) ? doc.pages[currentPage] : empty;
-            if (!pg.frame && heldFrameValid) {
+            if (!pg.frame && held.valid) {
                 usedHeldFrame = true;
-                if (heldWebtoonMode) {
-                    renderer.RenderWebtoonStrip(heldWebtoonPages, heldWebtoonLayout, heldWebtoonTargetW, heldScrollY, rs, osd, devLost, heldScrollX);
+                if (held.webtoonMode) {
+                    renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
                 } else {
-                    renderer.RenderSinglePage(heldPage, heldDstW, heldDstH, heldScrollX, heldScrollY, rs, osd, devLost);
+                    renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
                 }
             } else if (cfg.twoPageMode != 0) {
                 int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
                 GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
                 mm::PageInput lp = (lIdx >= 0) ? doc.pages[lIdx] : empty;
                 mm::PageInput rp = (rIdx >= 0) ? doc.pages[rIdx] : empty;
-                if (!lp.frame && !rp.frame && heldFrameValid) {
+                if (!lp.frame && !rp.frame && held.valid) {
                     usedHeldFrame = true;
-                    if (heldWebtoonMode) {
-                        renderer.RenderWebtoonStrip(heldWebtoonPages, heldWebtoonLayout, heldWebtoonTargetW, heldScrollY, rs, osd, devLost, heldScrollX);
+                    if (held.webtoonMode) {
+                        renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
                     } else {
-                        renderer.RenderSinglePage(heldPage, heldDstW, heldDstH, heldScrollX, heldScrollY, rs, osd, devLost);
+                        renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
                     }
                 } else {
-                    if (lp.frame || rp.frame) heldFrameValid = false;
-                    if ((animTracks[0].stream || animTracks[0].webmStream) && animTracks[0].pageKey == lp.pageKey && !animTracks[0].streamFrame.bgra.empty()) {
-                        lp.animFrameOverride = &animTracks[0].streamFrame;
-                        lp.animFrameIdx = animTracks[0].streamSerial;
+                    if (lp.frame || rp.frame) held.valid = false;
+                    if ((anim.tracks[0].stream || anim.tracks[0].webmStream) && anim.tracks[0].pageKey == lp.pageKey && !anim.tracks[0].streamFrame.bgra.empty()) {
+                        lp.animFrameOverride = &anim.tracks[0].streamFrame;
+                        lp.animFrameIdx = anim.tracks[0].streamSerial;
                     }
-                    if ((animTracks[1].stream || animTracks[1].webmStream) && animTracks[1].pageKey == rp.pageKey && !animTracks[1].streamFrame.bgra.empty()) {
-                        rp.animFrameOverride = &animTracks[1].streamFrame;
-                        rp.animFrameIdx = animTracks[1].streamSerial;
+                    if ((anim.tracks[1].stream || anim.tracks[1].webmStream) && anim.tracks[1].pageKey == rp.pageKey && !anim.tracks[1].streamFrame.bgra.empty()) {
+                        rp.animFrameOverride = &anim.tracks[1].streamFrame;
+                        rp.animFrameIdx = anim.tracks[1].streamSerial;
                     }
                     int lw = 0, lh = 0, rw = 0, rh = 0;
                     auto effSize = [](const mm::PageInput& page, int& w, int& h) {
@@ -1288,11 +1283,11 @@ void ViewerApp::FrameTick() {
                     renderer.RenderTwoPageSpread(lp, rp, lw, lh, rw, rh, cfg.twoPageGapPx, scrollX, scrollY, rs, osd, devLost);
                 }
             } else {
-                if (pg.frame) heldFrameValid = false;
+                if (pg.frame) held.valid = false;
                 mm::PageInput renderPg = pg;
-                if ((animTracks[0].stream || animTracks[0].webmStream) && animTracks[0].pageKey == pg.pageKey && !animTracks[0].streamFrame.bgra.empty()) {
-                    renderPg.animFrameOverride = &animTracks[0].streamFrame;
-                    renderPg.animFrameIdx = animTracks[0].streamSerial;
+                if ((anim.tracks[0].stream || anim.tracks[0].webmStream) && anim.tracks[0].pageKey == pg.pageKey && !anim.tracks[0].streamFrame.bgra.empty()) {
+                    renderPg.animFrameOverride = &anim.tracks[0].streamFrame;
+                    renderPg.animFrameIdx = anim.tracks[0].streamSerial;
                 }
                 renderer.RenderSinglePage(renderPg, dw, dh, scrollX, scrollY, rs, osd, devLost);
             }
@@ -1306,55 +1301,55 @@ void ViewerApp::FrameTick() {
                 dirty = true;
             }
         }
-        if (profileStartup) {
+        if (diag.profileStartup) {
             double pNow = mm::GetMonotonicTimeSec();
             bool hasFrameNow = (!doc.pages.empty() && doc.pages[currentPage].frame != nullptr);
-            if (!profFirstPresentLogged) {
-                profFirstPresentLogged = true;
+            if (!diag.profFirstPresentLogged) {
+                diag.profFirstPresentLogged = true;
                 mm::LogFmt(mm::LogLevel::Info,
                            "PROF_FRAME first_present=%.2fms hasFrame=%d viewMode=%d",
-                           (pNow - profStartSec) * 1000.0, hasFrameNow ? 1 : 0, (int)viewMode);
+                           (pNow - diag.profStartSec) * 1000.0, hasFrameNow ? 1 : 0, (int)viewMode);
             }
-            if (hasFrameNow && !profFirstImageLogged) {
-                profFirstImageLogged = true;
+            if (hasFrameNow && !diag.profFirstImageLogged) {
+                diag.profFirstImageLogged = true;
                 if (profMeasureUpload) {
                     mm::LogFmt(mm::LogLevel::Info,
                                "PROF_STAGE %-28s delta=%7.2fms total=%7.2fms",
                                "first_page_upload_lanczos",
                                (pNow - profRenderT0) * 1000.0,
-                               (pNow - profStartSec) * 1000.0);
+                               (pNow - diag.profStartSec) * 1000.0);
                 }
                 mm::LogFmt(mm::LogLevel::Info,
                            "PROF_FRAME first_image_present=%.2fms page=%d size=%dx%d",
-                           (pNow - profStartSec) * 1000.0, currentPage,
+                           (pNow - diag.profStartSec) * 1000.0, currentPage,
                            doc.pages[currentPage].srcW, doc.pages[currentPage].srcH);
             }
         }
-        if (smokeTest) {
-            smokeFramesPresented++;
-            if (smokeHopMode) {
+        if (diag.smokeTest) {
+            diag.smokeFramesPresented++;
+            if (diag.smokeHopMode) {
                 bool hasFrame = (!doc.pages.empty() && doc.pages[currentPage].frame != nullptr);
                 uint32_t cRgb = 0, cornerRgb = 0;
                 renderer.GetLastDiagBackBufferRgb(cRgb, cornerRgb);
-                if (smokeHopCount == 0 && !hasFrame) {
-                    smokeHopStartupFrames++;
+                if (diag.smokeHopCount == 0 && !hasFrame) {
+                    diag.smokeHopStartupFrames++;
                 } else if (!hasFrame && !usedHeldFrame && cornerRgb == (cfg.bgColorRgb & 0xFFFFFFu)) {
-                    smokeHopGreyFrames++;
+                    diag.smokeHopGreyFrames++;
                 }
-                if (now >= smokeHopNextSec) {
-                    if (smokeHopCount == 0 && !hasFrame && (now - smokeStartSec) < 3.0) {
+                if (now >= diag.smokeHopNextSec) {
+                    if (diag.smokeHopCount == 0 && !hasFrame && (now - diag.smokeStartSec) < 3.0) {
                         // Wait for initial frame before starting rapid Shift+Right mash
-                    } else if (smokeHopCount < smokeHopLimit) {
+                    } else if (diag.smokeHopCount < diag.smokeHopLimit) {
                         bool hopped = OpenSiblingContainer(1, false);
                         if (hopped) {
-                            smokeHopCount++;
-                            if (doc.pages[currentPage].frame != nullptr) smokeHopInstantHits++;
-                            else if (heldFrameValid) smokeHopHeldFrames++;
-                            else smokeHopGreyFrames++;
-                            smokeHopNextSec = now + 0.08; // ~12.5 Shift+Right taps/sec!
+                            diag.smokeHopCount++;
+                            if (doc.pages[currentPage].frame != nullptr) diag.smokeHopInstantHits++;
+                            else if (held.valid) diag.smokeHopHeldFrames++;
+                            else diag.smokeHopGreyFrames++;
+                            diag.smokeHopNextSec = now + 0.08; // ~12.5 Shift+Right taps/sec!
                         } else {
-                            smokeHopCount = smokeHopLimit;
-                            smokeHopNextSec = now + 0.5;
+                            diag.smokeHopCount = diag.smokeHopLimit;
+                            diag.smokeHopNextSec = now + 0.5;
                         }
                     } else {
                         PROCESS_MEMORY_COUNTERS pmc{};
@@ -1364,8 +1359,8 @@ void ViewerApp::FrameTick() {
                                    "SMOKE_HOP_DONE hops=%d t1Instant=%d held=%d grey=%d startupFrames=%d frames=%d "
                                    "t1MB=%.1f t2MB=%.1f vramMB=%.1f wsMB=%.1f peakWsMB=%.1f "
                                    "aborted=%llu solidBatches=%llu",
-                                   smokeHopCount, smokeHopInstantHits, smokeHopHeldFrames, smokeHopGreyFrames,
-                                   smokeHopStartupFrames, smokeFramesPresented,
+                                   diag.smokeHopCount, diag.smokeHopInstantHits, diag.smokeHopHeldFrames, diag.smokeHopGreyFrames,
+                                   diag.smokeHopStartupFrames, diag.smokeFramesPresented,
                                    cs.tier1UsedBytes / (1024.0 * 1024.0),
                                    cs.tier2UsedBytes / (1024.0 * 1024.0),
                                    renderer.VramCacheUsedBytes() / (1024.0 * 1024.0),
@@ -1376,15 +1371,15 @@ void ViewerApp::FrameTick() {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
                 }
-            } else if (smokeThumbsMode) {
-                if (smokeThumbsLogged || (now - smokeStartSec) > 8.0 || thumbItems.empty()) {
+            } else if (diag.smokeThumbsMode) {
+                if (diag.smokeThumbsLogged || (now - diag.smokeStartSec) > 8.0 || thumb.items.empty()) {
                     thumbStore.Flush();
                     auto ts = thumbStore.GetStats();
                     mm::LogFmt(mm::LogLevel::Info,
                                "SMOKE_THUMBS_DONE frames=%d items=%zu hits=%d misses=%d commits=%llu elapsed_ms=%.1f",
-                               smokeFramesPresented, thumbItems.size(), thumbHits, thumbMisses,
+                               diag.smokeFramesPresented, thumb.items.size(), thumb.hits, thumb.misses,
                                (unsigned long long)ts.commits,
-                               (now - thumbEnterTimeSec) * 1000.0);
+                               (now - thumb.enterTimeSec) * 1000.0);
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                 }
             } else {
@@ -1394,13 +1389,13 @@ void ViewerApp::FrameTick() {
                     renderer.GetLastDiagBackBufferRgb(cRgb, cornerRgb);
                     mm::LogFmt(mm::LogLevel::Info,
                                "SMOKE_FRAME frames=%d vramTiles=%zu center=%06X corner=%06X",
-                               smokeFramesPresented, renderer.VramCachedTileCount(), cRgb, cornerRgb);
+                               diag.smokeFramesPresented, renderer.VramCachedTileCount(), cRgb, cornerRgb);
                 }
-                if (doc.pages.empty() || (hasFrame && smokeFramesPresented >= 3) || (now - smokeStartSec) > 3.0) {
+                if (doc.pages.empty() || (hasFrame && diag.smokeFramesPresented >= 3) || (now - diag.smokeStartSec) > 3.0) {
                     auto abi = renderer.GetD2DAbiStatus();
                     mm::LogFmt(mm::LogLevel::Info,
                                "SMOKE_DONE frames=%d hasFrame=%d pages=%zu vramTiles=%zu d2dOk=%d (%.1fx%.1f) warp=%d",
-                               smokeFramesPresented, hasFrame ? 1 : 0, doc.pages.size(),
+                               diag.smokeFramesPresented, hasFrame ? 1 : 0, doc.pages.size(),
                                renderer.VramCachedTileCount(), abi.getSizeOk ? 1 : 0,
                                abi.reportedW, abi.reportedH, renderer.IsUsingWarp() ? 1 : 0);
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);

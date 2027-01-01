@@ -40,7 +40,7 @@ bool ParseDouble(const std::string& v, double& out) {
 }
 
 bool ReadFileUtf8(const std::wstring& path, std::string& out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+    HANDLE h = CreateFileW(ToWin32LongPath(path).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -720,7 +720,8 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
     }
 
     std::wstring tmpPath = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
-    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0,
+    std::wstring tmpLong = ToWin32LongPath(tmpPath);
+    HANDLE h = CreateFileW(tmpLong.c_str(), GENERIC_WRITE, 0,
                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
@@ -728,12 +729,12 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
     BOOL flushed = ok ? FlushFileBuffers(h) : FALSE;
     CloseHandle(h);
     if (!ok || !flushed || written != (DWORD)out.size()) {
-        DeleteFileW(tmpPath.c_str());
+        DeleteFileW(tmpLong.c_str());
         return false;
     }
-    if (!MoveFileExW(tmpPath.c_str(), path.c_str(),
+    if (!MoveFileExW(tmpLong.c_str(), ToWin32LongPath(path).c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
+        DeleteFileW(tmpLong.c_str());
         return false;
     }
     return true;

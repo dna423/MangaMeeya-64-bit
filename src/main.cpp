@@ -42,10 +42,10 @@ void ViewerApp::EnsureThumbStoreOpen() {
     double t0 = mm::GetMonotonicTimeSec();
     thumbStore.Open(mm::GetDefaultThumbDbPath(exeDir, cfg.portableCache != 0));
     thumbStoreOpened.store(true, std::memory_order_release);
-    if (profileStartup) {
+    if (diag.profileStartup) {
         mm::LogFmt(mm::LogLevel::Info, "PROF_STAGE %-28s delta=%7.2fms total=%7.2fms",
                    "lazy_sqlite_open", (mm::GetMonotonicTimeSec() - t0) * 1000.0,
-                   (mm::GetMonotonicTimeSec() - profStartSec) * 1000.0);
+                   (mm::GetMonotonicTimeSec() - diag.profStartSec) * 1000.0);
     }
 }
 
@@ -111,13 +111,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_PAGE_DECODED: app->DrainCompletedDecodes(); return 0;
         case WM_APP_THUMB_DECODED:app->DrainCompletedThumbs(); return 0;
         case WM_APP_SEARCH_BATCH:
-            if ((uint64_t)wp == app->crawlGen.load(std::memory_order_acquire)) {
+            if ((uint64_t)wp == app->search.crawlGen.load(std::memory_order_acquire)) {
                 if (lp == 2) {
                     app->DrainFavoritesIndexSnapshot();
                 } else {
                     app->DrainSearchCrawlBatch();
                     if (lp == 1) {
-                        app->crawlComplete = true;
+                        app->search.crawlComplete = true;
                         app->dirty = true;
                     }
                 }
@@ -127,33 +127,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->DrainImeReadings();
             return 0;
         case WM_CTLCOLOREDIT:
-            if (app->searchEditHwnd && (HWND)lp == app->searchEditHwnd && app->searchEditBrush) {
+            if (app->search.editHwnd && (HWND)lp == app->search.editHwnd && app->search.editBrush) {
                 HDC hdc = (HDC)wp;
                 SetTextColor(hdc, RGB(242, 245, 250));
                 SetBkColor(hdc, RGB(36, 41, 51));
-                return (LRESULT)app->searchEditBrush;
+                return (LRESULT)app->search.editBrush;
             }
             break;
         case WM_KILLFOCUS:        return mm::app::HandleKillFocus(*app);
         case WM_CAPTURECHANGED:
-            app->scrubDragging = false;
-            app->thumbScrollBarDrag = false;
-            app->imgScrollBarDrag = false;
+            app->overlay.scrubDragging = false;
+            app->thumb.scrollBarDrag = false;
+            app->overlay.imgScrollBarDrag = false;
             return 0;
         case WM_MOUSELEAVE:
-            app->mouseLeaveTracked = false;
-            if (!app->scrubDragging && (app->scrubVisible || app->scrubHovering)) {
-                app->scrubVisible = false;
-                app->scrubHovering = false;
+            app->ui.mouseLeaveTracked = false;
+            if (!app->overlay.scrubDragging && (app->overlay.scrubVisible || app->overlay.scrubHovering)) {
+                app->overlay.scrubVisible = false;
+                app->overlay.scrubHovering = false;
                 app->dirty = true;
             }
-            if (!app->thumbScrollBarDrag && app->thumbScrollBarHover) {
-                app->thumbScrollBarHover = false;
+            if (!app->thumb.scrollBarDrag && app->thumb.scrollBarHover) {
+                app->thumb.scrollBarHover = false;
                 app->dirty = true;
             }
-            if (!app->imgScrollBarDrag && (app->imgScrollBarHover || (app->cfg.imageSidebarMode == 1 && app->imgScrollBarReveal))) {
-                app->imgScrollBarHover = false;
-                if (app->cfg.imageSidebarMode == 1) app->imgScrollBarReveal = false;
+            if (!app->overlay.imgScrollBarDrag && (app->overlay.imgScrollBarHover || (app->cfg.imageSidebarMode == 1 && app->overlay.imgScrollBarReveal))) {
+                app->overlay.imgScrollBarHover = false;
+                if (app->cfg.imageSidebarMode == 1) app->overlay.imgScrollBarReveal = false;
                 app->dirty = true;
             }
             return 0;
@@ -176,10 +176,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONUP:        return mm::app::HandleRButtonUp(*app, lp);
         case WM_XBUTTONUP:        return mm::app::HandleXButtonUp(*app, hwnd, lp);
         case WM_MOUSEWHEEL:       return mm::app::HandleMouseWheel(*app, wp);
-        case WM_ENTERMENULOOP:    app->inMenuLoop = true; app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
-        case WM_EXITMENULOOP:     app->inMenuLoop = false; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
+        case WM_ENTERMENULOOP:    app->ui.inMenuLoop = true; app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
+        case WM_EXITMENULOOP:     app->ui.inMenuLoop = false; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
         case WM_TIMER:
-            if (wp == kAnimModalTimerId && app->modalAnimDepth > 0 &&
+            if (wp == kAnimModalTimerId && app->anim.modalDepth > 0 &&
                 app->viewMode == AppViewMode::ImageView) {
                 double now = mm::GetMonotonicTimeSec();
                 app->StepAnimations(now);
@@ -192,26 +192,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_KEYDOWN:          return mm::app::HandleKeyDown(*app, wp, lp);
         case WM_KEYUP:            return mm::app::HandleKeyUp(*app, wp);
-        case WM_DEVICECHANGE:     app->gamepad.ForceRescan(); break;
+        case WM_DEVICECHANGE:     app->pad.input.ForceRescan(); break;
         case WM_CLOSE:
             app->SaveWindowPlacementToConfig();
-            if (!app->smokeTest) mm::SaveConfigIni(app->configPath, app->cfg);
+            if (!app->diag.smokeTest) mm::SaveConfigIni(app->configPath, app->cfg);
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
             KillTimer(hwnd, kAnimModalTimerId);
             app->CancelRecursiveSearchCrawl();
-            if (app->searchEditHwnd) {
-                DestroyWindow(app->searchEditHwnd);
-                app->searchEditHwnd = nullptr;
+            if (app->search.editHwnd) {
+                DestroyWindow(app->search.editHwnd);
+                app->search.editHwnd = nullptr;
             }
-            if (app->searchEditFont) {
-                DeleteObject(app->searchEditFont);
-                app->searchEditFont = nullptr;
+            if (app->search.editFont) {
+                DeleteObject(app->search.editFont);
+                app->search.editFont = nullptr;
             }
-            if (app->searchEditBrush) {
-                DeleteObject(app->searchEditBrush);
-                app->searchEditBrush = nullptr;
+            if (app->search.editBrush) {
+                DeleteObject(app->search.editBrush);
+                app->search.editBrush = nullptr;
             }
             PostQuitMessage(0);
             return 0;
@@ -257,7 +257,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     ViewerApp app;
     g_app = &app;
-    app.profStartSec = profT0;
+    app.diag.profStartSec = profT0;
     app.exeDir = mm::app::GetExeDirW();
     app.configPath = mm::GetDefaultConfigPath(app.exeDir);
     mm::LoadConfigIni(app.configPath, app.cfg);
@@ -283,16 +283,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
             mm::LogFmt(ok ? mm::LogLevel::Info : mm::LogLevel::Warn, "%s", summary.c_str());
             mm::SaveConfigIni(app.configPath, app.cfg);
         } else if (a == L"--profile-startup") {
-            app.profileStartup = true;
+            app.diag.profileStartup = true;
         } else if (a == L"--smoke-test") {
-            app.smokeTest = true;
+            app.diag.smokeTest = true;
         } else if (a == L"--smoke-test-thumbs") {
-            app.smokeTest = true;
-            app.smokeThumbsMode = true;
+            app.diag.smokeTest = true;
+            app.diag.smokeThumbsMode = true;
             openInThumbs = true;
         } else if (a == L"--smoke-test-hop") {
-            app.smokeTest = true;
-            app.smokeHopMode = true;
+            app.diag.smokeTest = true;
+            app.diag.smokeHopMode = true;
         } else if (a == L"--thumbs") {
             openInThumbs = true;
         } else if (a == L"--webtoon") {
@@ -304,7 +304,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     }
     if (argv) LocalFree(argv);
 
-    if (app.profileStartup) {
+    if (app.diag.profileStartup) {
         mm::InitLogger(app.exeDir + L"\\startup_profile.log", false);
         mm::LogFmt(mm::LogLevel::Info, "=== STARTUP PROFILE BEGIN (target='%s') ===",
                    mm::WideToUtf8(openTarget).c_str());
@@ -349,7 +349,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     // Single-instance check (disabled only when allowMultiInstance=1 or during automated smoke tests)
     HANDLE singleInstMutex = nullptr;
-    if (!app.smokeTest && app.cfg.allowMultiInstance == 0) {
+    if (!app.diag.smokeTest && app.cfg.allowMultiInstance == 0) {
         singleInstMutex = CreateMutexW(nullptr, FALSE, kSingleInstanceMutexName);
         if (singleInstMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
             HWND existing = FindWindowW(L"MangaMeeyaX64Wnd", nullptr);
@@ -379,13 +379,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         }
     }
 
-    if (app.profileStartup) profMark("single_instance_check");
+    if (app.diag.profileStartup) profMark("single_instance_check");
     app.ApplyScrollConfig();
 
     // Launch Page 0 preload worker in parallel when opening directly into ImageView
     auto preload = std::make_shared<EarlyPreloadState>();
     std::thread preloadThread;
-    bool usePreload = (!openInThumbs && !openTarget.empty() && !app.smokeHopMode);
+    bool usePreload = (!openInThumbs && !openTarget.empty() && !app.diag.smokeHopMode);
     if (usePreload) {
         preloadThread = std::thread(mm::app::RunEarlyPreloadWorker,
                                     std::ref(app), preload, openTarget, app.cfg.maxDecodeEdge);
@@ -394,7 +394,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     // Defer SQLite open when launching into ImageView / empty launch
     if (openInThumbs) {
         app.EnsureThumbStoreOpen();
-        if (app.profileStartup) profMark("thumb_store_open_sqlite_eager");
+        if (app.diag.profileStartup) profMark("thumb_store_open_sqlite_eager");
     }
 
     // Run window-independent D3D11 device setup in parallel with window_class_menu_create!
@@ -431,13 +431,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
             winY = CW_USEDEFAULT;
         }
     }
-    app.mainMenu = app.BuildMainMenu();
+    app.ui.mainMenu = app.BuildMainMenu();
     app.SyncMenuChecks();
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"MangaMeeyaX64",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         winX, winY, winW, winH,
-        nullptr, app.mainMenu, hInst, nullptr);
+        nullptr, app.ui.mainMenu, hInst, nullptr);
     if (!hwnd) {
         if (devThread.joinable()) devThread.join();
         if (preloadThread.joinable()) preloadThread.join();
@@ -445,12 +445,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     }
     app.hwnd = hwnd;
     DragAcceptFiles(hwnd, TRUE);
-    if (app.profileStartup) profMark("window_class_menu_create");
+    if (app.diag.profileStartup) profMark("window_class_menu_create");
 
     // Join device thread on main thread before binding HWND swap chain
     double joinT0 = mm::GetMonotonicTimeSec();
     if (devThread.joinable()) devThread.join();
-    if (app.profileStartup) {
+    if (app.diag.profileStartup) {
         mm::LogFmt(mm::LogLevel::Info,
                    "PROF_STAGE %-28s delta=%7.2fms total=%7.2fms (devThread=%.2fms)",
                    "d3d_device_join_wait",
@@ -475,32 +475,32 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         MessageBoxA(hwnd, err.c_str(), "MangaMeeyaX64 - D3D11 Attach Error", MB_ICONERROR);
         return 2;
     }
-    if (app.profileStartup) profMark("renderer_attach_window");
-    if (app.smokeTest) app.renderer.SetDiagCaptureEnabled(true);
+    if (app.diag.profileStartup) profMark("renderer_attach_window");
+    if (app.diag.smokeTest) app.renderer.SetDiagCaptureEnabled(true);
 
     app.StartWorkers();
     app.thumbPool.Start(&app.archive, &app.thumbStore, [&app](uint64_t gen, int index, std::shared_ptr<mm::DecodedFrame> frame, bool hit) {
         {
-            std::lock_guard<std::mutex> lock(app.thumbResMtx);
-            app.thumbCompleted.push_back({ gen, index, std::move(frame), hit });
+            std::lock_guard<std::mutex> lock(app.thumb.resMtx);
+            app.thumb.completed.push_back({ gen, index, std::move(frame), hit });
         }
         if (app.hwnd) PostMessageW(app.hwnd, WM_APP_THUMB_DECODED, 0, 0);
     });
     // Automatically detect Windows Japanese IME (IFELanguage) in background on launch (0 ms startup impact).
-    app.imeWorker.Start([&app](uint64_t gen, std::vector<mm::ImeReadingResult>&& results) {
+    app.search.imeWorker.Start([&app](uint64_t gen, std::vector<mm::ImeReadingResult>&& results) {
         {
-            std::lock_guard<std::mutex> lock(app.imeResMtx);
-            app.imeCompletedBatches.emplace_back(gen, std::move(results));
+            std::lock_guard<std::mutex> lock(app.search.imeResMtx);
+            app.search.imeCompletedBatches.emplace_back(gen, std::move(results));
         }
         if (app.hwnd) PostMessageW(app.hwnd, WM_APP_SEARCH_READINGS, 0, 0);
     });
-    if (app.profileStartup) profMark("workers_start");
+    if (app.diag.profileStartup) profMark("workers_start");
 
-    int showFlag = (!app.smokeTest && app.cfg.winMaximized != 0) ? SW_SHOWMAXIMIZED : nCmdShow;
-    if (app.cfg.startFullscreen && !app.smokeTest) {
+    int showFlag = (!app.diag.smokeTest && app.cfg.winMaximized != 0) ? SW_SHOWMAXIMIZED : nCmdShow;
+    if (app.cfg.startFullscreen && !app.diag.smokeTest) {
         app.ToggleFullscreen();
         if (app.cfg.winMaximized != 0) {
-            app.savedPlacement.showCmd = SW_SHOWMAXIMIZED;
+            app.ui.savedPlacement.showCmd = SW_SHOWMAXIMIZED;
         }
         showFlag = SW_SHOW;
     }
@@ -515,7 +515,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
             std::unique_lock<std::mutex> lock(preload->mtx);
             gotReady = preload->cv.wait_for(lock, std::chrono::milliseconds(50), [&]() { return preload->ready; });
         }
-        if (app.profileStartup) {
+        if (app.diag.profileStartup) {
             mm::LogFmt(mm::LogLevel::Info,
                        "PROF_STAGE %-28s delta=%7.2fms total=%7.2fms (ready=%d)",
                        "preload_wait_on_main",
@@ -526,7 +526,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         }
         if (gotReady) {
             std::lock_guard<std::mutex> lock(preload->mtx);
-            if (app.profileStartup) {
+            if (app.diag.profileStartup) {
                 mm::LogFmt(mm::LogLevel::Info,
                            "PROF_PRELOAD init=%.2fms index=%.2fms extract=%.2fms decode=%.2fms "
                            "fmt=%s encBytes=%zu cmyk=%d icc=%d ok=%d",
@@ -547,7 +547,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                 // Present Frame 1 immediately with Present(0, 0) BEFORE ShowWindow (no blank flash!)
                 app.renderer.SetNextPresentSyncInterval(0);
                 app.lastLoopTimeSec = mm::GetMonotonicTimeSec();
-                app.smokeStartSec = app.lastLoopTimeSec;
+                app.diag.smokeStartSec = app.lastLoopTimeSec;
                 app.FrameTick();
                 presentedFrame1WithImage = true;
             }
@@ -556,7 +556,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     ShowWindow(hwnd, showFlag);
     UpdateWindow(hwnd);
-    if (app.profileStartup) profMark("show_and_update_window");
+    if (app.diag.profileStartup) profMark("show_and_update_window");
 
     bool openedFavoritesOnStart = false;
     if (!openTarget.empty() && !handledPreload) {
@@ -565,8 +565,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         } else if (app.OpenPath(openTarget)) {
             app.SchedulePrefetch();
         }
-        if (app.profileStartup) profMark("open_path_and_prefetch");
-    } else if (openTarget.empty() && !app.smokeTest && app.cfg.startInFavorites != 0) {
+        if (app.diag.profileStartup) profMark("open_path_and_prefetch");
+    } else if (openTarget.empty() && !app.diag.smokeTest && app.cfg.startInFavorites != 0) {
         app.EnterFavoritesThumbs();
         openedFavoritesOnStart = true;
     }
@@ -578,7 +578,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     if (!presentedFrame1WithImage) {
         app.lastLoopTimeSec = mm::GetMonotonicTimeSec();
-        app.smokeStartSec = app.lastLoopTimeSec;
+        app.diag.smokeStartSec = app.lastLoopTimeSec;
     }
 
     MSG msg{};
@@ -594,9 +594,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         }
         if (!running) break;
 
-        if (!app.dirty && !app.scroller.IsActive() && !app.padScroller.IsActive() && !app.thumbScroller.IsActive() &&
-            !app.padStickMoving && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.smokeTest) {
-            DWORD waitMs = app.gamepad.IsConnected() ? 8u : 16u;
+        if (!app.dirty && !app.scroller.IsActive() && !app.pad.scroller.IsActive() && !app.thumb.scroller.IsActive() &&
+            !app.pad.stickMoving && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.diag.smokeTest) {
+            DWORD waitMs = app.pad.input.IsConnected() ? 8u : 16u;
             double animWaitMs = app.AnimNextWaitMs(mm::GetMonotonicTimeSec());
             if (animWaitMs > 0.0 && animWaitMs < (double)waitMs) {
                 waitMs = (DWORD)std::max(1.0, std::ceil(animWaitMs));
@@ -608,7 +608,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     if (preloadThread.joinable()) preloadThread.join();
     app.JoinLazyThumbStoreOpen();
-    app.imeWorker.Stop();
+    app.search.imeWorker.Stop();
     app.thumbPool.Stop();
     app.StopWorkers();
     app.ResetAllAnimTracks();

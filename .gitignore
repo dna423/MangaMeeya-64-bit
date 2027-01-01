@@ -20,3 +20,7 @@ backups/
 .vscode/
 *.user
 *.pdb
+rotations.txt
+*.tmp
+7z.dll
+*.exe

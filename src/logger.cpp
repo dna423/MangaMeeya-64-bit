@@ -1,4 +1,5 @@
 #include "logger.h"
+#include "path_sort.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -37,11 +38,11 @@ void OpenLogFileLocked() {
     // Ensure parent dir exists (best-effort single level).
     size_t sl = g_logPath.find_last_of(L"\\/");
     if (sl != std::wstring::npos && sl > 0) {
-        CreateDirectoryW(g_logPath.substr(0, sl).c_str(), nullptr);
+        CreateDirectoryW(ToWin32LongPath(g_logPath.substr(0, sl)).c_str(), nullptr);
     }
 
     g_logHandle = CreateFileW(
-        g_logPath.c_str(),
+        ToWin32LongPath(g_logPath).c_str(),
         FILE_APPEND_DATA,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
@@ -98,9 +99,10 @@ void Log(LogLevel level, std::string_view msg) {
         if (g_maxBytes > 0 && g_bytesWritten + line.size() > g_maxBytes) {
             CloseHandle(g_logHandle);
             std::wstring prevPath = g_logPath + L".prev";
-            MoveFileExW(g_logPath.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+            std::wstring logLong = ToWin32LongPath(g_logPath);
+            MoveFileExW(logLong.c_str(), ToWin32LongPath(prevPath).c_str(), MOVEFILE_REPLACE_EXISTING);
             g_logHandle = CreateFileW(
-                g_logPath.c_str(),
+                logLong.c_str(),
                 GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 nullptr,

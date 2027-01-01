@@ -16,7 +16,6 @@ std::wstring GetLeafNameW(const std::wstring& path);
 std::wstring TrimTrailingSlashesW(std::wstring p);
 std::wstring NormalizeFolderKey(const std::wstring& p);
 bool IsSameOrAncestorKey(const std::wstring& candNorm, const std::wstring& activeNorm);
-std::vector<std::wstring> ListFolderImages(const std::wstring& folder);
 std::vector<std::wstring> ListSiblingContainers(const std::wstring& parentDir);
 bool IsViewableContainerPath(const std::wstring& path);
 void FindAdjacentViewableSiblings(
@@ -24,7 +23,6 @@ void FindAdjacentViewableSiblings(
     const std::wstring& currentPath,
     std::wstring& outPrev,
     std::wstring& outNext);
-std::vector<std::wstring> ListSiblingFolders(const std::wstring& parentDir);
 bool ReadWholeFileBytesMain(const std::wstring& path, std::vector<uint8_t>& out);
 
 // 2. Cold-Launch Parallel Preload Worker (called from wWinMain)

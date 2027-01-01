@@ -126,7 +126,7 @@ std::wstring MapComicAliasExt(std::wstring_view extNoDot) {
 
 bool GetFileKey(const std::wstring& path, ArchiveKey& outKey) {
     std::wstring diskPath = GetOuterDiskFilePath(path);
-    HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+    HANDLE h = CreateFileW(ToWin32LongPath(diskPath).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -183,7 +183,7 @@ uint64_t GetArcU64Prop(IInArchive* arc, PROPID pid, uint64_t defVal = 0) {
 }
 
 bool ReadFileHead(const std::wstring& path, std::vector<uint8_t>& head, size_t maxBytes) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+    HANDLE h = CreateFileW(ToWin32LongPath(path).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -808,7 +808,7 @@ struct ArchiveEngine::Impl {
 
     bool ReadDiskRange(const std::wstring& diskPath, uint64_t offset, void* outBuf, DWORD want, DWORD& outGot) const {
         outGot = 0;
-        HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+        HANDLE h = CreateFileW(ToWin32LongPath(diskPath).c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
@@ -878,13 +878,14 @@ struct ArchiveEngine::Impl {
             ReadFileHead(diskPath, head, 512);
             LARGE_INTEGER fsz{};
             {
-                HANDLE hSz = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                std::wstring diskLong = ToWin32LongPath(diskPath);
+                HANDLE hSz = CreateFileW(diskLong.c_str(), GENERIC_READ,
                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (hSz != INVALID_HANDLE_VALUE) { GetFileSizeEx(hSz, &fsz); CloseHandle(hSz); }
             }
             bool ok = TryOpenFromStream(diskPath, head, [&]() -> IInStream* {
-                HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                HANDLE h = CreateFileW(ToWin32LongPath(diskPath).c_str(), GENERIC_READ,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 return (h == INVALID_HANDLE_VALUE) ? nullptr : new Win32InStream(h);
@@ -912,7 +913,7 @@ struct ArchiveEngine::Impl {
             if (ReadDiskRange(diskPath, cachedRangeBase, head.data(), (DWORD)std::min<uint64_t>(512, cachedRangeLen), got)) {
                 head.resize(got);
                 bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
-                    HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                    HANDLE h = CreateFileW(ToWin32LongPath(diskPath).c_str(), GENERIC_READ,
                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                     return (h == INVALID_HANDLE_VALUE) ? nullptr : new RangeInStream(h, cachedRangeBase, cachedRangeLen);
@@ -999,7 +1000,7 @@ struct ArchiveEngine::Impl {
                         head.resize(hGot);
                         ReleaseHandle(parentLease);
                         bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
-                            HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                            HANDLE h = CreateFileW(ToWin32LongPath(diskPath).c_str(), GENERIC_READ,
                                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                             return (h == INVALID_HANDLE_VALUE) ? nullptr : new RangeInStream(h, dataOff, childPack);

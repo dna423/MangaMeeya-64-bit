@@ -14,11 +14,11 @@
 
 // 1. Cursor Auto-Hide, Fullscreen & Window Placement
 void ViewerApp::SetCursorHidden(bool hide) {
-    if (hide == cursorHidden) return;
-    cursorHidden = hide;
-    if (hide && cfg.imageSidebarMode == 1 && !imgScrollBarDrag && (imgScrollBarReveal || imgScrollBarHover)) {
-        imgScrollBarReveal = false;
-        imgScrollBarHover = false;
+    if (hide == ui.cursorHidden) return;
+    ui.cursorHidden = hide;
+    if (hide && cfg.imageSidebarMode == 1 && !overlay.imgScrollBarDrag && (overlay.imgScrollBarReveal || overlay.imgScrollBarHover)) {
+        overlay.imgScrollBarReveal = false;
+        overlay.imgScrollBarHover = false;
         dirty = true;
     }
     if (!hwnd) return;
@@ -37,18 +37,18 @@ void ViewerApp::SetCursorHidden(bool hide) {
 void ViewerApp::ResetCursorIdleTimer() {
     POINT pt{};
     if (GetCursorPos(&pt)) {
-        lastMouseScreenPt = pt;
-        hasLastMouseScreenPt = true;
+        ui.lastMouseScreenPt = pt;
+        ui.hasLastMouseScreenPt = true;
     }
-    lastMouseMoveSec = mm::GetMonotonicTimeSec();
+    ui.lastMouseMoveSec = mm::GetMonotonicTimeSec();
 }
 
 void ViewerApp::UpdateCursorAutoHide(double now) {
     // Auto-hide cursor in fullscreen after 5s without real mouse movement
-    if (fullscreen && !cursorHidden && !inMenuLoop && !fsMenuShown &&
-        !scrubDragging && !imgScrollBarDrag && !thumbScrollBarDrag &&
-        !smokeTest && hwnd && GetForegroundWindow() == hwnd &&
-        (now - lastMouseMoveSec) >= kFullscreenCursorHideSec) {
+    if (ui.fullscreen && !ui.cursorHidden && !ui.inMenuLoop && !ui.fsMenuShown &&
+        !overlay.scrubDragging && !overlay.imgScrollBarDrag && !thumb.scrollBarDrag &&
+        !diag.smokeTest && hwnd && GetForegroundWindow() == hwnd &&
+        (now - ui.lastMouseMoveSec) >= kFullscreenCursorHideSec) {
         POINT pt{};
         RECT rc{};
         if (GetCursorPos(&pt) && GetClientRect(hwnd, &rc)) {
@@ -62,33 +62,33 @@ void ViewerApp::UpdateCursorAutoHide(double now) {
 
 void ViewerApp::ToggleFullscreen() {
     if (!hwnd) return;
-    if (!fullscreen) {
-        savedStyle = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
-        savedPlacement.length = sizeof(WINDOWPLACEMENT);
-        GetWindowPlacement(hwnd, &savedPlacement);
+    if (!ui.fullscreen) {
+        ui.savedStyle = (DWORD)GetWindowLongW(hwnd, GWL_STYLE);
+        ui.savedPlacement.length = sizeof(WINDOWPLACEMENT);
+        GetWindowPlacement(hwnd, &ui.savedPlacement);
         HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(hm, &mi);
-        SetWindowLongW(hwnd, GWL_STYLE, savedStyle & ~WS_OVERLAPPEDWINDOW);
-        if (mainMenu) SetMenu(hwnd, nullptr);
-        fsMenuShown = false;
+        SetWindowLongW(hwnd, GWL_STYLE, ui.savedStyle & ~WS_OVERLAPPEDWINDOW);
+        if (ui.mainMenu) SetMenu(hwnd, nullptr);
+        ui.fsMenuShown = false;
         SetWindowPos(hwnd, HWND_TOP,
                      mi.rcMonitor.left, mi.rcMonitor.top,
                      mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top,
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        fullscreen = true;
+        ui.fullscreen = true;
         SetCursorHidden(false);
         ResetCursorIdleTimer();
     } else {
-        SetWindowLongW(hwnd, GWL_STYLE, savedStyle);
-        if (mainMenu) SetMenu(hwnd, mainMenu);
-        fsMenuShown = false;
-        SetWindowPlacement(hwnd, &savedPlacement);
+        SetWindowLongW(hwnd, GWL_STYLE, ui.savedStyle);
+        if (ui.mainMenu) SetMenu(hwnd, ui.mainMenu);
+        ui.fsMenuShown = false;
+        SetWindowPlacement(hwnd, &ui.savedPlacement);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        fullscreen = false;
+        ui.fullscreen = false;
         SetCursorHidden(false);
     }
     SyncMenuChecks();
@@ -96,11 +96,11 @@ void ViewerApp::ToggleFullscreen() {
 }
 
 void ViewerApp::SaveWindowPlacementToConfig() {
-    if (!hwnd || smokeTest) return;
+    if (!hwnd || diag.smokeTest) return;
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
-    if (fullscreen && savedPlacement.length == sizeof(WINDOWPLACEMENT)) {
-        wp = savedPlacement;
+    if (ui.fullscreen && ui.savedPlacement.length == sizeof(WINDOWPLACEMENT)) {
+        wp = ui.savedPlacement;
     } else if (!GetWindowPlacement(hwnd, &wp)) {
         return;
     }
@@ -109,13 +109,13 @@ void ViewerApp::SaveWindowPlacementToConfig() {
     cfg.winW = std::max(320, (int)(wp.rcNormalPosition.right - wp.rcNormalPosition.left));
     cfg.winH = std::max(240, (int)(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top));
     cfg.winMaximized = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
-    cfg.startFullscreen = fullscreen ? 1 : 0;
-    if ((viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) || enteredFromFavorites) {
+    cfg.startFullscreen = ui.fullscreen ? 1 : 0;
+    if ((viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) || thumb.enteredFromFavorites) {
         cfg.startInFavorites = 1;
     } else {
         std::wstring activePath = (viewMode == AppViewMode::ImageView || viewMode == AppViewMode::ArchiveThumbs)
             ? doc.sourcePath
-            : thumbFolderPath;
+            : thumb.folderPath;
         cfg.startInFavorites = (!activePath.empty() && IsPathInsideFavorites(activePath)) ? 1 : 0;
     }
 }
@@ -204,14 +204,14 @@ HMENU ViewerApp::BuildMainMenu() {
 }
 
 void ViewerApp::SyncMenuChecks() {
-    if (!mainMenu) return;
-    auto chk = [&](UINT id, bool on) { CheckMenuItem(mainMenu, id, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED)); };
+    if (!ui.mainMenu) return;
+    auto chk = [&](UINT id, bool on) { CheckMenuItem(ui.mainMenu, id, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED)); };
     chk(IDM_SCALE_ORIGINAL, cfg.scaleMode == 0);
     chk(IDM_SCALE_FITWIDTH, cfg.scaleMode == 1);
     chk(IDM_SCALE_FITWIN, cfg.scaleMode == 2);
-    CheckMenuRadioItem(mainMenu, IDM_VIEWPOS_READING, IDM_VIEWPOS_PANLOCK,
+    CheckMenuRadioItem(ui.mainMenu, IDM_VIEWPOS_READING, IDM_VIEWPOS_PANLOCK,
                        IDM_VIEWPOS_READING + std::clamp(cfg.viewingPosition, 0, 6), MF_BYCOMMAND);
-    CheckMenuRadioItem(mainMenu, IDM_SIDEBAR_NONE, IDM_SIDEBAR_SHOW,
+    CheckMenuRadioItem(ui.mainMenu, IDM_SIDEBAR_NONE, IDM_SIDEBAR_SHOW,
                        IDM_SIDEBAR_NONE + std::clamp(cfg.imageSidebarMode, 0, 2), MF_BYCOMMAND);
     chk(IDM_TOGGLE_TWOPAGE, cfg.twoPageMode != 0);
     chk(IDM_TWOPAGE_RTL, cfg.twoPageRtl != 0);
@@ -220,8 +220,8 @@ void ViewerApp::SyncMenuChecks() {
     chk(IDM_TOGGLE_WEBTOON, webtoonMode);
     chk(IDM_TOGGLE_LINEAR, cfg.linearLightLanczos != 0);
     chk(IDM_TOGGLE_OSD, cfg.showOsd != 0);
-    chk(IDM_TOGGLE_FULLSCREEN, fullscreen);
-    chk(IDM_FAVORITES_VIEW, viewMode == AppViewMode::FolderThumbs && thumbFavoritesView);
+    chk(IDM_TOGGLE_FULLSCREEN, ui.fullscreen);
+    chk(IDM_FAVORITES_VIEW, viewMode == AppViewMode::FolderThumbs && thumb.favoritesView);
 }
 
 namespace {
@@ -281,7 +281,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     HMENU m = CreatePopupMenu();
     bool isFav = !doc.sourcePath.empty() && IsFavoritePath(doc.sourcePath);
     AppendMenuW(m, MF_STRING, IDM_TOGGLE_FAVORITE, isFav ? L"Remove from Favorites\tX" : L"Add to Favorites\tX");
-    AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) ? MF_CHECKED : 0),
+    AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) ? MF_CHECKED : 0),
                 IDM_FAVORITES_VIEW, L"View Favorites");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
@@ -304,7 +304,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildSidebarMenu(cfg.imageSidebarMode), L"Sidebar");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_SETTINGS_DLG, L"Settings...");
-    AppendMenuW(m, MF_STRING | (fullscreen ? MF_CHECKED : 0), IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF11");
+    AppendMenuW(m, MF_STRING | (ui.fullscreen ? MF_CHECKED : 0), IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF11");
     AppendMenuW(m, MF_STRING, IDM_OPEN_FOLDER, L"Open Parent in Explorer");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
@@ -320,13 +320,13 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
 void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
     HMENU m = CreatePopupMenu();
     std::wstring targetPath;
-    bool hasItem = (thumbSelected >= 0 && thumbSelected < (int)thumbItems.size());
+    bool hasItem = (thumb.selected >= 0 && thumb.selected < (int)thumb.items.size());
     bool isLoose = false;
     if (hasItem) {
-        targetPath = thumbItems[thumbSelected].path;
-        isLoose = (thumbItems[thumbSelected].kind == mm::ThumbItemKind::LooseImage);
-    } else if (viewMode == AppViewMode::FolderThumbs && !thumbFavoritesView && !thumbContainerView) {
-        targetPath = thumbFolderPath;
+        targetPath = thumb.items[thumb.selected].path;
+        isLoose = (thumb.items[thumb.selected].kind == mm::ThumbItemKind::LooseImage);
+    } else if (viewMode == AppViewMode::FolderThumbs && !thumb.favoritesView && !thumb.containerView) {
+        targetPath = thumb.folderPath;
     } else if (viewMode == AppViewMode::ArchiveThumbs) {
         targetPath = doc.sourcePath;
     }
@@ -338,7 +338,7 @@ void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
         AppendMenuW(m, MF_STRING, IDM_TOGGLE_FAVORITE,
                     isFav ? L"Remove from Favorites\tX" : L"Add to Favorites\tX");
     }
-    AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) ? MF_CHECKED : 0),
+    AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) ? MF_CHECKED : 0),
                 IDM_FAVORITES_VIEW, L"View Favorites");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_COPY_NAME, L"Copy Name\tCtrl+C");
@@ -363,7 +363,7 @@ void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
 void ViewerApp::HandleCommand(UINT id) {
     switch (id) {
         case IDM_FAVORITES_VIEW:
-            if (viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) {
+            if (viewMode == AppViewMode::FolderThumbs && thumb.favoritesView) {
                 if (!doc.sourcePath.empty()) OpenPath(doc.sourcePath, false);
                 else if (!cfg.favoritePaths.empty()) EnterFolderThumbs(cfg.favoritePaths[0], L"");
             } else {
@@ -380,8 +380,8 @@ void ViewerApp::HandleCommand(UINT id) {
             ModalAnimGuard animGuard(*this);
             std::wstring fld;
             if (mm::PickFolderDialog(hwnd, fld)) {
-                enteredFromFavorites = false;
-                favoriteReturnRootNorm.clear();
+                thumb.enteredFromFavorites = false;
+                thumb.favoriteReturnRootNorm.clear();
                 if (mm::FolderHasDirectImages(fld)) {
                     if (OpenPath(fld, false)) SchedulePrefetch();
                 } else {
@@ -507,9 +507,9 @@ void ViewerApp::HandleCommand(UINT id) {
         case IDM_TOGGLE_OSD:
             cfg.showOsd = cfg.showOsd ? 0 : 1;
             if (cfg.showOsd && viewMode == AppViewMode::ImageView && !doc.pages.empty()) {
-                archiveOsdUntilSec = mm::GetMonotonicTimeSec() + 5.0;
+                overlay.archiveOsdUntilSec = mm::GetMonotonicTimeSec() + 5.0;
             } else {
-                archiveOsdUntilSec = 0.0;
+                overlay.archiveOsdUntilSec = 0.0;
             }
             SyncMenuChecks();
             mm::SaveConfigIni(configPath, cfg);
@@ -561,9 +561,9 @@ void ViewerApp::HandleCommand(UINT id) {
         case IDM_SIDEBAR_AUTOHIDE:
         case IDM_SIDEBAR_SHOW:
             cfg.imageSidebarMode = (int)(id - IDM_SIDEBAR_NONE);
-            imgScrollBarReveal = (cfg.imageSidebarMode == 2);
-            imgScrollBarHover = false;
-            imgScrollBarDrag = false;
+            overlay.imgScrollBarReveal = (cfg.imageSidebarMode == 2);
+            overlay.imgScrollBarHover = false;
+            overlay.imgScrollBarDrag = false;
             SyncMenuChecks();
             mm::SaveConfigIni(configPath, cfg);
             dirty = true;
@@ -572,11 +572,11 @@ void ViewerApp::HandleCommand(UINT id) {
         case IDM_OPEN_FOLDER: {
             std::wstring target;
             if (viewMode == AppViewMode::FolderThumbs) {
-                if (thumbFavoritesView && thumbSelected >= 0 && thumbSelected < (int)thumbItems.size()) {
-                    std::wstring disk = mm::GetOuterDiskFilePath(thumbItems[thumbSelected].path);
+                if (thumb.favoritesView && thumb.selected >= 0 && thumb.selected < (int)thumb.items.size()) {
+                    std::wstring disk = mm::GetOuterDiskFilePath(thumb.items[thumb.selected].path);
                     target = mm::app::IsDirectoryW(disk) ? disk : mm::app::GetParentDirW(disk);
-                } else if (!thumbFolderPath.empty()) {
-                    std::wstring disk = mm::GetOuterDiskFilePath(thumbFolderPath);
+                } else if (!thumb.folderPath.empty()) {
+                    std::wstring disk = mm::GetOuterDiskFilePath(thumb.folderPath);
                     target = mm::app::IsDirectoryW(disk) ? disk : mm::app::GetParentDirW(disk);
                 }
             } else if (!doc.sourcePath.empty()) {
@@ -616,31 +616,31 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
                 double step = mm::ResolveScrollStepPx(0, hBasis, maxX + vw, (double)cfg.padDpadScrollPct);
                 double hDir = mm::HorizontalScrollDirForVerticalInput(cfg.viewingPosition, cfg.origin);
                 double dx = sign * step * hDir;
-                double curTargetX = scrollX + padScroller.RemainingX();
+                double curTargetX = scrollX + pad.scroller.RemainingX();
                 double nextX = std::clamp(curTargetX + dx, 0.0, maxX);
                 double applyDX = (dx > 0.0) ? std::max(0.0, nextX - curTargetX)
                                : (dx < 0.0) ? std::min(0.0, nextX - curTargetX) : 0.0;
                 if (std::fabs(applyDX) >= 1e-6) {
                     bool clampedByBound = (std::fabs(applyDX) < std::fabs(dx) - 1e-6);
                     double maxRemX = (dx > 0.0) ? std::max(0.0, maxX - scrollX) : std::max(0.0, scrollX);
-                    padScroller.AddDelta(applyDX, 0.0, mm::GetMonotonicTimeSec(),
+                    pad.scroller.AddDelta(applyDX, 0.0, mm::GetMonotonicTimeSec(),
                                          isRepeat, !clampedByBound, maxRemX);
-                    padDpadScrollActive = true;
+                    pad.dpadScrollActive = true;
                     dirty = true;
                 }
             } else {
                 double step = mm::ResolveScrollStepPx(0, vh, maxY + vh, (double)cfg.padDpadScrollPct);
                 double dy = sign * step;
-                double curTargetY = scrollY + padScroller.RemainingY();
+                double curTargetY = scrollY + pad.scroller.RemainingY();
                 double nextY = std::clamp(curTargetY + dy, 0.0, maxY);
                 double applyDY = (dy > 0.0) ? std::max(0.0, nextY - curTargetY)
                                : (dy < 0.0) ? std::min(0.0, nextY - curTargetY) : 0.0;
                 if (std::fabs(applyDY) >= 1e-6) {
                     bool clampedByBound = (std::fabs(applyDY) < std::fabs(dy) - 1e-6);
                     double maxRemY = (dy > 0.0) ? std::max(0.0, maxY - scrollY) : std::max(0.0, scrollY);
-                    padScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(),
+                    pad.scroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(),
                                          isRepeat, !clampedByBound, maxRemY);
-                    padDpadScrollActive = true;
+                    pad.dpadScrollActive = true;
                     if (webtoonMode) SchedulePrefetch();
                     dirty = true;
                 }
@@ -660,16 +660,16 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
 
 void ViewerApp::UpdateGamepad(double now, double frameDt) {
     // Lazy XInput Gamepad polling (after Frame 1; 0% CPU when disconnected or unfocused)
-    padStickMoving = false;
-    if (!smokeTest && cfg.gamepadEnabled != 0) {
+    pad.stickMoving = false;
+    if (!diag.smokeTest && cfg.gamepadEnabled != 0) {
         bool focused = (hwnd && GetForegroundWindow() == hwnd);
-        auto gp = gamepad.Poll(now, true, focused, cfg.padStickDeadzone,
+        auto gp = pad.input.Poll(now, true, focused, cfg.padStickDeadzone,
                                cfg.padAllowDiagonals != 0, cfg.padStickXMode == 0);
         if (gp.connected) {
             if (viewMode != AppViewMode::ImageView) {
-                int cols = std::max(1, thumbLayout.cols);
-                bool hasAnchor = (thumbSelected >= 0 || thumbLastVisited >= 0);
-                int base = (thumbSelected >= 0) ? thumbSelected : std::max(0, thumbLastVisited);
+                int cols = std::max(1, thumb.layout.cols);
+                bool hasAnchor = (thumb.selected >= 0 || thumb.lastVisited >= 0);
+                int base = (thumb.selected >= 0) ? thumb.selected : std::max(0, thumb.lastVisited);
                 if (gp.btnStart) ToggleFullscreen();
                 if (gp.btnB) HandleBackspace();
                 else if (gp.btnY) HandleF5();
@@ -678,7 +678,7 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 else if (gp.btnRT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(1, false, true);
                 else if (gp.btnLT && viewMode == AppViewMode::ArchiveThumbs) OpenSiblingContainer(-1, false, true);
                 else if (gp.btnA) {
-                    if (thumbSelected < 0) thumbSelected = std::max(0, thumbLastVisited);
+                    if (thumb.selected < 0) thumb.selected = std::max(0, thumb.lastVisited);
                     OpenSelectedThumbItem();
                 }
                 // D-Pad & Left Stick X navigate thumbnails cleanly just like arrow keys!
@@ -688,19 +688,19 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 if (gp.dpadUp)   SelectThumbIndex(hasAnchor ? base - cols : 0);
 
                 double targetVY = gp.stickY * cfg.padStickMaxSpeed;
-                padStickVelY = mm::GamepadInput::StepAnalogVelocity(padStickVelY, targetVY, cfg.padStickAccel, frameDt);
-                padStickVelX = 0.0;
-                padDpadScrollActive = false;
-                if (std::fabs(padStickVelY) > 1.0) {
-                    padStickMoving = true;
-                    double maxY = std::max(0.0, (double)thumbLayout.totalH - (double)renderer.ViewportH());
-                    thumbScroller.Cancel();
-                    thumbScrollY = std::clamp(thumbScrollY + padStickVelY * frameDt, 0.0, maxY);
+                pad.stickVelY = mm::GamepadInput::StepAnalogVelocity(pad.stickVelY, targetVY, cfg.padStickAccel, frameDt);
+                pad.stickVelX = 0.0;
+                pad.dpadScrollActive = false;
+                if (std::fabs(pad.stickVelY) > 1.0) {
+                    pad.stickMoving = true;
+                    double maxY = std::max(0.0, (double)thumb.layout.totalH - (double)renderer.ViewportH());
+                    thumb.scroller.Cancel();
+                    thumb.scrollY = std::clamp(thumb.scrollY + pad.stickVelY * frameDt, 0.0, maxY);
                     int vs = 0, ve = 0;
                     GetVisibleThumbRange(vs, ve);
-                    int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
-                    if (vs != lastThumbVisStart || ve != lastThumbVisEnd || focusIdx != lastThumbFocusIdx) {
-                        thumbPool.Reprioritize(thumbViewGen, vs, ve);
+                    int focusIdx = (thumb.selected >= 0) ? thumb.selected : thumb.lastVisited;
+                    if (vs != thumb.lastVisStart || ve != thumb.lastVisEnd || focusIdx != thumb.lastFocusIdx) {
+                        thumbPool.Reprioritize(thumb.viewGen, vs, ve);
                         ScheduleThumbArchivePreloads();
                     }
                     dirty = true;
@@ -723,9 +723,9 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 runBtn(gp.dpadDown, cfg.padDpadDown, (gp.dpadRepeatMask & 4) != 0);
                 runBtn(gp.dpadLeft, cfg.padDpadLeft, (gp.dpadRepeatMask & 2) != 0);
                 runBtn(gp.dpadRight, cfg.padDpadRight, (gp.dpadRepeatMask & 1) != 0);
-                if (padDpadScrollActive && !gp.dpadHeld) {
-                    padScroller.NotifyKeyUp();
-                    padDpadScrollActive = false;
+                if (pad.dpadScrollActive && !gp.dpadHeld) {
+                    pad.scroller.NotifyKeyUp();
+                    pad.dpadScrollActive = false;
                 }
 
                 if (cfg.padStickXMode == 0) {
@@ -736,22 +736,22 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 // Smooth velocity-ramped analog stick scroll with inertial release coast (144Hz VSync!)
                 double targetVY = gp.stickY * cfg.padStickMaxSpeed;
                 double targetVX = (cfg.padStickXMode == 1) ? (gp.stickX * cfg.padStickMaxSpeed) : 0.0;
-                padStickVelY = mm::GamepadInput::StepAnalogVelocity(padStickVelY, targetVY, cfg.padStickAccel, frameDt);
-                padStickVelX = mm::GamepadInput::StepAnalogVelocity(padStickVelX, targetVX, cfg.padStickAccel, frameDt);
+                pad.stickVelY = mm::GamepadInput::StepAnalogVelocity(pad.stickVelY, targetVY, cfg.padStickAccel, frameDt);
+                pad.stickVelX = mm::GamepadInput::StepAnalogVelocity(pad.stickVelX, targetVX, cfg.padStickAccel, frameDt);
 
-                if (std::fabs(padStickVelX) > 1.0 || std::fabs(padStickVelY) > 1.0) {
-                    padStickMoving = true;
+                if (std::fabs(pad.stickVelX) > 1.0 || std::fabs(pad.stickVelY) > 1.0) {
+                    pad.stickMoving = true;
                     webtoonPageLockedToStep = false;
                     scroller.Cancel();
-                    padScroller.Cancel();
+                    pad.scroller.Cancel();
                     double maxX = 0.0, maxY = 0.0;
                     GetScrollBounds(maxX, maxY);
                     if (mm::ShouldRedirectVerticalToHorizontal(webtoonMode, maxX, maxY)) {
                         double hDir = mm::HorizontalScrollDirForVerticalInput(cfg.viewingPosition, cfg.origin);
-                        scrollX += (padStickVelX + padStickVelY * hDir) * frameDt;
+                        scrollX += (pad.stickVelX + pad.stickVelY * hDir) * frameDt;
                     } else {
-                        scrollX += padStickVelX * frameDt;
-                        scrollY += padStickVelY * frameDt;
+                        scrollX += pad.stickVelX * frameDt;
+                        scrollY += pad.stickVelY * frameDt;
                     }
                     ClampScroll();
                     if (webtoonMode) SchedulePrefetch();
@@ -759,12 +759,12 @@ void ViewerApp::UpdateGamepad(double now, double frameDt) {
                 }
             }
         } else {
-            padStickVelX = padStickVelY = 0.0;
-            padDpadScrollActive = false;
+            pad.stickVelX = pad.stickVelY = 0.0;
+            pad.dpadScrollActive = false;
         }
     } else {
-        padStickVelX = padStickVelY = 0.0;
-        padDpadScrollActive = false;
+        pad.stickVelX = pad.stickVelY = 0.0;
+        pad.dpadScrollActive = false;
     }
 }
 
@@ -775,8 +775,8 @@ LRESULT HandleDropFiles(ViewerApp& app, WPARAM wp) {
     HDROP hd = (HDROP)wp;
     wchar_t buf[MAX_PATH * 4]{};
     if (DragQueryFileW(hd, 0, buf, (UINT)(sizeof(buf) / sizeof(wchar_t))) > 0) {
-        app.enteredFromFavorites = false;
-        app.favoriteReturnRootNorm.clear();
+        app.thumb.enteredFromFavorites = false;
+        app.thumb.favoriteReturnRootNorm.clear();
         if (IsDirectoryW(buf)) app.EnterFolderThumbs(buf, L"");
         else if (app.OpenPath(buf)) app.SchedulePrefetch();
     }
@@ -792,8 +792,8 @@ LRESULT HandleCopyData(ViewerApp& app, HWND hwnd, LPARAM lp) {
         while (!payload.empty() && payload.back() == L'\0') payload.pop_back();
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
-        app.enteredFromFavorites = false;
-        app.favoriteReturnRootNorm.clear();
+        app.thumb.enteredFromFavorites = false;
+        app.thumb.favoriteReturnRootNorm.clear();
         if (payload.size() >= 2 && payload[1] == L'|') {
             wchar_t mode = payload[0];
             std::wstring path = payload.substr(2);
@@ -816,12 +816,12 @@ LRESULT HandleCopyData(ViewerApp& app, HWND hwnd, LPARAM lp) {
 
 LRESULT HandleKillFocus(ViewerApp& app) {
     app.holdTracker.ResetAll();
-    app.leftDragging = false;
-    app.scrubDragging = false;
-    app.thumbScrollBarDrag = false;
-    app.thumbScrollBarHover = false;
-    app.imgScrollBarDrag = false;
-    app.imgScrollBarHover = false;
+    app.ui.leftDragging = false;
+    app.overlay.scrubDragging = false;
+    app.thumb.scrollBarDrag = false;
+    app.thumb.scrollBarHover = false;
+    app.overlay.imgScrollBarDrag = false;
+    app.overlay.imgScrollBarHover = false;
     app.SetCursorHidden(false);
     return 0;
 }
@@ -829,12 +829,12 @@ LRESULT HandleKillFocus(ViewerApp& app) {
 LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
     if (LOWORD(wp) == WA_INACTIVE) {
         app.holdTracker.ResetAll();
-        app.leftDragging = false;
-        app.scrubDragging = false;
-        app.thumbScrollBarDrag = false;
-        app.thumbScrollBarHover = false;
-        app.imgScrollBarDrag = false;
-        app.imgScrollBarHover = false;
+        app.ui.leftDragging = false;
+        app.overlay.scrubDragging = false;
+        app.thumb.scrollBarDrag = false;
+        app.thumb.scrollBarHover = false;
+        app.overlay.imgScrollBarDrag = false;
+        app.overlay.imgScrollBarHover = false;
         app.SetCursorHidden(false);
     } else {
         app.ResetCursorIdleTimer();
@@ -844,7 +844,7 @@ LRESULT HandleWindowActivate(ViewerApp& app, WPARAM wp) {
 
 LRESULT HandleSetCursor(ViewerApp& app, HWND hwnd, WPARAM wp, LPARAM lp) {
     if (LOWORD(lp) == HTCLIENT) {
-        if (app.fullscreen && app.cursorHidden && !app.inMenuLoop && GetForegroundWindow() == hwnd) {
+        if (app.ui.fullscreen && app.ui.cursorHidden && !app.ui.inMenuLoop && GetForegroundWindow() == hwnd) {
             SetCursor(nullptr);
         } else {
             SetCursor(LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
@@ -858,7 +858,7 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
         int mx = GET_X_LPARAM(lp);
         int my = GET_Y_LPARAM(lp);
-        if (app.searchBarOpen && (float)my < mm::kThumbSearchBarHeightPx) {
+        if (app.search.barOpen && (float)my < mm::kThumbSearchBarHeightPx) {
             auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW());
             if ((float)mx >= sr.clearX && (float)mx <= sr.clearX + sr.clearW &&
                 (float)my >= sr.clearY && (float)my <= sr.clearY + sr.clearH) {
@@ -866,55 +866,55 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
             } else if ((float)mx >= sr.subX && (float)mx <= sr.subX + sr.subW &&
                        (float)my >= sr.subY && (float)my <= sr.subY + sr.subH) {
                 app.ToggleSearchSubfolders();
-            } else if (app.searchEditHwnd) {
-                SetFocus(app.searchEditHwnd);
+            } else if (app.search.editHwnd) {
+                SetFocus(app.search.editHwnd);
             }
             return 0;
         }
-        float sbTop = app.searchBarOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
+        float sbTop = app.search.barOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
         auto sb = mm::ComputeThumbScrollbarRects(
-            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY, sbTop);
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumb.layout.totalH, app.thumb.scrollY, sbTop);
         if (sb.visible && (float)mx >= sb.barX) {
-            app.thumbScroller.Cancel();
-            double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
-            double rowStep = std::max(60.0, (double)(app.thumbLayout.cellH + 10.0f));
+            app.thumb.scroller.Cancel();
+            double maxY = std::max(0.0, (double)app.thumb.layout.totalH - (double)app.renderer.ViewportH());
+            double rowStep = std::max(60.0, (double)(app.thumb.layout.cellH + 10.0f));
             if ((float)my < sb.trackY) {
-                app.thumbScrollY = std::clamp(app.thumbScrollY - rowStep, 0.0, maxY);
+                app.thumb.scrollY = std::clamp(app.thumb.scrollY - rowStep, 0.0, maxY);
             } else if ((float)my > sb.trackY + sb.trackH) {
-                app.thumbScrollY = std::clamp(app.thumbScrollY + rowStep, 0.0, maxY);
+                app.thumb.scrollY = std::clamp(app.thumb.scrollY + rowStep, 0.0, maxY);
             } else {
                 if ((float)my >= sb.thumbY && (float)my <= sb.thumbY + sb.thumbH) {
-                    app.thumbScrollDragGrabOffsetY = (double)my - (double)sb.thumbY;
+                    app.thumb.scrollDragGrabOffsetY = (double)my - (double)sb.thumbY;
                 } else {
-                    app.thumbScrollDragGrabOffsetY = (double)sb.thumbH * 0.5;
+                    app.thumb.scrollDragGrabOffsetY = (double)sb.thumbH * 0.5;
                     double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
-                    double frac = std::clamp(((double)my - app.thumbScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
-                    app.thumbScrollY = frac * maxY;
+                    double frac = std::clamp(((double)my - app.thumb.scrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+                    app.thumb.scrollY = frac * maxY;
                 }
-                app.thumbScrollBarDrag = true;
-                app.thumbScrollBarHover = true;
+                app.thumb.scrollBarDrag = true;
+                app.thumb.scrollBarHover = true;
                 SetCapture(hwnd);
             }
             int vs = 0, ve = 0;
             app.GetVisibleThumbRange(vs, ve);
-            int focusIdx = (app.thumbSelected >= 0) ? app.thumbSelected : app.thumbLastVisited;
-            if (vs != app.lastThumbVisStart || ve != app.lastThumbVisEnd || focusIdx != app.lastThumbFocusIdx) {
-                app.thumbPool.Reprioritize(app.thumbViewGen, vs, ve);
+            int focusIdx = (app.thumb.selected >= 0) ? app.thumb.selected : app.thumb.lastVisited;
+            if (vs != app.thumb.lastVisStart || ve != app.thumb.lastVisEnd || focusIdx != app.thumb.lastFocusIdx) {
+                app.thumbPool.Reprioritize(app.thumb.viewGen, vs, ve);
                 app.ScheduleThumbArchivePreloads();
             }
             app.dirty = true;
             return 0;
         }
-        int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)mx, (float)my, app.thumbScrollY);
+        int hit = mm::HitTestThumbGrid(app.thumb.layout, (float)mx, (float)my, app.thumb.scrollY);
         if (hit >= 0) {
             app.SelectThumbIndex(hit, false);
-            app.lastThumbOpenTimeSec = mm::GetMonotonicTimeSec();
+            app.thumb.lastOpenTimeSec = mm::GetMonotonicTimeSec();
             app.OpenSelectedThumbItem();
         }
         return 0;
     }
     if (app.viewMode == AppViewMode::ImageView && app.cfg.imageSidebarMode != 0 && !app.doc.pages.empty() &&
-        !(app.cfg.scrubBarEdge == 3 && app.scrubVisible)) {
+        !(app.cfg.scrubBarEdge == 3 && app.overlay.scrubVisible)) {
         int mx = GET_X_LPARAM(lp);
         int my = GET_Y_LPARAM(lp);
         double maxX = 0.0, maxY = 0.0;
@@ -931,16 +931,16 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
                 app.scrollY = std::clamp(app.scrollY + vStep, 0.0, maxY);
             } else {
                 if ((float)my >= sb.thumbY && (float)my <= sb.thumbY + sb.thumbH) {
-                    app.imgScrollDragGrabOffsetY = (double)my - (double)sb.thumbY;
+                    app.overlay.imgScrollDragGrabOffsetY = (double)my - (double)sb.thumbY;
                 } else {
-                    app.imgScrollDragGrabOffsetY = (double)sb.thumbH * 0.5;
+                    app.overlay.imgScrollDragGrabOffsetY = (double)sb.thumbH * 0.5;
                     double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
-                    double frac = std::clamp(((double)my - app.imgScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+                    double frac = std::clamp(((double)my - app.overlay.imgScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
                     app.scrollY = frac * maxY;
                 }
-                app.imgScrollBarDrag = true;
-                app.imgScrollBarReveal = true;
-                app.imgScrollBarHover = true;
+                app.overlay.imgScrollBarDrag = true;
+                app.overlay.imgScrollBarReveal = true;
+                app.overlay.imgScrollBarHover = true;
                 SetCapture(hwnd);
             }
             app.ClampScroll();
@@ -949,48 +949,48 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
             return 0;
         }
     }
-    if (app.viewMode == AppViewMode::ImageView && app.scrubVisible) {
+    if (app.viewMode == AppViewMode::ImageView && app.overlay.scrubVisible) {
         double frac = 0.0;
         int pg = 0;
         if (app.HitTestScrubBar(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), frac, pg, false)) {
-            app.scrubDragging = true;
-            app.scrubHovering = true;
+            app.overlay.scrubDragging = true;
+            app.overlay.scrubHovering = true;
             app.ApplyScrubAtCursor(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             SetCapture(hwnd);
             return 0;
         }
     }
-    app.leftDragging = true;
-    app.leftMoved = false;
-    app.leftDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-    app.leftDragLast = app.leftDownPt;
+    app.ui.leftDragging = true;
+    app.ui.leftMoved = false;
+    app.ui.leftDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    app.ui.leftDragLast = app.ui.leftDownPt;
     SetCapture(hwnd);
     return 0;
 }
 
 LRESULT HandleLButtonUp(ViewerApp& app) {
-    if (app.imgScrollBarDrag) {
-        app.imgScrollBarDrag = false;
+    if (app.overlay.imgScrollBarDrag) {
+        app.overlay.imgScrollBarDrag = false;
         ReleaseCapture();
         app.dirty = true;
         return 0;
     }
-    if (app.thumbScrollBarDrag) {
-        app.thumbScrollBarDrag = false;
+    if (app.thumb.scrollBarDrag) {
+        app.thumb.scrollBarDrag = false;
         ReleaseCapture();
         app.dirty = true;
         return 0;
     }
-    if (app.scrubDragging) {
-        app.scrubDragging = false;
+    if (app.overlay.scrubDragging) {
+        app.overlay.scrubDragging = false;
         ReleaseCapture();
         app.dirty = true;
         return 0;
     }
-    if (app.leftDragging) {
-        bool wasMoved = app.leftMoved;
-        app.leftDragging = false;
-        app.leftMoved = false;
+    if (app.ui.leftDragging) {
+        bool wasMoved = app.ui.leftMoved;
+        app.ui.leftDragging = false;
+        app.ui.leftMoved = false;
         ReleaseCapture();
         if (!wasMoved && app.viewMode == AppViewMode::ImageView) {
             // Instant 0 ms left-click -> next page (thumbnail click returns early in WM_LBUTTONDOWN)
@@ -1006,89 +1006,89 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
     POINT screenPt{};
     bool gotScreen = (GetCursorPos(&screenPt) != 0);
     if (gotScreen) {
-        if (!app.hasLastMouseScreenPt) {
-            app.lastMouseScreenPt = screenPt;
-            app.hasLastMouseScreenPt = true;
-            app.lastMouseMoveSec = mm::GetMonotonicTimeSec();
-        } else if (screenPt.x != app.lastMouseScreenPt.x || screenPt.y != app.lastMouseScreenPt.y) {
-            app.lastMouseScreenPt = screenPt;
-            app.lastMouseMoveSec = mm::GetMonotonicTimeSec();
-            if (app.cursorHidden) app.SetCursorHidden(false);
-        } else if (app.cursorHidden) {
+        if (!app.ui.hasLastMouseScreenPt) {
+            app.ui.lastMouseScreenPt = screenPt;
+            app.ui.hasLastMouseScreenPt = true;
+            app.ui.lastMouseMoveSec = mm::GetMonotonicTimeSec();
+        } else if (screenPt.x != app.ui.lastMouseScreenPt.x || screenPt.y != app.ui.lastMouseScreenPt.y) {
+            app.ui.lastMouseScreenPt = screenPt;
+            app.ui.lastMouseMoveSec = mm::GetMonotonicTimeSec();
+            if (app.ui.cursorHidden) app.SetCursorHidden(false);
+        } else if (app.ui.cursorHidden) {
             // Ignore phantom WM_MOUSEMOVE synthesized by focus/menu/redraw so thumbnails stay put.
             return 0;
         }
     }
-    if (!app.mouseLeaveTracked) {
+    if (!app.ui.mouseLeaveTracked) {
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&tme);
-        app.mouseLeaveTracked = true;
+        app.ui.mouseLeaveTracked = true;
     }
-    if (app.fullscreen && app.mainMenu && !app.inMenuLoop) {
-        if (my <= 6 && !app.fsMenuShown) {
-            SetMenu(hwnd, app.mainMenu);
-            app.fsMenuShown = true;
-        } else if (my > 52 && app.fsMenuShown) {
+    if (app.ui.fullscreen && app.ui.mainMenu && !app.ui.inMenuLoop) {
+        if (my <= 6 && !app.ui.fsMenuShown) {
+            SetMenu(hwnd, app.ui.mainMenu);
+            app.ui.fsMenuShown = true;
+        } else if (my > 52 && app.ui.fsMenuShown) {
             SetMenu(hwnd, nullptr);
-            app.fsMenuShown = false;
+            app.ui.fsMenuShown = false;
         }
     }
     if (app.viewMode != AppViewMode::ImageView) {
-        app.scrubVisible = false;
-        app.scrubHovering = false;
-        if (app.searchBarOpen) {
+        app.overlay.scrubVisible = false;
+        app.overlay.scrubHovering = false;
+        if (app.search.barOpen) {
             auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW());
             bool inBar = (float)my < sr.barH;
             bool hc = inBar && (float)mx >= sr.clearX && (float)mx <= sr.clearX + sr.clearW &&
                       (float)my >= sr.clearY && (float)my <= sr.clearY + sr.clearH;
             bool hs = inBar && (float)mx >= sr.subX && (float)mx <= sr.subX + sr.subW &&
                       (float)my >= sr.subY && (float)my <= sr.subY + sr.subH;
-            if (hc != app.searchClearHover || hs != app.searchSubHover) {
-                app.searchClearHover = hc;
-                app.searchSubHover = hs;
+            if (hc != app.search.clearHover || hs != app.search.subHover) {
+                app.search.clearHover = hc;
+                app.search.subHover = hs;
                 app.dirty = true;
             }
             if (inBar) {
-                if (app.thumbScrollBarHover) { app.thumbScrollBarHover = false; app.dirty = true; }
+                if (app.thumb.scrollBarHover) { app.thumb.scrollBarHover = false; app.dirty = true; }
                 return 0;
             }
         }
-        float sbTop = app.searchBarOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
+        float sbTop = app.search.barOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
         auto sb = mm::ComputeThumbScrollbarRects(
-            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY, sbTop);
-        if (app.thumbScrollBarDrag && sb.visible) {
-            app.thumbScroller.Cancel();
-            double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumb.layout.totalH, app.thumb.scrollY, sbTop);
+        if (app.thumb.scrollBarDrag && sb.visible) {
+            app.thumb.scroller.Cancel();
+            double maxY = std::max(0.0, (double)app.thumb.layout.totalH - (double)app.renderer.ViewportH());
             double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
-            double frac = std::clamp(((double)my - app.thumbScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
-            app.thumbScrollY = frac * maxY;
+            double frac = std::clamp(((double)my - app.thumb.scrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+            app.thumb.scrollY = frac * maxY;
             int vs = 0, ve = 0;
             app.GetVisibleThumbRange(vs, ve);
-            int focusIdx = (app.thumbSelected >= 0) ? app.thumbSelected : app.thumbLastVisited;
-            if (vs != app.lastThumbVisStart || ve != app.lastThumbVisEnd || focusIdx != app.lastThumbFocusIdx) {
-                app.thumbPool.Reprioritize(app.thumbViewGen, vs, ve);
+            int focusIdx = (app.thumb.selected >= 0) ? app.thumb.selected : app.thumb.lastVisited;
+            if (vs != app.thumb.lastVisStart || ve != app.thumb.lastVisEnd || focusIdx != app.thumb.lastFocusIdx) {
+                app.thumbPool.Reprioritize(app.thumb.viewGen, vs, ve);
                 app.ScheduleThumbArchivePreloads();
             }
             app.dirty = true;
             return 0;
         }
         bool overSb = sb.visible && (float)mx >= sb.barX;
-        if (overSb != app.thumbScrollBarHover) {
-            app.thumbScrollBarHover = overSb;
+        if (overSb != app.thumb.scrollBarHover) {
+            app.thumb.scrollBarHover = overSb;
             app.dirty = true;
         }
         if (overSb) {
-            if (app.thumbSelected != -1) {
-                app.thumbSelected = -1;
+            if (app.thumb.selected != -1) {
+                app.thumb.selected = -1;
                 app.SyncThumbSelectionFlags();
                 app.UpdateWindowTitle();
                 app.dirty = true;
             }
             return 0;
         }
-        int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)mx, (float)my, app.thumbScrollY);
-        if (hit != app.thumbSelected) {
-            app.thumbSelected = hit;
+        int hit = mm::HitTestThumbGrid(app.thumb.layout, (float)mx, (float)my, app.thumb.scrollY);
+        if (hit != app.thumb.selected) {
+            app.thumb.selected = hit;
             app.SyncThumbSelectionFlags();
             if (hit >= 0) app.ScheduleThumbArchivePreloads();
             app.UpdateWindowTitle();
@@ -1096,17 +1096,17 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         }
         return 0;
     }
-    if (app.imgScrollBarDrag) {
+    if (app.overlay.imgScrollBarDrag) {
         double maxX = 0.0, maxY = 0.0;
         app.GetScrollBounds(maxX, maxY);
         float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
         auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
         if (sb.visible) {
             app.scroller.Cancel();
-            app.padScroller.Cancel();
+            app.pad.scroller.Cancel();
             app.webtoonPageLockedToStep = false;
             double usable = std::max(1.0, (double)(sb.trackH - sb.thumbH));
-            double frac = std::clamp(((double)my - app.imgScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
+            double frac = std::clamp(((double)my - app.overlay.imgScrollDragGrabOffsetY - (double)sb.trackY) / usable, 0.0, 1.0);
             app.scrollY = frac * maxY;
             app.ClampScroll();
             if (app.webtoonMode) app.SchedulePrefetch();
@@ -1114,7 +1114,7 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         }
         return 0;
     }
-    if (app.scrubDragging) {
+    if (app.overlay.scrubDragging) {
         app.ApplyScrubAtCursor(mx, my);
         return 0;
     }
@@ -1123,69 +1123,69 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         app.GetScrollBounds(maxX, maxY);
         float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
         auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
-        bool wantReveal = sb.visible && !(app.cfg.scrubBarEdge == 3 && app.scrubVisible) &&
+        bool wantReveal = sb.visible && !(app.cfg.scrubBarEdge == 3 && app.overlay.scrubVisible) &&
                           ((app.cfg.imageSidebarMode == 2) ||
                            (app.cfg.imageSidebarMode == 1 && mx >= app.renderer.ViewportW() - 48));
         bool overSb = wantReveal && (float)mx >= sb.barX;
-        if (wantReveal != app.imgScrollBarReveal || overSb != app.imgScrollBarHover) {
-            app.imgScrollBarReveal = wantReveal;
-            app.imgScrollBarHover = overSb;
+        if (wantReveal != app.overlay.imgScrollBarReveal || overSb != app.overlay.imgScrollBarHover) {
+            app.overlay.imgScrollBarReveal = wantReveal;
+            app.overlay.imgScrollBarHover = overSb;
             app.dirty = true;
         }
-    } else if (app.imgScrollBarReveal || app.imgScrollBarHover) {
-        app.imgScrollBarReveal = false;
-        app.imgScrollBarHover = false;
+    } else if (app.overlay.imgScrollBarReveal || app.overlay.imgScrollBarHover) {
+        app.overlay.imgScrollBarReveal = false;
+        app.overlay.imgScrollBarHover = false;
         app.dirty = true;
     }
     {
         bool shouldShow = app.IsInScrubRevealZone(mx, my);
         double frac = 0.0;
         int pg = -1;
-        bool overBar = (shouldShow || app.scrubVisible) && app.HitTestScrubBar(mx, my, frac, pg, false);
+        bool overBar = (shouldShow || app.overlay.scrubVisible) && app.HitTestScrubBar(mx, my, frac, pg, false);
         if (overBar) shouldShow = true;
-        if (shouldShow != app.scrubVisible || overBar != app.scrubHovering ||
-            (overBar && (pg != app.scrubHoverPage || std::fabs(frac - app.scrubHoverPct) > 0.002))) {
-            app.scrubVisible = shouldShow;
-            app.scrubHovering = overBar;
+        if (shouldShow != app.overlay.scrubVisible || overBar != app.overlay.scrubHovering ||
+            (overBar && (pg != app.overlay.scrubHoverPage || std::fabs(frac - app.overlay.scrubHoverPct) > 0.002))) {
+            app.overlay.scrubVisible = shouldShow;
+            app.overlay.scrubHovering = overBar;
             if (overBar) {
-                app.scrubHoverPage = pg;
-                app.scrubHoverPct = frac;
+                app.overlay.scrubHoverPage = pg;
+                app.overlay.scrubHoverPct = frac;
             }
             app.dirty = true;
         }
     }
-    if (app.leftDragging) {
-        if (!app.leftMoved && (std::abs(mx - app.leftDownPt.x) >= 6 || std::abs(my - app.leftDownPt.y) >= 6)) {
-            app.leftMoved = true;
+    if (app.ui.leftDragging) {
+        if (!app.ui.leftMoved && (std::abs(mx - app.ui.leftDownPt.x) >= 6 || std::abs(my - app.ui.leftDownPt.y) >= 6)) {
+            app.ui.leftMoved = true;
         }
-        if (app.leftMoved) {
+        if (app.ui.leftMoved) {
             app.webtoonPageLockedToStep = false;
             app.CancelAllScrolls();
-            app.scrollX -= (double)(mx - app.leftDragLast.x);
-            app.scrollY -= (double)(my - app.leftDragLast.y);
+            app.scrollX -= (double)(mx - app.ui.leftDragLast.x);
+            app.scrollY -= (double)(my - app.ui.leftDragLast.y);
             app.ClampScroll();
             if (app.webtoonMode) app.SchedulePrefetch();
             app.dirty = true;
         }
-        app.leftDragLast = { mx, my };
+        app.ui.leftDragLast = { mx, my };
     }
     return 0;
 }
 
 LRESULT HandleRButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
-    app.rightDown = true;
-    app.rightDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+    app.ui.rightDown = true;
+    app.ui.rightDownPt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
     SetCapture(hwnd);
     return 0;
 }
 
 LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp) {
-    if (app.rightDown) {
-        app.rightDown = false;
+    if (app.ui.rightDown) {
+        app.ui.rightDown = false;
         ReleaseCapture();
         POINT cur = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        int dx = cur.x - app.rightDownPt.x;
-        int dy = cur.y - app.rightDownPt.y;
+        int dx = cur.x - app.ui.rightDownPt.x;
+        int dy = cur.y - app.ui.rightDownPt.y;
         if (std::abs(dy) >= app.cfg.gestureThresholdPx && std::abs(dy) > std::abs(dx)) {
             if (dy < 0) {
                 mm::Log(mm::LogLevel::Info, "Gesture UP -> toggle fullscreen");
@@ -1205,9 +1205,9 @@ LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp) {
             app.StepPage(-1, true);
         } else {
             // Short right-click in Thumbnail View -> select hovered card and show context menu (Favorite / Open / etc.)
-            int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)cur.x, (float)cur.y, app.thumbScrollY);
-            if (hit >= 0 && hit != app.thumbSelected) {
-                app.thumbSelected = hit;
+            int hit = mm::HitTestThumbGrid(app.thumb.layout, (float)cur.x, (float)cur.y, app.thumb.scrollY);
+            if (hit >= 0 && hit != app.thumb.selected) {
+                app.thumb.selected = hit;
                 app.SyncThumbSelectionFlags();
                 app.UpdateWindowTitle();
                 app.dirty = true;
@@ -1231,17 +1231,17 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
     int wheelDelta = GET_WHEEL_DELTA_WPARAM(wp);
     double notches = (double)wheelDelta / 120.0;
     if (app.viewMode != AppViewMode::ImageView) {
-        double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
-        double curTY = app.thumbScrollY + app.thumbScroller.RemainingY();
+        double maxY = std::max(0.0, (double)app.thumb.layout.totalH - (double)app.renderer.ViewportH());
+        double curTY = app.thumb.scrollY + app.thumb.scroller.RemainingY();
         double vh = (double)std::max(1, app.renderer.ViewportH());
         double step = std::max(20.0, mm::ResolveScrollStepPx(
-            app.cfg.thScrollUnit, vh, (double)app.thumbLayout.totalH, (double)app.cfg.thumbScrollSpeedPct));
+            app.cfg.thScrollUnit, vh, (double)app.thumb.layout.totalH, (double)app.cfg.thumbScrollSpeedPct));
         double reqDY = -notches * step;
         double nextTY = std::clamp(curTY + reqDY, 0.0, maxY);
         double applyDY = (reqDY > 0.0) ? std::max(0.0, nextTY - curTY)
                        : (reqDY < 0.0) ? std::min(0.0, nextTY - curTY) : 0.0;
         if (std::fabs(applyDY) >= 1e-6) {
-            app.thumbScroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
+            app.thumb.scroller.AddDelta(0.0, applyDY, mm::GetMonotonicTimeSec(), false, false);
             app.dirty = true;
         }
         return 0;
@@ -1347,10 +1347,10 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     if (mm::MatchesKeybind(c.kbToggleFavorite, vk, ctrlDown, shiftDown, altDown)) { app.ToggleFavoriteCurrent(); return 0; }
     if (mm::MatchesKeybind(c.kbFullscreen, vk, ctrlDown, shiftDown, altDown) || wp == VK_F11) { app.ToggleFullscreen(); return 0; }
     if (wp == VK_ESCAPE) {
-        if (app.searchBarOpen) app.CloseSearchBar(true);
-        else if (app.fullscreen) app.ToggleFullscreen();
+        if (app.search.barOpen) app.CloseSearchBar(true);
+        else if (app.ui.fullscreen) app.ToggleFullscreen();
         else if (app.viewMode == AppViewMode::ArchiveThumbs) {
-            app.ReturnToImageView(app.thumbSelected >= 0 ? app.thumbSelected : std::max(0, app.thumbLastVisited));
+            app.ReturnToImageView(app.thumb.selected >= 0 ? app.thumb.selected : std::max(0, app.thumb.lastVisited));
         }
         return 0;
     }
@@ -1360,7 +1360,7 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
             app.OpenSearchBar();
             return 0;
         }
-        if (app.viewMode == AppViewMode::FolderThumbs && !app.thumbContainerView && shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)) {
+        if (app.viewMode == AppViewMode::FolderThumbs && !app.thumb.containerView && shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)) {
             int delta = (wp == VK_RIGHT) ? 1 : -1;
             app.HopSiblingFolderInThumbs(delta);
             return 0;
@@ -1373,9 +1373,9 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        int cols = std::max(1, app.thumbLayout.cols);
-        bool hasAnchor = (app.thumbSelected >= 0 || app.thumbLastVisited >= 0);
-        int base = (app.thumbSelected >= 0) ? app.thumbSelected : std::max(0, app.thumbLastVisited);
+        int cols = std::max(1, app.thumb.layout.cols);
+        bool hasAnchor = (app.thumb.selected >= 0 || app.thumb.lastVisited >= 0);
+        int base = (app.thumb.selected >= 0) ? app.thumb.selected : std::max(0, app.thumb.lastVisited);
         if (wp == VK_LEFT) app.SelectThumbIndex(hasAnchor ? base - 1 : 0);
         else if (wp == VK_RIGHT) app.SelectThumbIndex(hasAnchor ? base + 1 : 0);
         else if (wp == VK_UP) app.SelectThumbIndex(hasAnchor ? base - cols : 0);
@@ -1383,9 +1383,9 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
         else if (wp == VK_PRIOR) app.SelectThumbIndex(base - cols * 3);
         else if (wp == VK_NEXT) app.SelectThumbIndex(base + cols * 3);
         else if (wp == VK_HOME) app.SelectThumbIndex(0);
-        else if (wp == VK_END) app.SelectThumbIndex((int)app.thumbItems.size() - 1);
+        else if (wp == VK_END) app.SelectThumbIndex((int)app.thumb.items.size() - 1);
         else if (wp == VK_RETURN) {
-            if (app.thumbSelected < 0) app.thumbSelected = std::max(0, app.thumbLastVisited);
+            if (app.thumb.selected < 0) app.thumb.selected = std::max(0, app.thumb.lastVisited);
             app.OpenSelectedThumbItem();
         }
         return 0;
@@ -1497,10 +1497,10 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
 LRESULT HandleKeyUp(ViewerApp& app, WPARAM wp) {
     uint32_t vk = (uint32_t)wp;
     const auto& c = app.cfg;
-    if (vk == (c.kbScrollDown & mm::kKeyVkMask) || vk == VK_DOWN) { app.holdTracker.OnKeyUp(mm::HoldDir::Down); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
-    if (vk == (c.kbScrollUp & mm::kKeyVkMask)   || vk == VK_UP)   { app.holdTracker.OnKeyUp(mm::HoldDir::Up); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
-    if (vk == (c.kbPrevPage & mm::kKeyVkMask)   || vk == VK_LEFT) { app.holdTracker.OnKeyUp(mm::HoldDir::Left); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
-    if (vk == (c.kbNextPage & mm::kKeyVkMask)   || vk == VK_RIGHT){ app.holdTracker.OnKeyUp(mm::HoldDir::Right); app.scroller.NotifyKeyUp(); app.thumbScroller.NotifyKeyUp(); }
+    if (vk == (c.kbScrollDown & mm::kKeyVkMask) || vk == VK_DOWN) { app.holdTracker.OnKeyUp(mm::HoldDir::Down); app.scroller.NotifyKeyUp(); app.thumb.scroller.NotifyKeyUp(); }
+    if (vk == (c.kbScrollUp & mm::kKeyVkMask)   || vk == VK_UP)   { app.holdTracker.OnKeyUp(mm::HoldDir::Up); app.scroller.NotifyKeyUp(); app.thumb.scroller.NotifyKeyUp(); }
+    if (vk == (c.kbPrevPage & mm::kKeyVkMask)   || vk == VK_LEFT) { app.holdTracker.OnKeyUp(mm::HoldDir::Left); app.scroller.NotifyKeyUp(); app.thumb.scroller.NotifyKeyUp(); }
+    if (vk == (c.kbNextPage & mm::kKeyVkMask)   || vk == VK_RIGHT){ app.holdTracker.OnKeyUp(mm::HoldDir::Right); app.scroller.NotifyKeyUp(); app.thumb.scroller.NotifyKeyUp(); }
     return 0;
 }
 

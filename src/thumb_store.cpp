@@ -35,10 +35,10 @@ void EnsureDirectoryTree(const std::wstring& dirPath) {
         wchar_t c = dirPath[i];
         cur.push_back(c);
         if ((c == L'\\' || c == L'/') && cur.size() > 3) {
-            CreateDirectoryW(cur.c_str(), nullptr);
+            CreateDirectoryW(ToWin32LongPath(cur).c_str(), nullptr);
         }
     }
-    CreateDirectoryW(dirPath.c_str(), nullptr);
+    CreateDirectoryW(ToWin32LongPath(dirPath).c_str(), nullptr);
 }
 
 std::wstring GetParentDir(const std::wstring& p) {

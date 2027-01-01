@@ -170,6 +170,189 @@ struct EarlyPreloadState {
 // 3. Viewer Application Context
 class ViewerApp {
 public:
+    // Subsystem state groups (keep core engines declared BEFORE these for safe reverse-order teardown!)
+    struct GamepadState {
+        mm::GamepadInput input;
+        mm::SmoothScroller scroller;
+        double stickVelX = 0.0;
+        double stickVelY = 0.0;
+        bool stickMoving = false;
+        bool dpadScrollActive = false;
+    };
+
+    struct ThumbState {
+        std::wstring folderPath;
+        bool containerView = false; // True when FolderThumbs displays contents of an outer archive (e.g. test.zip)
+        bool favoritesView = false; // True when FolderThumbs displays the cross-drive Favorites collection
+        bool enteredFromFavorites = false;
+        std::wstring favoriteReturnRootNorm;
+        std::vector<mm::ThumbItem> items;
+        std::vector<mm::ThumbCellInput> cells;
+        mm::ThumbGridLayout layout;
+        uint64_t viewGen = 0;
+        int selected = -1;
+        int lastVisited = -1;
+        double scrollY = 0.0;
+        bool scrollBarHover = false;
+        bool scrollBarDrag = false;
+        double scrollDragGrabOffsetY = 0.0;
+        std::unordered_map<std::wstring, double> savedScrollY;
+        double lastOpenTimeSec = 0.0;
+        mm::SmoothScroller scroller;
+        std::mutex resMtx;
+        std::deque<ThumbResultMsg> completed;
+        std::unordered_set<std::wstring> preloadedT1;
+        std::unordered_set<std::wstring> preloadedT2;
+        int lastVisStart = -1;
+        int lastVisEnd = -1;
+        int lastFocusIdx = -1;
+        int hits = 0;
+        int misses = 0;
+        double enterTimeSec = 0.0;
+    };
+
+    // Ctrl+F thumbnail search snapshot & recursive background crawl cache (freezes preload trims while active!)
+    struct SearchState {
+        bool barOpen = false;
+        bool subfolders = true;
+        bool clearHover = false;
+        bool subHover = false;
+        HWND editHwnd = nullptr;
+        HFONT editFont = nullptr;
+        HBRUSH editBrush = nullptr;
+        WNDPROC origEditProc = nullptr;
+        std::wstring query;
+        std::vector<mm::ThumbItem> allItems;
+        std::vector<mm::ThumbCellInput> allCells;
+        mm::DirSearchTable allDirTable;
+        std::vector<mm::CompactSearchEntry> allEntries;
+        std::vector<int> filteredMapToAll;   // For displayed index i -> index in allItems (or <= -2 if from crawl)
+        std::wstring crawlRootFolder;
+        std::atomic<uint64_t> crawlGen{0};
+        bool crawlStarted = false;
+        bool crawlComplete = false;
+        std::thread crawlThread;
+        std::mutex crawlMtx;
+        std::vector<mm::ThumbItem> crawlPendingBatch;
+        std::vector<std::wstring> crawlPendingDeletePaths;
+        std::vector<mm::ThumbItem> crawledSubItems;
+        mm::DirSearchTable crawledDirTable;
+        std::vector<mm::CompactSearchEntry> crawledSubEntries;
+        std::unordered_map<int, std::shared_ptr<mm::DecodedFrame>> crawledSubFrameCache;
+        std::deque<int> crawledSubFrameLru;
+        struct FavIndexSnapshot {
+            uint64_t gen = 0;
+            std::vector<mm::ThumbItem> items;
+            mm::DirSearchTable dirTable;
+            std::vector<mm::CompactSearchEntry> entries;
+            std::vector<mm::ImeReadingReq> imeReqs;
+        };
+        std::mutex favSnapMtx;
+        std::condition_variable favSnapCv;
+        std::unique_ptr<FavIndexSnapshot> pendingFavSnapshot;
+        std::atomic<bool> favIndexReady{false};
+        std::atomic<bool> imeCacheSeeded{false};
+        bool refilterPending = false;
+        double nextRefilterSec = 0.0;
+        int lastThumbVisStart = -1;
+        int lastThumbVisEnd = -1;
+        mm::JpImeReadingWorker imeWorker;
+        std::atomic<uint64_t> imeGen{0};
+        std::mutex imeResMtx;
+        std::vector<std::pair<uint64_t, std::vector<mm::ImeReadingResult>>> imeCompletedBatches;
+    };
+
+    struct AnimState {
+        static constexpr int kMaxTracks = 8;
+        struct Track {
+            uint64_t pageKey = 0;
+            int pageIndex = -1;
+            int frameIdx = 0;
+            double nextFrameSec = 0.0;
+            std::unique_ptr<mm::WebpAnimStream> stream;
+            std::unique_ptr<mm::WebmAnimStream> webmStream;
+            mm::DecodedFrame streamFrame;
+            int streamSerial = 0;
+            bool streamFailed = false;
+        };
+        Track tracks[kMaxTracks];
+        int modalDepth = 0;
+        bool inModalRender = false;
+    };
+
+    // Hold-previous-frame swap state (prevents grey flash on cold archive/page hops)
+    struct HeldFrameState {
+        bool valid = false;
+        mm::PageInput page;
+        int dstW = 0;
+        int dstH = 0;
+        double scrollX = 0.0;
+        double scrollY = 0.0;
+        bool webtoonMode = false;
+        std::vector<mm::PageInput> webtoonPages;
+        std::vector<mm::WebtoonLayoutItem> webtoonLayout;
+        int webtoonTargetW = 0;
+    };
+
+    struct WindowInputState {
+        bool fullscreen = false;
+        WINDOWPLACEMENT savedPlacement{};
+        DWORD savedStyle = 0;
+        HMENU mainMenu = nullptr;
+        bool fsMenuShown = false;
+        bool inMenuLoop = false;
+        bool leftDragging = false;
+        bool leftMoved = false;
+        POINT leftDownPt{};
+        POINT leftDragLast{};
+        bool rightDown = false;
+        POINT rightDownPt{};
+        bool mouseLeaveTracked = false;
+        bool cursorHidden = false;
+        POINT lastMouseScreenPt{};
+        bool hasLastMouseScreenPt = false;
+        double lastMouseMoveSec = 0.0;
+    };
+
+    // Hybrid MangaDex/MangaMeeya scrub bar, scrollbar reveal & OSD flash banners
+    struct OverlayState {
+        bool scrubVisible = false;
+        bool scrubHovering = false;
+        bool scrubDragging = false;
+        int scrubHoverPage = -1;
+        double scrubHoverPct = 0.0;
+        bool imgScrollBarReveal = false;
+        bool imgScrollBarHover = false;
+        bool imgScrollBarDrag = false;
+        double imgScrollDragGrabOffsetY = 0.0;
+        std::wstring osdFlashText;
+        double osdFlashUntilSec = 0.0;
+        double archiveOsdUntilSec = 0.0;
+        bool osdWasVisible = false;
+    };
+
+    // Smoke test & startup profiling state
+    struct DiagState {
+        bool smokeTest = false;
+        double smokeStartSec = 0.0;
+        int smokeFramesPresented = 0;
+        bool smokeThumbsMode = false;
+        bool smokeThumbsLogged = false;
+        bool smokeHopMode = false;
+        int smokeHopCount = 0;
+        int smokeHopLimit = 20;
+        int smokeHopInstantHits = 0;
+        int smokeHopHeldFrames = 0;
+        int smokeHopGreyFrames = 0;
+        int smokeHopStartupFrames = 0;
+        double smokeHopNextSec = 0.0;
+        bool profileStartup = false;
+        double profStartSec = 0.0;
+        bool profFirstPresentLogged = false;
+        bool profFirstImageLogged = false;
+    };
+
+    // Core engines, window identity, active document & viewport state
     HWND hwnd = nullptr;
     std::wstring exeDir;
     std::wstring configPath;
@@ -182,103 +365,9 @@ public:
     mm::ThumbStore thumbStore;
     mm::ThumbLoaderPool thumbPool;
     mm::RotationStore rotationStore;
-    mm::GamepadInput gamepad;
-    mm::SmoothScroller padScroller;
-    double padStickVelX = 0.0;
-    double padStickVelY = 0.0;
-    bool padStickMoving = false;
-    bool padDpadScrollActive = false;
 
     AppViewMode viewMode = AppViewMode::ImageView;
     std::wstring activeCacheFolder;
-    std::wstring thumbFolderPath;
-    bool thumbContainerView = false; // True when FolderThumbs displays contents of an outer archive (e.g. test.zip)
-    bool thumbFavoritesView = false; // True when FolderThumbs displays the cross-drive Favorites collection
-    bool enteredFromFavorites = false;
-    std::wstring favoriteReturnRootNorm;
-    std::vector<mm::ThumbItem> thumbItems;
-    std::vector<mm::ThumbCellInput> thumbCells;
-    // Ctrl+F thumbnail search snapshot & recursive background crawl cache (freezes preload trims while active!)
-    bool searchBarOpen = false;
-    bool searchSubfolders = true;
-    bool searchClearHover = false;
-    bool searchSubHover = false;
-    HWND searchEditHwnd = nullptr;
-    HFONT searchEditFont = nullptr;
-    HBRUSH searchEditBrush = nullptr;
-    WNDPROC origSearchEditProc = nullptr;
-    std::wstring searchQuery;
-    std::vector<mm::ThumbItem> allThumbItems;
-    std::vector<mm::ThumbCellInput> allThumbCells;
-    mm::DirSearchTable allDirTable;
-    std::vector<mm::CompactSearchEntry> allSearchEntries;
-    std::vector<int> filteredMapToAll;   // For displayed index i -> index in allThumbItems (or <= -2 if from crawl)
-    std::wstring crawlRootFolder;
-    std::atomic<uint64_t> crawlGen{0};
-    bool crawlStarted = false;
-    bool crawlComplete = false;
-    std::thread crawlThread;
-    std::mutex crawlMtx;
-    std::vector<mm::ThumbItem> crawlPendingBatch;
-    std::vector<std::wstring> crawlPendingDeletePaths;
-    std::vector<mm::ThumbItem> crawledSubItems;
-    mm::DirSearchTable crawledDirTable;
-    std::vector<mm::CompactSearchEntry> crawledSubEntries;
-    std::unordered_map<int, std::shared_ptr<mm::DecodedFrame>> crawledSubFrameCache;
-    std::deque<int> crawledSubFrameLru;
-    struct FavIndexSnapshot {
-        uint64_t gen = 0;
-        std::vector<mm::ThumbItem> items;
-        mm::DirSearchTable dirTable;
-        std::vector<mm::CompactSearchEntry> entries;
-        std::vector<mm::ImeReadingReq> imeReqs;
-    };
-    std::mutex favSnapMtx;
-    std::condition_variable favSnapCv;
-    std::unique_ptr<FavIndexSnapshot> pendingFavSnapshot;
-    std::atomic<bool> favIndexReady{false};
-    std::atomic<bool> imeCacheSeeded{false};
-    uint64_t searchThumbKeyBase = 0;
-    bool searchRefilterPending = false;
-    double searchNextRefilterSec = 0.0;
-    int lastSearchThumbVisStart = -1;
-    int lastSearchThumbVisEnd = -1;
-    mm::JpImeReadingWorker imeWorker;
-    std::atomic<uint64_t> imeGen{0};
-    std::mutex imeResMtx;
-    std::vector<std::pair<uint64_t, std::vector<mm::ImeReadingResult>>> imeCompletedBatches;
-    mm::ThumbGridLayout thumbLayout;
-    uint64_t thumbViewGen = 0;
-    int thumbSelected = -1;
-    int thumbLastVisited = -1;
-    double thumbScrollY = 0.0;
-    bool thumbScrollBarHover = false;
-    bool thumbScrollBarDrag = false;
-    double thumbScrollDragGrabOffsetY = 0.0;
-    std::unordered_map<std::wstring, double> savedThumbScrollY;
-    double lastThumbOpenTimeSec = 0.0;
-    mm::SmoothScroller thumbScroller;
-    std::mutex thumbResMtx;
-    std::deque<ThumbResultMsg> thumbCompleted;
-    std::unordered_set<std::wstring> thumbPreloadedT1;
-    std::unordered_set<std::wstring> thumbPreloadedT2;
-    int lastThumbVisStart = -1;
-    int lastThumbVisEnd = -1;
-    int lastThumbFocusIdx = -1;
-    int thumbHits = 0;
-    int thumbMisses = 0;
-    double thumbEnterTimeSec = 0.0;
-    bool smokeThumbsMode = false;
-    bool smokeThumbsLogged = false;
-    bool smokeHopMode = false;
-    int smokeHopCount = 0;
-    int smokeHopLimit = 20;
-    int smokeHopInstantHits = 0;
-    int smokeHopHeldFrames = 0;
-    int smokeHopGreyFrames = 0;
-    int smokeHopStartupFrames = 0;
-    double smokeHopNextSec = 0.0;
-
     ViewerDoc doc;
     int currentPage = 0;
     bool webtoonMode = false;
@@ -287,21 +376,6 @@ public:
     bool webtoonPageLockedToStep = false; // Prevents FrameTick midY sync from snapping past short (<vh/2) pages after StepPage
     std::shared_ptr<EarlyPreloadState> pendingPreloadSiblings;
     uint64_t pendingPreloadDocGen = 0;
-    static constexpr int kMaxAnimTracks = 8;
-    struct AnimTrack {
-        uint64_t pageKey = 0;
-        int pageIndex = -1;
-        int frameIdx = 0;
-        double nextFrameSec = 0.0;
-        std::unique_ptr<mm::WebpAnimStream> stream;
-        std::unique_ptr<mm::WebmAnimStream> webmStream;
-        mm::DecodedFrame streamFrame;
-        int streamSerial = 0;
-        bool streamFailed = false;
-    };
-    AnimTrack animTracks[kMaxAnimTracks];
-    int modalAnimDepth = 0;
-    bool inModalRender = false;
     double userZoom = 1.0;
     double scrollX = 0.0;
     double scrollY = 0.0;
@@ -310,64 +384,7 @@ public:
     bool interactiveZoom = false;
     double zoomSettleDeadlineSec = 0.0;
     double lastLoopTimeSec = 0.0;
-
-    // Hold-previous-frame swap state (prevents grey flash on cold archive/page hops)
-    bool heldFrameValid = false;
-    mm::PageInput heldPage;
-    int heldDstW = 0;
-    int heldDstH = 0;
-    double heldScrollX = 0.0;
-    double heldScrollY = 0.0;
-    bool heldWebtoonMode = false;
-    std::vector<mm::PageInput> heldWebtoonPages;
-    std::vector<mm::WebtoonLayoutItem> heldWebtoonLayout;
-    int heldWebtoonTargetW = 0;
-
-    bool fullscreen = false;
-    WINDOWPLACEMENT savedPlacement{};
-    DWORD savedStyle = 0;
-    HMENU mainMenu = nullptr;
-    bool fsMenuShown = false;
-    bool inMenuLoop = false;
-
-    // Input state
-    bool leftDragging = false;
-    bool leftMoved = false;
-    POINT leftDownPt{};
-    POINT leftDragLast{};
-    bool rightDown = false;
-    POINT rightDownPt{};
-
-    // Hybrid MangaDex/MangaMeeya scrub bar state
-    bool scrubVisible = false;
-    bool scrubHovering = false;
-    bool scrubDragging = false;
-    int scrubHoverPage = -1;
-    double scrubHoverPct = 0.0;
-    bool imgScrollBarReveal = false;
-    bool imgScrollBarHover = false;
-    bool imgScrollBarDrag = false;
-    double imgScrollDragGrabOffsetY = 0.0;
-    bool mouseLeaveTracked = false;
-    bool cursorHidden = false;
-    POINT lastMouseScreenPt{};
-    bool hasLastMouseScreenPt = false;
-    double lastMouseMoveSec = 0.0;
-
-    // OSD flash & 5-second archive-name banner
-    std::wstring osdFlashText;
-    double osdFlashUntilSec = 0.0;
-    double archiveOsdUntilSec = 0.0;
-    bool osdWasVisible = false;
-
-    // Smoke test & profiling state
-    bool smokeTest = false;
-    double smokeStartSec = 0.0;
-    int smokeFramesPresented = 0;
-    bool profileStartup = false;
-    double profStartSec = 0.0;
-    bool profFirstPresentLogged = false;
-    bool profFirstImageLogged = false;
+    bool dirty = true;
 
     std::mutex archiveInitMtx;
     std::mutex thumbStoreMtx;
@@ -379,7 +396,15 @@ public:
     std::deque<DecodedResultMsg> completed;
     std::deque<PageSizeMsg> completedSizes;
 
-    bool dirty = true;
+    // Grouped subsystem state (destroyed BEFORE core engines above!)
+    GamepadState pad;
+    ThumbState thumb;
+    SearchState search;
+    AnimState anim;
+    HeldFrameState held;
+    WindowInputState ui;
+    OverlayState overlay;
+    DiagState diag;
 
     // 3a. Lifecycle & Workers (src/main.cpp)
     mm::CachePoolConfig MakeCacheConfig() const;
@@ -390,13 +415,17 @@ public:
     void StartWorkers();
     void StopWorkers();
 
-    // 3b. Navigation, Archives, Rotation & Thumbnail Browser (src/app_navigation.cpp)
+    // 3b. Navigation, Archives, Rotation & File Actions (src/app_navigation.cpp)
     bool OpenPath(const std::wstring& rawPath, bool startAtLastPage = false, bool allowNestedFallback = true, bool enterNestedOnReverse = true);
     bool OpenFromPreload(const EarlyPreloadState& pre);
     bool OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs = false, bool enterNestedFromOuter = false);
     void RotateCurrentPage(int delta);
     void RotateCurrentPageCW();
     void StepPage(int delta, bool allowContinuous = true);
+    void CopyCurrentName(bool fullPath = false);
+    void DeleteCurrentTarget();
+
+    // 3c. Thumbnail Browser & Favorites (src/app_thumbs.cpp)
     void ScheduleThumbArchivePreloads();
     void RecomputeThumbLayout();
     void ClampThumbScroll();
@@ -410,37 +439,37 @@ public:
     void EnterContainerThumbs(const std::wstring& outerArchivePath, const std::wstring& selectChildPath);
     void EnterFavoritesThumbs(const std::wstring& selectPath = L"");
     void EnterArchiveThumbs();
-    bool IsFavoritePath(const std::wstring& path) const;
-    bool IsPathInsideFavorites(const std::wstring& path) const;
-    void ToggleFavoritePath(const std::wstring& path);
-    void ToggleFavoriteCurrent();
     void ReturnToImageView(int pageIdx);
     void OpenSelectedThumbItem();
     void HandleBackspace();
     bool HopSiblingFolderInThumbs(int delta);
     void HandleF5();
     void DrainCompletedThumbs();
+    bool IsFavoritePath(const std::wstring& path) const;
+    bool IsPathInsideFavorites(const std::wstring& path) const;
+    void ToggleFavoritePath(const std::wstring& path);
+    void ToggleFavoriteCurrent();
+
+    // 3d. Thumbnail Search, Crawl, Favorites SQLite Index & MS-IME (src/app_search.cpp)
     bool IsSearchActive() const;
+    void LayoutSearchEditControl();
     void OpenSearchBar();
     void CloseSearchBar(bool restoreFocus = true);
     void ClearSearchQuery();
     void ToggleSearchSubfolders();
-    void ApplySearchFilter(bool resetScroll = true);
-    void EnsureVisibleSearchThumbsLoaded();
-    void LayoutSearchEditControl();
-    void SeedImeCacheFromStore();
-    void StartRecursiveSearchCrawl();
-    void StartFavoritesIndexLoadAndReconcile();
     void CancelRecursiveSearchCrawl();
+    void StartFavoritesIndexLoadAndReconcile();
+    void StartRecursiveSearchCrawl();
     void DrainFavoritesIndexSnapshot();
     void DrainSearchCrawlBatch();
-    void DrainImeReadings();
+    void SeedImeCacheFromStore();
     void QueueImeReadingsForBaseItems(uint64_t gen);
+    void DrainImeReadings();
     void OnSearchEditTextChanged();
-    void CopyCurrentName(bool fullPath = false);
-    void DeleteCurrentTarget();
+    void EnsureVisibleSearchThumbsLoaded();
+    void ApplySearchFilter(bool resetScroll = true);
 
-    // 3c. Webtoon, Viewport, Prefetch, Scrub & Render Loop (src/app_webtoon.cpp)
+    // 3e. Webtoon, Viewport, Prefetch, Scrub & Render Loop (src/app_webtoon.cpp)
     void SnapshotHeldFrame();
     void ApplyScrollConfig();
     void CancelAllScrolls();
@@ -466,7 +495,6 @@ public:
     void ToggleWebtoonMode();
     void UpdateWindowTitle();
     std::wstring BuildOsdText(double nowSec) const;
-    bool HasPendingOsdTimer(double nowSec) const;
     double AnimNextWaitMs(double nowSec) const;
     void ResetAnimTrack(int slot);
     void ResetAllAnimTracks();
@@ -476,7 +504,7 @@ public:
     void RenderCurrentFrameOnly(double nowSec);
     void FrameTick();
 
-    // 3d. Menus, Window State, Cursor Auto-Hide & Gamepad (src/app_input.cpp)
+    // 3f. Menus, Window State, Cursor Auto-Hide & Gamepad (src/app_input.cpp)
     void SetCursorHidden(bool hide);
     void ResetCursorIdleTimer();
     void UpdateCursorAutoHide(double now);

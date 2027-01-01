@@ -146,6 +146,105 @@ std::wstring NormalizeSeparatorsW(std::wstring_view in) {
     return out;
 }
 
+std::wstring ToWin32LongPath(std::wstring_view path) {
+    if (path.empty()) return {};
+    if (path.size() >= 4 && path[0] == L'\\' && path[1] == L'\\' &&
+        (path[2] == L'?' || path[2] == L'.') && path[3] == L'\\') {
+        return std::wstring(path);
+    }
+    if (path.size() < 248) return std::wstring(path);
+
+    std::wstring norm(path);
+    for (wchar_t& c : norm) {
+        if (c == L'/') c = L'\\';
+    }
+
+    // Preserve a trailing wildcard segment (e.g. dir\*) without feeding '*' into normalization.
+    std::wstring tailWild;
+    size_t lastSep = norm.find_last_of(L'\\');
+    std::wstring_view tailView = (lastSep == std::wstring::npos)
+        ? std::wstring_view(norm)
+        : std::wstring_view(norm).substr(lastSep + 1);
+    if (tailView.find_first_of(L"*?") != std::wstring_view::npos) {
+        tailWild.assign(tailView);
+        norm = (lastSep == std::wstring::npos) ? L"." : norm.substr(0, lastSep);
+    }
+
+    auto resolveSegments = [](std::wstring_view root, std::wstring_view rest) -> std::wstring {
+        std::vector<std::wstring_view> segs;
+        size_t i = 0, n = rest.size();
+        while (i < n) {
+            while (i < n && rest[i] == L'\\') i++;
+            if (i >= n) break;
+            size_t j = i;
+            while (j < n && rest[j] != L'\\') j++;
+            std::wstring_view s = rest.substr(i, j - i);
+            if (s == L".") {
+                // skip
+            } else if (s == L"..") {
+                if (!segs.empty()) segs.pop_back();
+            } else {
+                segs.push_back(s);
+            }
+            i = j;
+        }
+        std::wstring res(root);
+        if (!res.empty() && res.back() != L'\\' && !segs.empty()) res.push_back(L'\\');
+        for (size_t k = 0; k < segs.size(); k++) {
+            if (k > 0) res.push_back(L'\\');
+            res.append(segs[k]);
+        }
+        return res;
+    };
+
+    std::wstring absPath;
+    if (norm.size() >= 3 &&
+        ((norm[0] >= L'A' && norm[0] <= L'Z') || (norm[0] >= L'a' && norm[0] <= L'z')) &&
+        norm[1] == L':' && norm[2] == L'\\') {
+        absPath = L"\\\\?\\" + resolveSegments(std::wstring_view(norm).substr(0, 3),
+                                               std::wstring_view(norm).substr(3));
+    } else if (norm.size() >= 2 && norm[0] == L'\\' && norm[1] == L'\\') {
+        // UNC: \\server\share\rest -> \\?\UNC\server\share\rest
+        size_t sEnd = norm.find(L'\\', 2);
+        size_t shEnd = (sEnd == std::wstring::npos) ? std::wstring::npos : norm.find(L'\\', sEnd + 1);
+        if (sEnd != std::wstring::npos && sEnd > 2) {
+            std::wstring_view uncRoot = (shEnd == std::wstring::npos)
+                ? std::wstring_view(norm).substr(2)
+                : std::wstring_view(norm).substr(2, shEnd - 2);
+            std::wstring_view uncRest = (shEnd == std::wstring::npos)
+                ? std::wstring_view{}
+                : std::wstring_view(norm).substr(shEnd + 1);
+            absPath = L"\\\\?\\UNC\\" + resolveSegments(uncRoot, uncRest);
+        } else {
+            absPath = norm;
+        }
+    } else {
+        DWORD need = GetFullPathNameW(norm.c_str(), 0, nullptr, nullptr);
+        if (need > 0) {
+            std::wstring full(need, L'\0');
+            DWORD got = GetFullPathNameW(norm.c_str(), need, full.data(), nullptr);
+            if (got > 0 && got < need) {
+                full.resize(got);
+                if (full.size() >= 2 && full[0] == L'\\' && full[1] == L'\\') {
+                    absPath = L"\\\\?\\UNC\\" + full.substr(2);
+                } else {
+                    absPath = L"\\\\?\\" + full;
+                }
+            } else {
+                absPath = norm;
+            }
+        } else {
+            absPath = norm;
+        }
+    }
+
+    if (!tailWild.empty()) {
+        if (!absPath.empty() && absPath.back() != L'\\') absPath.push_back(L'\\');
+        absPath += tailWild;
+    }
+    return absPath;
+}
+
 std::wstring DecodeArchiveNameBytes(const char* raw, size_t len, bool isUtf8Flag) {
     if (!raw || len == 0) return {};
     std::wstring out;

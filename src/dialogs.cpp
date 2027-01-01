@@ -261,6 +261,8 @@ struct SettingsState {
     HWND tab = nullptr;
     HWND scrollTab = nullptr;
     HWND tooltip = nullptr;
+    HBRUSH tabPaneBrush = nullptr;
+    bool ownsTabPaneBrush = false;
     std::vector<HWND> tabCtrls[kSettingsTabCount];
     AppConfig working;
     std::wstring configPath;
@@ -538,8 +540,11 @@ HWND AddHelpBadge(HWND parent, HWND tt, HFONT boldFont, int x, int y, const wcha
 
 HWND AddCtrl(HWND parent, HFONT font, const wchar_t* cls, const wchar_t* text,
              DWORD style, int x, int y, int w, int h, int id = 0) {
+    DWORD exStyle = 0;
+    if (std::wcscmp(cls, L"EDIT") == 0) exStyle = WS_EX_CLIENTEDGE;
+    else if (std::wcscmp(cls, L"BUTTON") == 0 && (style & BS_TYPEMASK) == BS_GROUPBOX) exStyle = WS_EX_TRANSPARENT;
     HWND c = CreateWindowExW(
-        (std::wcscmp(cls, L"EDIT") == 0) ? WS_EX_CLIENTEDGE : 0,
+        exStyle,
         cls, text, WS_CHILD | WS_VISIBLE | style,
         x, y, w, h, parent, (HMENU)(intptr_t)id, GetModuleHandleW(nullptr), nullptr);
     if (c && font) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
@@ -701,6 +706,23 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             break;
+        case WM_CTLCOLORSTATIC:
+            if (st && st->activeTab >= 0 && st->activeTab < kSettingsTabCount) {
+                HWND ctrl = (HWND)lp;
+                const auto& ctrls = st->tabCtrls[st->activeTab];
+                if (ctrl != st->tab && ctrl != st->scrollTab &&
+                    std::find(ctrls.begin(), ctrls.end(), ctrl) != ctrls.end()) {
+                    wchar_t cls[16]{};
+                    if (GetClassNameW(ctrl, cls, 16) > 0 && _wcsicmp(cls, L"EDIT") == 0) {
+                        break;
+                    }
+                    HDC hdc = (HDC)wp;
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                    return (LRESULT)(st->tabPaneBrush ? st->tabPaneBrush : GetSysColorBrush(COLOR_WINDOW));
+                }
+            }
+            break;
         case WM_CLOSE:
             if (st) st->done = true;
             return 0;
@@ -834,6 +856,13 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     st.hwnd = dlg;
     st.working = cfg;
     st.configPath = activeConfigPath;
+    // Match ComCtl32 v6 Win11 light TABP_PANE (#F9F9F9) without gray COLOR_BTNFACE (#F0F0F0) or bright #FFFFFF boxes.
+    if (GetSysColor(COLOR_WINDOW) == RGB(255, 255, 255)) {
+        st.tabPaneBrush = CreateSolidBrush(RGB(249, 249, 249));
+        st.ownsTabPaneBrush = (st.tabPaneBrush != nullptr);
+    } else {
+        st.tabPaneBrush = GetSysColorBrush(COLOR_WINDOW);
+    }
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
 
     HWND tt = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
@@ -1170,6 +1199,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     SendMessageW(st.tab, TCM_SETCURSEL, (WPARAM)g_lastSettingsTab, 0);
     SwitchSettingsTab(st, g_lastSettingsTab);
     RunSettingsModalLoop((HWND)hwndOwner, dlg, st);
+    if (st.ownsTabPaneBrush && st.tabPaneBrush) DeleteObject(st.tabPaneBrush);
     DeleteObject(font);
     DeleteObject(bold);
 

@@ -49,12 +49,12 @@ bool IsSameOrAncestorNormFolder(const std::wstring& candFolderNorm, const std::w
 }
 
 bool IsDirectoryFastW(const std::wstring& path) {
-    DWORD a = GetFileAttributesW(path.c_str());
+    DWORD a = GetFileAttributesW(ToWin32LongPath(path).c_str());
     return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0);
 }
 
 bool ReadFileBytesPool(const std::wstring& path, std::vector<uint8_t>& out, size_t maxBytes = 256u * 1024u * 1024u) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+    HANDLE h = CreateFileW(ToWin32LongPath(path).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -83,7 +83,7 @@ std::vector<std::wstring> ListFolderImagesSorted(const std::wstring& folder) {
     std::wstring pat = base + (base.back() == L'\\' ? L"" : L"\\") + L"*";
 
     WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    HANDLE h = FindFirstFileW(ToWin32LongPath(pat).c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return {};
 
     std::vector<ArchiveSortKey> keys;

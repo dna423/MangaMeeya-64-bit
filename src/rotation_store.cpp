@@ -1,5 +1,6 @@
 #include "rotation_store.h"
 #include "logger.h"
+#include "path_sort.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -22,10 +23,10 @@ void EnsureParentDirs(const std::wstring& filePath) {
         wchar_t c = dir[i];
         cur.push_back(c);
         if ((c == L'\\' || c == L'/') && cur.size() > 3) {
-            CreateDirectoryW(cur.c_str(), nullptr);
+            CreateDirectoryW(ToWin32LongPath(cur).c_str(), nullptr);
         }
     }
-    CreateDirectoryW(dir.c_str(), nullptr);
+    CreateDirectoryW(ToWin32LongPath(dir).c_str(), nullptr);
 }
 
 bool IsValidHexHash(const std::string& s) {
@@ -59,7 +60,7 @@ bool RotationStore::Load(const std::wstring& filePath) {
     if (path_.empty()) return false;
 
     // 0 ms cold-launch cost when no rotations have ever been saved.
-    HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ,
+    HANDLE h = CreateFileW(ToWin32LongPath(path_).c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return true;
@@ -124,7 +125,7 @@ size_t RotationStore::Count() const {
 bool RotationStore::SaveLocked() const {
     if (path_.empty()) return false;
     if (map_.empty()) {
-        DeleteFileW(path_.c_str());
+        DeleteFileW(ToWin32LongPath(path_).c_str());
         return true;
     }
     EnsureParentDirs(path_);
@@ -140,8 +141,9 @@ bool RotationStore::SaveLocked() const {
         }
     }
 
-    std::wstring tmpPath = path_ + L".tmp";
-    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+    std::wstring tmpPath = path_ + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    std::wstring tmpLong = ToWin32LongPath(tmpPath);
+    HANDLE h = CreateFileW(tmpLong.c_str(), GENERIC_WRITE, 0,
                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         Log(LogLevel::Warn, "RotationStore: failed to create temp file");
@@ -149,13 +151,14 @@ bool RotationStore::SaveLocked() const {
     }
     DWORD written = 0;
     BOOL ok = WriteFile(h, out.data(), (DWORD)out.size(), &written, nullptr);
+    BOOL flushed = ok ? FlushFileBuffers(h) : FALSE;
     CloseHandle(h);
-    if (!ok || written != (DWORD)out.size()) {
-        DeleteFileW(tmpPath.c_str());
+    if (!ok || !flushed || written != (DWORD)out.size()) {
+        DeleteFileW(tmpLong.c_str());
         return false;
     }
-    if (!MoveFileExW(tmpPath.c_str(), path_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(tmpPath.c_str());
+    if (!MoveFileExW(tmpLong.c_str(), ToWin32LongPath(path_).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpLong.c_str());
         return false;
     }
     return true;

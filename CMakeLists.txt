@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MangaMeeyaX64 VERSION 1.27.0 LANGUAGES C CXX)
+project(MangaMeeyaX64 VERSION 1.30.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -181,6 +181,8 @@ enable_language(RC)
 add_executable(MangaMeeyaX64 WIN32
     src/main.cpp
     src/app_navigation.cpp
+    src/app_thumbs.cpp
+    src/app_search.cpp
     src/app_webtoon.cpp
     src/app_input.cpp
     src/dialogs.cpp
