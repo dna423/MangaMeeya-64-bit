@@ -193,6 +193,8 @@ void ViewerApp::CancelRecursiveSearchCrawl() {
     search.crawledSubItems.clear();
     search.crawledDirTable.Clear();
     search.crawledSubEntries.clear();
+    search.crawledTombstoneCount = 0;
+    search.sessionDeletedPaths.clear();
     search.crawledSubFrameCache.clear();
     search.crawledSubFrameLru.clear();
 }
@@ -464,6 +466,17 @@ void ViewerApp::DrainFavoritesIndexSnapshot() {
     search.crawledSubItems = std::move(snap->items);
     search.crawledDirTable = std::move(snap->dirTable);
     search.crawledSubEntries = std::move(snap->entries);
+    search.crawledTombstoneCount = 0;
+    if (!search.sessionDeletedPaths.empty()) {
+        size_t n = std::min(search.crawledSubItems.size(), search.crawledSubEntries.size());
+        for (size_t i = 0; i < n; i++) {
+            if (search.crawledSubEntries[i].index != -1 &&
+                search.sessionDeletedPaths.count(mm::app::NormalizeFolderKey(search.crawledSubItems[i].path)) != 0) {
+                search.crawledSubEntries[i].index = -1;
+                search.crawledTombstoneCount++;
+            }
+        }
+    }
     search.crawledSubFrameCache.clear();
     search.crawledSubFrameLru.clear();
 
@@ -499,6 +512,11 @@ void ViewerApp::DrainSearchCrawlBatch() {
             if (search.crawledSubEntries[i].index == -1) continue;
             if (delSet.count(mm::app::NormalizeFolderKey(search.crawledSubItems[i].path)) != 0) {
                 search.crawledSubEntries[i].index = -1;
+                search.crawledTombstoneCount++;
+                int ci = (int)i;
+                search.crawledSubFrameCache.erase(ci);
+                auto lit = std::find(search.crawledSubFrameLru.begin(), search.crawledSubFrameLru.end(), ci);
+                if (lit != search.crawledSubFrameLru.end()) search.crawledSubFrameLru.erase(lit);
                 changed = true;
             }
         }
@@ -507,6 +525,10 @@ void ViewerApp::DrainSearchCrawlBatch() {
     if (!batch.empty()) {
         std::vector<mm::ImeReadingReq> imeReqs;
         for (auto& it : batch) {
+            if (!search.sessionDeletedPaths.empty() &&
+                search.sessionDeletedPaths.count(mm::app::NormalizeFolderKey(it.path)) != 0) {
+                continue;
+            }
             int subIdx = (int)search.crawledSubItems.size();
             size_t prevDirs = search.crawledDirTable.dirs.size();
             int dirIdx = search.crawledDirTable.Intern(it.relDir);

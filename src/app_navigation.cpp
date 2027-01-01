@@ -629,6 +629,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     }
 
     doc = std::move(nd);
+    doc.webtoonFullPrefetchQueued = false;
     currentPage = std::clamp(initialPage, 0, std::max(0, (int)doc.pages.size() - 1));
     scrollX = scrollY = 0.0;
     userZoom = 1.0;
@@ -762,6 +763,7 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     }
 
     doc = std::move(nd);
+    doc.webtoonFullPrefetchQueued = false;
     currentPage = initIdx;
     scrollX = scrollY = 0.0;
     userZoom = 1.0;
@@ -1143,6 +1145,7 @@ void ViewerApp::DeleteCurrentTarget() {
         return;
     }
     mm::LogFmt(mm::LogLevel::Info, "Recycled loose image: '%s'", mm::WideToUtf8(target).c_str());
+    search.sessionDeletedPaths.insert(mm::app::NormalizeFolderKey(target));
 
     if (deletePageIdx >= 0 && deletePageIdx < (int)doc.pages.size()) {
         doc.filePaths.erase(doc.filePaths.begin() + deletePageIdx);
@@ -1153,6 +1156,8 @@ void ViewerApp::DeleteCurrentTarget() {
         if (doc.pages.empty()) {
             EnterFolderThumbs(doc.parentDir, L"");
         } else {
+            doc.gen = cachePool.BumpImageGen();
+            doc.webtoonFullPrefetchQueued = false;
             currentPage = std::clamp(deletePageIdx, 0, (int)doc.pages.size() - 1);
             if (webtoonMode) RecomputeWebtoonLayout(false);
             else AnchorPageScroll();
@@ -1168,7 +1173,11 @@ void ViewerApp::DeleteCurrentTarget() {
             int mapped = (deleteThumbIdx < (int)search.filteredMapToAll.size()) ? search.filteredMapToAll[deleteThumbIdx] : -1;
             if (mapped <= -2) {
                 int ci = -(mapped + 2);
-                if (ci >= 0 && ci < (int)search.crawledSubEntries.size()) search.crawledSubEntries[ci].index = -1;
+                if (ci >= 0 && ci < (int)search.crawledSubEntries.size() &&
+                    search.crawledSubEntries[ci].index != -1) {
+                    search.crawledSubEntries[ci].index = -1;
+                    search.crawledTombstoneCount++;
+                }
                 search.crawledSubFrameCache.erase(ci);
                 auto lit = std::find(search.crawledSubFrameLru.begin(), search.crawledSubFrameLru.end(), ci);
                 if (lit != search.crawledSubFrameLru.end()) search.crawledSubFrameLru.erase(lit);

@@ -428,19 +428,31 @@ bool CrawlFolderImpl(
     if (baseRoot.empty()) return false;
     bool rootOpened = false;
     bool hitCap = false;
+    bool hadIoError = false;
 
     auto pushSubdirs = [&](const std::wstring& dir, const std::wstring& rel, int depth, std::vector<ThumbItem>& batch) {
         if (depth > maxDepth) return;
         std::wstring pat = dir + (dir.back() == L'\\' ? L"" : L"\\") + L"*";
         WIN32_FIND_DATAW fd{};
         HANDLE h = FindFirstFileW(ToWin32LongPath(pat).c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) return;
+        if (h == INVALID_HANDLE_VALUE) {
+            if (depth > 0) {
+                DWORD gle = GetLastError();
+                if (gle != ERROR_FILE_NOT_FOUND &&
+                    gle != ERROR_NO_MORE_FILES &&
+                    gle != ERROR_PATH_NOT_FOUND) {
+                    hadIoError = true;
+                }
+            }
+            return;
+        }
         if (depth == 0) rootOpened = true;
         std::vector<DirFrame> subDirs;
         bool emitHere = includeDepthZero || (depth >= 1);
+        bool brokeEarly = false;
         do {
-            if (cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen) break;
-            if (emitted >= maxEntries) { hitCap = true; break; }
+            if (cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen) { brokeEarly = true; break; }
+            if (emitted >= maxEntries) { hitCap = true; brokeEarly = true; break; }
             std::wstring name = fd.cFileName;
             if (name == L"." || name == L"..") continue;
             bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -453,6 +465,8 @@ bool CrawlFolderImpl(
                 if (isReparse ||
                     _wcsicmp(name.c_str(), L"__MACOSX") == 0 ||
                     _wcsicmp(name.c_str(), L"backups") == 0 ||
+                    _wcsicmp(name.c_str(), L"System Volume Information") == 0 ||
+                    _wcsicmp(name.c_str(), L"$RECYCLE.BIN") == 0 ||
                     name[0] == L'.') continue;
                 std::wstring childRel = rel.empty() ? name : (rel + L"\\" + name);
                 if (emitHere) {
@@ -509,6 +523,9 @@ bool CrawlFolderImpl(
                 batch.reserve(256);
             }
         } while (FindNextFileW(h, &fd));
+        if (!brokeEarly && GetLastError() != ERROR_NO_MORE_FILES) {
+            hadIoError = true;
+        }
         FindClose(h);
         for (auto it = subDirs.rbegin(); it != subDirs.rend(); ++it) {
             stack.push_back(std::move(*it));
@@ -528,7 +545,7 @@ bool CrawlFolderImpl(
     if (!batch.empty() && onBatch) {
         onBatch(std::move(batch));
     }
-    return rootOpened && !hitCap;
+    return rootOpened && !hitCap && !hadIoError;
 }
 
 } // namespace
@@ -619,6 +636,19 @@ bool LoadOrGenerateThumbForItem(
     outFrame.reset();
     outCacheHit = false;
     if (cancelGen && cancelGen->load() != expectedGen) return false;
+
+    if (item.preDecodedFrame && !item.preDecodedFrame->bgra.empty()) {
+        DecodedFrame small = DownsampleBgraForThumb(*item.preDecodedFrame, maxW, maxH);
+        uint8_t rot = item.rotation & 3u;
+        if (rot == 1) ApplyExifOrientationBGRA(small, 6);
+        else if (rot == 2) ApplyExifOrientationBGRA(small, 3);
+        else if (rot == 3) ApplyExifOrientationBGRA(small, 8);
+        if (small.width > 0 && small.height > 0 && !small.bgra.empty()) {
+            outFrame = std::make_shared<DecodedFrame>(std::move(small));
+            outCacheHit = true;
+            return true;
+        }
+    }
 
     std::string cacheKey = item.cacheKey;
     if (cacheKey.empty() && store.IsOpen()) {

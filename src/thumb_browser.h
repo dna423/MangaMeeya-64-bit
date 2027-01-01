@@ -27,6 +27,8 @@ struct ThumbItem {
     uint64_t fileSize = 0;
     uint64_t lastWriteUtc = 0;
     std::string cacheKey;
+    std::shared_ptr<const DecodedFrame> preDecodedFrame;
+    uint8_t rotation = 0;
 };
 
 // 2. Folder & Archive Listing (single FindFirstFileW pass, folders first, dakuten+natural sort)

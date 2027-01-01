@@ -258,14 +258,26 @@ void ViewerApp::SchedulePrefetch() {
             if (firstVis < 0) QueuePage(anchorLo, mm::kPrioCurrentPage, false);
             for (int d = 1; d <= 3; d++) QueuePage(anchorHi + d, mm::kPrioCurrentPrefetch + d, false);
             QueuePage(anchorLo - 1, mm::kPrioCurrentPrefetch + 4, false);
-            // Prefetch all remaining webtoon pages outward so scrubber % settles to exact strip height
-            // (speculative=true keeps Tier-1 capped at 75% of cacheDecodedMB on gigantic archives).
+            // Prefetch all remaining webtoon pages once per doc/mode activation so scrubber % settles
+            // (subsequent scroll ticks only inspect a bounded speculative window around the viewport).
             int nPages = (int)doc.pages.size();
-            for (int d = 1; d < nPages; d++) {
-                int fwd = anchorHi + 3 + d;
-                int bwd = anchorLo - 1 - d;
-                if (fwd < nPages) QueuePage(fwd, mm::kPrioCurrentPrefetch + 10 + d, true);
-                if (bwd >= 0) QueuePage(bwd, mm::kPrioCurrentPrefetch + 12 + d, true);
+            if (!doc.webtoonFullPrefetchQueued) {
+                for (int d = 1; d < nPages; d++) {
+                    int fwd = anchorHi + 3 + d;
+                    int bwd = anchorLo - 1 - d;
+                    if (fwd < nPages) QueuePage(fwd, mm::kPrioCurrentPrefetch + 10 + d, true);
+                    if (bwd >= 0) QueuePage(bwd, mm::kPrioCurrentPrefetch + 12 + d, true);
+                }
+                doc.webtoonFullPrefetchQueued = true;
+            } else {
+                for (int d = 1; d <= 13; d++) {
+                    int fwd = anchorHi + 3 + d;
+                    if (fwd < nPages) QueuePage(fwd, mm::kPrioCurrentPrefetch + 10 + d, true);
+                }
+                for (int d = 1; d <= 3; d++) {
+                    int bwd = anchorLo - 1 - d;
+                    if (bwd >= 0) QueuePage(bwd, mm::kPrioCurrentPrefetch + 12 + d, true);
+                }
             }
             if (!doc.nextSiblingPath.empty() && anchorHi >= nPages - 3) {
                 cachePool.EnqueueSiblingEdges(doc.gen, doc.nextSiblingPath, false, 2, mm::kPrioBoundaryEdge);
@@ -413,6 +425,7 @@ void ViewerApp::DrainCompletedDecodes() {
             ((float)p.srcH / (float)p.srcW) >= cfg.autoWebtoonRatio) {
             webtoonMode = true;
             webtoonAutoTriggered = true;
+            doc.webtoonFullPrefetchQueued = false;
             doc.totalStripH = mm::ComputeWebtoonLayout(doc.pages, GetWebtoonTargetW(), cfg.webtoonGapPx, (double)p.srcH / p.srcW, doc.webtoonLayout);
             scrollX = 0.0;
             scrollY = (currentPage < (int)doc.webtoonLayout.size()) ? (double)doc.webtoonLayout[currentPage].yTop : 0.0;
@@ -652,6 +665,7 @@ void ViewerApp::ToggleWebtoonMode() {
     webtoonAutoTriggered = true;
     CancelAllScrolls();
     if (webtoonMode) {
+        doc.webtoonFullPrefetchQueued = false;
         doc.totalStripH = mm::ComputeWebtoonLayout(doc.pages, GetWebtoonTargetW(), cfg.webtoonGapPx, 1.4, doc.webtoonLayout);
         scrollX = 0.0;
         scrollY = (currentPage < (int)doc.webtoonLayout.size()) ? (double)doc.webtoonLayout[currentPage].yTop : 0.0;
@@ -1305,7 +1319,9 @@ void ViewerApp::FrameTick() {
                 sbs.subfolders = search.subfolders;
                 sbs.hoverClear = search.clearHover;
                 sbs.hoverSubfolders = search.subHover;
-                size_t totalBase = search.allItems.size() + (search.subfolders ? search.crawledSubItems.size() : 0);
+                size_t liveCrawled = search.crawledSubItems.size() -
+                                     std::min(search.crawledTombstoneCount, search.crawledSubItems.size());
+                size_t totalBase = search.allItems.size() + (search.subfolders ? liveCrawled : 0);
                 wchar_t cbuf[96]{};
                 if (search.subfolders && search.crawlStarted && !search.crawlComplete) {
                     swprintf_s(cbuf, L"%zu / %zu...", thumb.items.size(), totalBase);

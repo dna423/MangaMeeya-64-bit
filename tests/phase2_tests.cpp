@@ -1,3 +1,4 @@
+#include "cache_pool.h"
 #include "config.h"
 #include "decoder.h"
 #include "gamepad.h"
@@ -10,10 +11,15 @@
 #include "thumb_search.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -1367,6 +1373,203 @@ void TestAuditFixRegressions() {
     }
 }
 
+std::vector<uint8_t> MakeTinyBmpBytes(int w, int h, uint8_t b, uint8_t g, uint8_t r) {
+    int rowStride = ((w * 3) + 3) & ~3;
+    uint32_t imgSize = (uint32_t)(rowStride * h);
+    uint32_t fileSize = 54u + imgSize;
+    std::vector<uint8_t> out(fileSize, 0);
+    auto putU16 = [&](size_t off, uint16_t v) { out[off] = (uint8_t)(v & 0xFF); out[off + 1] = (uint8_t)(v >> 8); };
+    auto putU32 = [&](size_t off, uint32_t v) {
+        out[off] = (uint8_t)(v & 0xFF); out[off + 1] = (uint8_t)((v >> 8) & 0xFF);
+        out[off + 2] = (uint8_t)((v >> 16) & 0xFF); out[off + 3] = (uint8_t)((v >> 24) & 0xFF);
+    };
+    out[0] = 'B'; out[1] = 'M';
+    putU32(2, fileSize);
+    putU32(10, 54);
+    putU32(14, 40);
+    putU32(18, (uint32_t)w);
+    putU32(22, (uint32_t)h);
+    putU16(26, 1);
+    putU16(28, 24);
+    putU32(34, imgSize);
+    for (int y = 0; y < h; y++) {
+        size_t row = 54u + (size_t)y * (size_t)rowStride;
+        for (int x = 0; x < w; x++) {
+            out[row + (size_t)x * 3 + 0] = b;
+            out[row + (size_t)x * 3 + 1] = g;
+            out[row + (size_t)x * 3 + 2] = r;
+        }
+    }
+    return out;
+}
+
+void TestCachePoolAuditFixes() {
+    auto bmp = MakeTinyBmpBytes(4, 4, 20, 120, 220);
+    std::string expectedHash = mm::ComputeSha256Hex(bmp.data(), bmp.size());
+    Check(expectedHash.size() == 64, "Expected BMP SHA-256 hash is 64 chars");
+
+    mm::CachePoolConfig cfg;
+    cfg.decodedBudgetBytes = 16u * 1024u * 1024u;
+    cfg.compressedBudgetBytes = 8u * 1024u * 1024u;
+    cfg.threadCount = 1;
+
+    // (a) ThumbPreload Tier-1 frames keep 64-char SHA-256 contentHash for rotation persistence.
+    {
+        std::mutex cbMtx;
+        std::condition_variable cbCv;
+        int imgCallbacks = 0;
+        mm::CachePool pool;
+        pool.Start(nullptr, nullptr, cfg, [&](uint64_t, uint64_t, int, std::shared_ptr<const mm::DecodedFrame>, const std::string&) {
+            std::lock_guard<std::mutex> lk(cbMtx);
+            imgCallbacks++;
+            cbCv.notify_all();
+        });
+        uint64_t pid = pool.GetOrAssignPageId(L"C:\\TestArc\\vol1.zip", 1000, 1, true, 0);
+        pool.PutCompressed(pid, bmp);
+        mm::CachedPageRequest req;
+        req.pageId = pid;
+        req.imageGen = pool.CurrentImageGen();
+        req.pageIndex = 0;
+        req.isArchive = true;
+        req.containerPath = L"C:\\TestArc\\vol1.zip";
+        req.priority = mm::kPrioThumbVisible;
+        req.decodeToTier1 = true;
+        req.category = mm::CacheJobCategory::ThumbPreload;
+        pool.Enqueue(req);
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!pool.HasDecoded(pid) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        auto f = pool.GetDecoded(pid);
+        Check(f != nullptr, "ThumbPreload decoded frame into Tier-1");
+        Check(f && f->contentHash.size() == 64 && f->contentHash == expectedHash,
+              "ThumbPreload Tier-1 frame carries matching 64-char SHA-256 contentHash");
+        pool.Stop();
+    }
+
+    // (b) Corrupt same-gen ImagePage (with duplicate waiter) never infinite-loops;
+    //     and colliding ImagePage behind ThumbPreload receives onPageReady wake-up.
+    {
+        std::mutex cbMtx;
+        std::condition_variable cbCv;
+        int badCallbacks = 0;
+        std::vector<std::pair<int, bool>> goodCallbacks;
+        mm::CachePool pool;
+        uint64_t badPid = pool.GetOrAssignPageId(L"C:\\TestArc\\bad.zip", 10, 1, true, 0);
+        uint64_t racePid = pool.GetOrAssignPageId(L"C:\\TestArc\\race.zip", 2000, 1, true, 0);
+        pool.PutCompressed(badPid, std::vector<uint8_t>{ 'B', 'A', 'D', '!' });
+        pool.PutCompressed(racePid, bmp);
+
+        // Start 1 worker first (Start calls Stop which bumps imageGen!), then read current gen.
+        uint64_t g = 0;
+        pool.Start(nullptr, nullptr, cfg, [&](uint64_t gen, uint64_t pid, int pIdx, std::shared_ptr<const mm::DecodedFrame> fr, const std::string&) {
+            std::lock_guard<std::mutex> lk(cbMtx);
+            if (pid == badPid) badCallbacks++;
+            else if (pid == racePid && gen == g) goodCallbacks.emplace_back(pIdx, fr != nullptr);
+            cbCv.notify_all();
+        });
+        g = pool.CurrentImageGen();
+        mm::CachedPageRequest br;
+        br.pageId = badPid; br.imageGen = g; br.pageIndex = 0; br.isArchive = true;
+        br.containerPath = L"C:\\TestArc\\bad.zip"; br.priority = mm::kPrioCurrentPage;
+        br.decodeToTier1 = true; br.category = mm::CacheJobCategory::ImagePage;
+        pool.Enqueue(br);
+        pool.Enqueue(br);
+
+        // Enqueue ThumbPreload then ImagePage for the same pageId; ImagePage must receive a valid frame.
+        mm::CachedPageRequest tp;
+        tp.pageId = racePid; tp.imageGen = g; tp.pageIndex = 0; tp.isArchive = true;
+        tp.containerPath = L"C:\\TestArc\\race.zip"; tp.priority = mm::kPrioCurrentPage;
+        tp.decodeToTier1 = true; tp.category = mm::CacheJobCategory::ThumbPreload;
+        mm::CachedPageRequest ip = tp;
+        ip.pageIndex = 3;
+        ip.category = mm::CacheJobCategory::ImagePage;
+        pool.Enqueue(tp);
+        pool.Enqueue(ip);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto st = pool.GetStats();
+        {
+            std::lock_guard<std::mutex> lk(cbMtx);
+            Check(badCallbacks == 1, "Corrupt same-gen ImagePage does not infinite-loop");
+            Check(!goodCallbacks.empty() && goodCallbacks[0].first == 3 && goodCallbacks[0].second,
+                  "ImagePage promoted/deferred behind ThumbPreload delivers onPageReady");
+        }
+        Check(st.pendingJobs == 0 && st.inFlightPages == 0,
+              "CachePool drains cleanly with zero stuck jobs/in-flight pages");
+        pool.Stop();
+    }
+
+    // (c) O(1) queuedPageIndex dedup, bulk-cancel rebuilds, and swap-pop priority order integrity.
+    {
+        mm::CachePool pool; // Not started yet -> deterministic queue state
+        std::vector<uint64_t> pidsA, pidsB;
+        for (int i = 0; i < 10; i++) {
+            pidsA.push_back(pool.GetOrAssignPageId(L"C:\\FolderA\\vol1.zip", 1000, 1, true, (uint32_t)i));
+            pidsB.push_back(pool.GetOrAssignPageId(L"C:\\FolderB\\vol2.zip", 1000, 1, true, (uint32_t)i));
+        }
+        uint64_t g = pool.CurrentImageGen();
+        auto mkReq = [&](uint64_t pid, const wchar_t* path, int prio, int idx, mm::CacheJobCategory cat) {
+            mm::CachedPageRequest r;
+            r.pageId = pid; r.imageGen = g; r.pageIndex = idx; r.isArchive = true;
+            r.containerPath = path; r.priority = prio; r.decodeToTier1 = true; r.category = cat;
+            return r;
+        };
+        for (int i = 0; i < 10; i++) {
+            pool.Enqueue(mkReq(pidsA[i], L"C:\\FolderA\\vol1.zip", 500 + i, i, mm::CacheJobCategory::ThumbPreload));
+            pool.Enqueue(mkReq(pidsB[i], L"C:\\FolderB\\vol2.zip", 500 + i, i, mm::CacheJobCategory::ThumbPreload));
+        }
+        Check(pool.GetStats().pendingJobs == 20, "Initial enqueue adds 20 unique jobs");
+        // Re-enqueue duplicates -> O(1) dedup keeps count at 20
+        for (int i = 0; i < 10; i++) {
+            pool.Enqueue(mkReq(pidsA[i], L"C:\\FolderA\\vol1.zip", 400 + i, i, mm::CacheJobCategory::ThumbPreload));
+        }
+        Check(pool.GetStats().pendingJobs == 20, "Duplicate enqueue deduplicates in O(1)");
+
+        // Bulk cancel via EvictOutsideFolder & verify index rebuild keeps dedup intact
+        pool.EvictOutsideFolder(L"C:\\FolderA");
+        Check(pool.GetStats().pendingJobs == 10, "EvictOutsideFolder drops FolderB queued jobs");
+        pool.Enqueue(mkReq(pidsA[0], L"C:\\FolderA\\vol1.zip", 50, 0, mm::CacheJobCategory::ThumbPreload));
+        Check(pool.GetStats().pendingJobs == 10, "Dedup still works after EvictOutsideFolder rebuild");
+
+        // Bulk cancel via TrimThumbPreloads & verify dedup after rebuild
+        pool.TrimThumbPreloads({}, {});
+        Check(pool.GetStats().pendingJobs == 0, "TrimThumbPreloads drops remaining ThumbPreload jobs");
+
+        // Enqueue 10 ImagePage jobs before starting worker: verify dedup & promotion don't duplicate.
+        for (int i = 0; i < 10; i++) {
+            pool.PutCompressed(pidsA[i], bmp);
+            pool.Enqueue(mkReq(pidsA[i], L"C:\\FolderA\\vol1.zip", 100 - i * 5, i, mm::CacheJobCategory::ImagePage));
+        }
+        // Promote index 0 (prio 100) to highest priority (1) without duplicating
+        pool.Enqueue(mkReq(pidsA[0], L"C:\\FolderA\\vol1.zip", 1, 0, mm::CacheJobCategory::ImagePage));
+        Check(pool.GetStats().pendingJobs == 10, "Priority promotion does not duplicate queued ImagePage");
+
+        // Now start 1 worker and verify swap-pop drains all 10 promoted/re-enqueued jobs cleanly.
+        std::vector<int> order;
+        std::mutex oMtx;
+        std::condition_variable oCv;
+        pool.Start(nullptr, nullptr, cfg, [&](uint64_t, uint64_t, int pIdx, std::shared_ptr<const mm::DecodedFrame>, const std::string&) {
+            std::lock_guard<std::mutex> lk(oMtx);
+            order.push_back(pIdx);
+            oCv.notify_all();
+        });
+        g = pool.CurrentImageGen();
+        // Use a real priority burst on the active pool (start with valid bmp frames already in Tier-2).
+        for (int i = 0; i < 10; i++) {
+            pool.Enqueue(mkReq(pidsA[i], L"C:\\FolderA\\vol1.zip", 100 - i * 5, i, mm::CacheJobCategory::ImagePage));
+        }
+        {
+            std::unique_lock<std::mutex> lk(oMtx);
+            oCv.wait_for(lk, std::chrono::seconds(2), [&]() { return order.size() == 10; });
+        }
+        Check(order.size() == 10 && pool.GetStats().pendingJobs == 0 && pool.GetStats().inFlightPages == 0,
+              "Swap-pop drains all 10 queued ImagePage jobs with zero stuck entries");
+        pool.Stop();
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1379,6 +1582,7 @@ int main() {
     TestRotationAndGamepad();
     TestFitWidthAndViewingPosition();
     TestAuditFixRegressions();
+    TestCachePoolAuditFixes();
     std::printf("PHASE2 TESTS: passed=%d failed=%d\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
 }

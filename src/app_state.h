@@ -113,6 +113,7 @@ struct ViewerDoc {
     std::vector<mm::PageInput> pages;
     std::vector<mm::WebtoonLayoutItem> webtoonLayout;
     int64_t totalStripH = 0;
+    bool webtoonFullPrefetchQueued = false;
 };
 
 struct DecodedResultMsg {
@@ -253,6 +254,8 @@ public:
         std::vector<mm::ThumbItem> crawledSubItems;
         mm::DirSearchTable crawledDirTable;
         std::vector<mm::CompactSearchEntry> crawledSubEntries;
+        size_t crawledTombstoneCount = 0;
+        std::unordered_set<std::wstring> sessionDeletedPaths;
         std::unordered_map<int, std::shared_ptr<mm::DecodedFrame>> crawledSubFrameCache;
         std::deque<int> crawledSubFrameLru;
         struct FavIndexSnapshot {

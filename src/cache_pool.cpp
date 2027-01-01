@@ -212,11 +212,22 @@ struct CachePool::Impl {
 
     // Queue & deduplication
     std::vector<Job> queue;
+    std::unordered_map<uint64_t, size_t> queuedPageIndex;
+    std::unordered_map<uint64_t, std::vector<CachedPageRequest>> deferredImageWaiters;
     std::unordered_set<uint64_t> inFlightPages;
     std::unordered_set<std::wstring> inFlightSolidArchives;
     bool thumbKeepFilterActive = false;
     std::unordered_set<std::wstring> activeThumbKeepT1;
     std::unordered_set<std::wstring> activeThumbKeepT2;
+
+    void RebuildQueuedPageIndexLocked() {
+        queuedPageIndex.clear();
+        for (size_t i = 0; i < queue.size(); i++) {
+            if (queue[i].kind == InternalKind::Page && queue[i].req.pageId != 0) {
+                queuedPageIndex[queue[i].req.pageId] = i;
+            }
+        }
+    }
 
     bool IsAllowedThumbPreloadLocked(const std::wstring& containerPath, bool isTier1) const {
         if (!thumbKeepFilterActive) return true;
@@ -378,28 +389,62 @@ struct CachePool::Impl {
     void PushOrPromoteJobLocked(Job&& j) {
         if (j.kind == InternalKind::Page) {
             if (j.req.pageId == 0) return;
-            // Already cached in Tier-1? Still nothing to do unless caller wanted callback (handled in Enqueue).
-            // Check if already queued -> promote priority / upgrade decodeToTier1!
-            for (auto& existing : queue) {
-                if (existing.kind == InternalKind::Page && existing.req.pageId == j.req.pageId) {
-                    if (j.priority < existing.priority) {
-                        existing.priority = j.priority;
-                        existing.category = j.category;
-                        existing.jobGen = j.jobGen;
-                        existing.req.imageGen = j.req.imageGen;
-                        existing.req.pageIndex = j.req.pageIndex;
-                    }
-                    if (j.req.decodeToTier1) existing.req.decodeToTier1 = true;
-                    if (!j.req.speculative) existing.req.speculative = false;
-                    return;
+            // O(1) lookup if already queued -> promote priority / category / decodeToTier1!
+            auto qit = queuedPageIndex.find(j.req.pageId);
+            if (qit != queuedPageIndex.end() && qit->second < queue.size() &&
+                queue[qit->second].kind == InternalKind::Page &&
+                queue[qit->second].req.pageId == j.req.pageId) {
+                Job& existing = queue[qit->second];
+                bool upgradeToImage = (j.category == CacheJobCategory::ImagePage &&
+                                       existing.category != CacheJobCategory::ImagePage);
+                if (j.priority < existing.priority) {
+                    existing.priority = j.priority;
+                    existing.req.priority = j.priority;
                 }
+                if (upgradeToImage ||
+                    (j.category == existing.category && j.priority <= existing.priority &&
+                     j.category == CacheJobCategory::ImagePage)) {
+                    existing.category = j.category;
+                    existing.jobGen = j.jobGen;
+                    existing.req.category = j.req.category;
+                    existing.req.imageGen = j.req.imageGen;
+                    existing.req.pageIndex = j.req.pageIndex;
+                } else if (existing.category != CacheJobCategory::ImagePage && j.priority <= existing.priority) {
+                    existing.category = j.category;
+                    existing.jobGen = j.jobGen;
+                    existing.req.category = j.req.category;
+                    existing.req.imageGen = j.req.imageGen;
+                    existing.req.pageIndex = j.req.pageIndex;
+                }
+                if (j.req.decodeToTier1) existing.req.decodeToTier1 = true;
+                if (!j.req.speculative) existing.req.speculative = false;
+                return;
             }
             if (inFlightPages.count(j.req.pageId) != 0) {
+                if (j.category == CacheJobCategory::ImagePage) {
+                    auto& waiters = deferredImageWaiters[j.req.pageId];
+                    for (auto& w : waiters) {
+                        if (w.imageGen == j.req.imageGen && w.pageIndex == j.req.pageIndex) {
+                            if (j.priority < w.priority) {
+                                w.priority = j.priority;
+                            }
+                            if (!j.req.speculative) w.speculative = false;
+                            return;
+                        }
+                    }
+                    waiters.push_back(j.req);
+                }
                 return;
             }
         }
         j.seq = nextSeq++;
+        size_t newIdx = queue.size();
+        bool isPage = (j.kind == InternalKind::Page);
+        uint64_t pid = j.req.pageId;
         queue.push_back(std::move(j));
+        if (isPage) {
+            queuedPageIndex[pid] = newIdx;
+        }
     }
 
     std::shared_ptr<const ArchiveOpenResult> GetArchiveIndexImpl(const std::wstring& archivePath) {
@@ -455,9 +500,7 @@ struct CachePool::Impl {
 
         auto frame = FinalizeDecodedImageToFrame(img);
         if (!frame) return false;
-        if (req.category == CacheJobCategory::ImagePage) {
-            frame->contentHash = ComputeSha256Hex(rawBytes.data(), rawBytes.size());
-        }
+        frame->contentHash = ComputeSha256Hex(rawBytes.data(), rawBytes.size());
         {
             std::lock_guard<std::mutex> lock(mtx);
             if (req.category != CacheJobCategory::ThumbPreload ||
@@ -924,8 +967,17 @@ struct CachePool::Impl {
                         bestIt = it;
                     }
                 }
+                size_t bestIdx = (size_t)(bestIt - queue.begin());
                 job = std::move(*bestIt);
-                if (bestIt != queue.end() - 1) *bestIt = std::move(queue.back());
+                if (job.kind == InternalKind::Page) {
+                    queuedPageIndex.erase(job.req.pageId);
+                }
+                if (bestIdx + 1 < queue.size()) {
+                    queue[bestIdx] = std::move(queue.back());
+                    if (queue[bestIdx].kind == InternalKind::Page) {
+                        queuedPageIndex[queue[bestIdx].req.pageId] = bestIdx;
+                    }
+                }
                 queue.pop_back();
 
                 if (job.jobGen != CurrentGenFor(job.category)) {
@@ -957,8 +1009,59 @@ struct CachePool::Impl {
             }
 
             if (trackedPage) {
-                std::lock_guard<std::mutex> lock(mtx);
-                inFlightPages.erase(job.req.pageId);
+                std::vector<CachedPageRequest> readyWaiters;
+                std::shared_ptr<const DecodedFrame> t1;
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    inFlightPages.erase(job.req.pageId);
+                    auto wit = deferredImageWaiters.find(job.req.pageId);
+                    if (wit != deferredImageWaiters.end()) {
+                        std::vector<CachedPageRequest> waiters = std::move(wit->second);
+                        deferredImageWaiters.erase(wit);
+                        uint64_t curImgGen = imageGen.load(std::memory_order_acquire);
+                        t1 = GetTier1Locked(job.req.pageId, false);
+                        if (t1) {
+                            for (auto& w : waiters) {
+                                if (w.imageGen != curImgGen) continue;
+                                if (job.category == CacheJobCategory::ImagePage &&
+                                    job.jobGen == w.imageGen &&
+                                    job.req.pageIndex == w.pageIndex) {
+                                    continue;
+                                }
+                                readyWaiters.push_back(std::move(w));
+                            }
+                        } else {
+                            bool skippedByJobMode = (job.req.speculative || !job.req.decodeToTier1);
+                            bool sameGenImage = (job.category == CacheJobCategory::ImagePage && job.jobGen == curImgGen);
+                            if (skippedByJobMode || !sameGenImage) {
+                                const CachedPageRequest* bestW = nullptr;
+                                for (const auto& w : waiters) {
+                                    if (w.imageGen != curImgGen) continue;
+                                    if (sameGenImage && w.speculative) continue;
+                                    if (!bestW || w.priority < bestW->priority) bestW = &w;
+                                }
+                                if (bestW) {
+                                    Job rj;
+                                    rj.kind = InternalKind::Page;
+                                    rj.category = CacheJobCategory::ImagePage;
+                                    rj.jobGen = bestW->imageGen;
+                                    rj.priority = bestW->priority;
+                                    rj.req = *bestW;
+                                    rj.req.category = CacheJobCategory::ImagePage;
+                                    rj.req.decodeToTier1 = true;
+                                    if (sameGenImage) rj.req.speculative = false;
+                                    PushOrPromoteJobLocked(std::move(rj));
+                                    cv.notify_one();
+                                }
+                            }
+                        }
+                    }
+                }
+                if (t1 && onPageReady) {
+                    for (const auto& w : readyWaiters) {
+                        onPageReady(w.imageGen, w.pageId, w.pageIndex, t1, "");
+                    }
+                }
             }
         }
     }
@@ -999,6 +1102,8 @@ void CachePool::Stop() {
         impl_->thumbPreloadGen.fetch_add(1, std::memory_order_acq_rel);
         impl_->parentWarmGen.fetch_add(1, std::memory_order_acq_rel);
         impl_->queue.clear();
+        impl_->queuedPageIndex.clear();
+        impl_->deferredImageWaiters.clear();
     }
     impl_->cv.notify_all();
     for (auto& t : impl_->workers) {
@@ -1091,6 +1196,17 @@ uint64_t CachePool::BumpImageGen() {
             return j.category == CacheJobCategory::ImagePage || j.kind == Impl::InternalKind::ResolveSiblingEdges;
         }),
         impl_->queue.end());
+    impl_->RebuildQueuedPageIndexLocked();
+    for (auto it = impl_->deferredImageWaiters.begin(); it != impl_->deferredImageWaiters.end(); ) {
+        auto& vec = it->second;
+        vec.erase(
+            std::remove_if(vec.begin(), vec.end(), [g](const CachedPageRequest& w) {
+                return w.imageGen != g;
+            }),
+            vec.end());
+        if (vec.empty()) it = impl_->deferredImageWaiters.erase(it);
+        else ++it;
+    }
     return g;
 }
 
@@ -1118,6 +1234,7 @@ uint64_t CachePool::BumpThumbPreloadGen(const std::wstring& keepContainerPath) {
             return true;
         }),
         impl_->queue.end());
+    impl_->RebuildQueuedPageIndexLocked();
     return g;
 }
 
@@ -1134,6 +1251,7 @@ void CachePool::CancelParentWarm() {
             return j.category == CacheJobCategory::ParentThumbWarm;
         }),
         impl_->queue.end());
+    impl_->RebuildQueuedPageIndexLocked();
 }
 
 void CachePool::Enqueue(const CachedPageRequest& req) {
@@ -1221,6 +1339,7 @@ void CachePool::ScheduleParentFolderThumbWarm(const std::wstring& parentFolderPa
             return j.category == CacheJobCategory::ParentThumbWarm;
         }),
         impl_->queue.end());
+    impl_->RebuildQueuedPageIndexLocked();
     Impl::Job j;
     j.kind = Impl::InternalKind::ParentList;
     j.category = CacheJobCategory::ParentThumbWarm;
@@ -1251,6 +1370,8 @@ void CachePool::ClearAllCaches() {
     impl_->thumbKeepFilterActive = false;
     impl_->activeThumbKeepT1.clear();
     impl_->activeThumbKeepT2.clear();
+    impl_->deferredImageWaiters.clear();
+    impl_->RebuildQueuedPageIndexLocked();
 }
 
 void CachePool::EvictOutsideFolder(const std::wstring& keepFolderPath) {
@@ -1326,6 +1447,7 @@ void CachePool::EvictOutsideFolder(const std::wstring& keepFolderPath) {
                 return false;
             }),
             impl_->queue.end());
+        impl_->RebuildQueuedPageIndexLocked();
         if (!impl_->lastWarmedParentDir.empty() && !IsSameOrAncestorNormFolder(impl_->lastWarmedParentDir, keepNorm)) {
             impl_->lastWarmedParentDir.clear();
         }
@@ -1528,6 +1650,7 @@ void CachePool::TrimThumbPreloads(
                 return false;
             }),
             impl_->queue.end());
+        impl_->RebuildQueuedPageIndexLocked();
     }
     if (t1Dropped > 0 || t2Dropped > 0 || jobsDropped > 0) {
         LogFmt(LogLevel::Info,

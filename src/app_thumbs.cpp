@@ -567,16 +567,6 @@ void ViewerApp::EnterArchiveThumbs() {
     for (size_t i = 0; i < thumb.items.size(); i++) {
         mm::ThumbCellInput ci;
         ci.label = thumb.items[i].name;
-        if (i < doc.pages.size() && doc.pages[i].frame && !doc.pages[i].frame->bgra.empty()) {
-            // Instant reuse of already-decoded pages without touching disk or 7z.dll!
-            auto small = mm::DownsampleBgraForThumb(*doc.pages[i].frame, cfg.thumbWidth, cfg.thumbHeight);
-            uint8_t rot = doc.pages[i].rotation & 3u;
-            if (rot == 1) mm::ApplyExifOrientationBGRA(small, 6);
-            else if (rot == 2) mm::ApplyExifOrientationBGRA(small, 3);
-            else if (rot == 3) mm::ApplyExifOrientationBGRA(small, 8);
-            ci.frame = std::make_shared<mm::DecodedFrame>(std::move(small));
-            skip[i] = true;
-        }
         thumb.cells.push_back(std::move(ci));
     }
     thumb.hits = 0;
@@ -585,11 +575,32 @@ void ViewerApp::EnterArchiveThumbs() {
     RecomputeThumbLayout();
     SyncThumbSelectionFlags();
     thumb.scrollY = 0.0;
-    EnsureThumbSelectedVisible();
+    EnsureThumbSelectedVisible(false);
 
     int vs = 0, ve = 0;
     GetVisibleThumbRange(vs, ve);
+    for (size_t i = 0; i < thumb.items.size(); i++) {
+        if (i < doc.pages.size() && doc.pages[i].frame && !doc.pages[i].frame->bgra.empty()) {
+            if ((int)i >= vs && (int)i <= ve) {
+                // Synchronously downsample only visible first-screen pages for 0 ms initial render.
+                auto small = mm::DownsampleBgraForThumb(*doc.pages[i].frame, cfg.thumbWidth, cfg.thumbHeight);
+                uint8_t rot = doc.pages[i].rotation & 3u;
+                if (rot == 1) mm::ApplyExifOrientationBGRA(small, 6);
+                else if (rot == 2) mm::ApplyExifOrientationBGRA(small, 3);
+                else if (rot == 3) mm::ApplyExifOrientationBGRA(small, 8);
+                thumb.cells[i].frame = std::make_shared<mm::DecodedFrame>(std::move(small));
+                skip[i] = true;
+            } else {
+                // Off-screen decoded pages downsample in parallel on ThumbLoaderPool without touching disk/7z.dll.
+                thumb.items[i].preDecodedFrame = doc.pages[i].frame;
+                thumb.items[i].rotation = doc.pages[i].rotation & 3u;
+            }
+        }
+    }
     thumb.viewGen = thumbPool.ResetAndEnqueue(thumb.items, cfg.thumbWidth, cfg.thumbHeight, vs, ve, skip);
+    for (auto& it : thumb.items) {
+        it.preDecodedFrame.reset();
+    }
     for (size_t i = 0; i < thumb.cells.size(); i++) {
         thumb.cells[i].thumbKey = (thumb.viewGen << 32) | (uint64_t)i;
     }

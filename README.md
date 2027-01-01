@@ -52,7 +52,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 
 ## Download & Quick Start
 
-Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.6`)**](../../releases):
+Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.65`)**](../../releases):
 
 1. Extract `MangaMeeyaX64.zip` anywhere.
 2. Run `MangaMeeyaX64.exe`.
@@ -110,7 +110,7 @@ All button mappings, Right-Stick cursor speed presets, and stick/D-Pad physics a
 
 ## Building from Source
 
-Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.60.0` (matching the `v1.6` release train). All third-party libraries are linked statically except `7z.dll`:
+Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.65.0` (matching the `v1.65` release train). All third-party libraries are linked statically except `7z.dll`:
 
 | Dependency | Directory | Pinned Version |
 | --- | --- | --- |
