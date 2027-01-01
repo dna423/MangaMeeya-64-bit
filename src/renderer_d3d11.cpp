@@ -1553,6 +1553,7 @@ struct RendererD3D11::Impl {
         ComPtr<ID3D11ShaderResourceView> srv;
         float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
         int rotQuarters = 0;
+        bool forceBilinear = false;
     };
 
     void SampleBackBufferForDiag() {
@@ -1824,7 +1825,7 @@ bool RendererD3D11::RenderSinglePage(
         double drawX0 = (dstW < impl_->vpW) ? std::floor((impl_->vpW - dstW) * 0.5) : -std::floor(scrollX);
         double drawY0 = (dstH < impl_->vpH) ? std::floor((impl_->vpH - dstH) * 0.5) : -std::floor(scrollY);
 
-        auto pushRotatedRect = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen) {
+        auto pushRotatedRect = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen, bool forceBilinear = false) {
             float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
             if (rot == 0) {
                 tx0 = (float)drawX0; tx1 = (float)(drawX0 + dstW);
@@ -1843,12 +1844,12 @@ bool RendererD3D11::RenderSinglePage(
                 ty0 = (float)drawY0; ty1 = (float)(drawY0 + dstH);
             }
             if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) return;
-            draws.push_back({ srv, tx0, ty0, tx1, ty1, rot });
+            draws.push_back({ srv, tx0, ty0, tx1, ty1, rot, forceBilinear });
         };
 
         if (page.animFrameOverride || (page.frame->anim && !page.frame->anim->frames.empty())) {
             if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(page, preW, preH, settings, 0)) {
-                pushRotatedRect(asrv, 0.0, (double)preH);
+                pushRotatedRect(asrv, 0.0, (double)preH, (preW > 4096 || preH > 4096));
             }
         } else {
             bool usedZoomFallback = false;
@@ -1880,7 +1881,7 @@ bool RendererD3D11::RenderSinglePage(
     // Phase B: Bind backBufferRtv + full viewport + clear, THEN draw cached quads.
     impl_->BeginBackBuffer(settings.bgColorRgb);
     for (const auto& d : draws) {
-        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom, d.rotQuarters);
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom || d.forceBilinear, d.rotQuarters);
     }
 
     impl_->DrawOsd(osdText, settings.osdFontSize);
@@ -1921,7 +1922,7 @@ bool RendererD3D11::RenderTwoPageSpread(
         bool odd = (rot == 1 || rot == 3);
         int preW = odd ? dh : dw;
         int preH = odd ? dw : dh;
-        auto pushRot = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen) {
+        auto pushRot = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen, bool forceBilinear = false) {
             float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
             if (rot == 0) {
                 tx0 = (float)px0; tx1 = (float)(px0 + dw);
@@ -1940,11 +1941,11 @@ bool RendererD3D11::RenderTwoPageSpread(
                 ty0 = (float)py0; ty1 = (float)(py0 + dh);
             }
             if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) return;
-            draws.push_back({ srv, tx0, ty0, tx1, ty1, rot });
+            draws.push_back({ srv, tx0, ty0, tx1, ty1, rot, forceBilinear });
         };
         if (pg.animFrameOverride || (pg.frame->anim && !pg.frame->anim->frames.empty())) {
             if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(pg, preW, preH, settings, animSlotIdx)) {
-                pushRot(asrv, 0.0, (double)preH);
+                pushRot(asrv, 0.0, (double)preH, (preW > 4096 || preH > 4096));
             }
             return;
         }
@@ -1983,7 +1984,7 @@ bool RendererD3D11::RenderTwoPageSpread(
 
     impl_->BeginBackBuffer(settings.bgColorRgb);
     for (const auto& d : draws) {
-        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom, d.rotQuarters);
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom || d.forceBilinear, d.rotQuarters);
     }
     impl_->DrawOsd(osdText, settings.osdFontSize);
     return impl_->PresentFrame(outDeviceLost);
@@ -2026,7 +2027,7 @@ bool RendererD3D11::RenderWebtoonStrip(
         if (pg.animSlotIdx >= 0 &&
             (pg.animFrameOverride || (pg.frame->anim && !pg.frame->anim->frames.empty()))) {
             if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(pg, dstW, dstH, settings, pg.animSlotIdx)) {
-                draws.push_back({ asrv, (float)drawX0, (float)py0, (float)(drawX0 + dstW), (float)(py0 + dstH) });
+                draws.push_back({ asrv, (float)drawX0, (float)py0, (float)(drawX0 + dstW), (float)(py0 + dstH), 0, (dstW > 4096 || dstH > 4096) });
             }
             continue;
         }
@@ -2063,7 +2064,7 @@ bool RendererD3D11::RenderWebtoonStrip(
     // Phase B: Bind backBufferRtv + full viewport + clear, THEN draw cached quads.
     impl_->BeginBackBuffer(settings.bgColorRgb);
     for (const auto& d : draws) {
-        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom);
+        impl_->DrawQuad(d.srv.Get(), d.x0, d.y0, d.x1, d.y1, settings.interactiveZoom || d.forceBilinear);
     }
 
     impl_->DrawOsd(osdText, settings.osdFontSize);

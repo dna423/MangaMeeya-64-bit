@@ -2054,7 +2054,7 @@ void ViewerApp::CloseSearchBar(bool restoreFocus) {
         ShowWindow(searchEditHwnd, SW_HIDE);
         if (restoreFocus && hwnd) SetFocus(hwnd);
     }
-    if (hadQuery && !allThumbItems.empty()) {
+    if (hadQuery && viewMode != AppViewMode::ImageView) {
         thumbItems = allThumbItems;
         thumbCells = allThumbCells;
         filteredMapToAll.resize(allThumbItems.size());
@@ -2775,21 +2775,33 @@ void ViewerApp::DeleteCurrentTarget() {
                 EnsureThumbStoreOpen();
                 thumbStore.ApplyFavoritesIndexDelta({}, { target });
             }
+            // Re-sync IME reading worker indices if a base item shifted allSearchEntries.
+            if (mapped >= 0) {
+                QueueImeReadingsForBaseItems(imeGen.fetch_add(1, std::memory_order_acq_rel) + 1);
+            }
             RecomputeThumbLayout();
             SyncThumbSelectionFlags();
             // Cancel in-flight thumb jobs & bump thumbViewGen so shifted indices never receive stale covers.
-            // Enqueue only the visible window (never thousands of off-screen search matches at once!).
+            // Windowed skip applies only while a search query is active (FrameTick drives lazy search loading).
             {
                 std::lock_guard<std::mutex> lock(thumbResMtx);
                 thumbCompleted.clear();
             }
             int vs = 0, ve = 0;
             GetVisibleThumbRange(vs, ve);
-            int winLo = std::max(0, vs - 5);
-            int winHi = std::min((int)thumbCells.size() - 1, ve + 15);
-            std::vector<bool> skip(thumbCells.size(), true);
-            for (int i = winLo; i <= winHi; i++) {
-                skip[i] = (thumbCells[i].frame != nullptr);
+            std::vector<bool> skip;
+            if (!searchQuery.empty()) {
+                int winLo = std::max(0, vs - 5);
+                int winHi = std::min((int)thumbCells.size() - 1, ve + 15);
+                skip.assign(thumbCells.size(), true);
+                for (int i = winLo; i <= winHi; i++) {
+                    skip[i] = (thumbCells[i].frame != nullptr);
+                }
+            } else {
+                skip.resize(thumbCells.size(), false);
+                for (size_t i = 0; i < thumbCells.size(); i++) {
+                    skip[i] = (thumbCells[i].frame != nullptr);
+                }
             }
             lastSearchThumbVisStart = -1;
             lastSearchThumbVisEnd = -1;

@@ -384,22 +384,28 @@ bool CopySampleToBgra(IMFSample* sample, const WebmFormatInfo& fmt, DecodedFrame
             ? (size_t)fmt.codedW * 4
             : (size_t)((fmt.codedW + 1) & ~1) * (isP010 ? 2u : 1u);
         pitch = (fmt.defaultStride != 0) ? fmt.defaultStride : (LONG)defaultRow;
-        size_t absPitch = (size_t)(pitch < 0 ? -pitch : pitch);
-        if (absPitch < minRow || absPitch * totalRows > (size_t)curLen) {
-            if (defaultRow * totalRows <= (size_t)curLen && defaultRow >= minRow) {
-                pitch = (LONG)defaultRow;
-            } else if (minRow * totalRows <= (size_t)curLen) {
-                pitch = (LONG)minRow;
+        const bool bottomUp = (isRgb32 && pitch < 0);
+        const size_t reqRows = bottomUp ? (size_t)fmt.codedH : totalRows;
+        const int64_t pitch64 = (int64_t)pitch;
+        size_t absPitch = (size_t)(pitch64 < 0 ? -pitch64 : pitch64);
+        if (absPitch < minRow || absPitch * reqRows > (size_t)curLen) {
+            if (defaultRow >= minRow && defaultRow * reqRows <= (size_t)curLen) {
+                pitch = bottomUp ? -(LONG)defaultRow : (LONG)defaultRow;
+            } else if (minRow * reqRows <= (size_t)curLen) {
+                pitch = bottomUp ? -(LONG)minRow : (LONG)minRow;
             } else {
                 buf->Unlock();
                 return false;
             }
         }
-        scan0 = (isRgb32 && pitch < 0) ? (raw + (size_t)(fmt.codedH - 1) * (size_t)(-pitch)) : raw;
+        const int64_t finalPitch64 = (int64_t)pitch;
+        const size_t finalAbsPitch = (size_t)(finalPitch64 < 0 ? -finalPitch64 : finalPitch64);
+        scan0 = bottomUp ? (raw + (size_t)(fmt.codedH - 1) * finalAbsPitch) : raw;
     }
 
     if (isRgb32) {
-        const size_t absPitch = (size_t)(pitch < 0 ? -pitch : pitch);
+        const int64_t p64 = (int64_t)pitch;
+        const size_t absPitch = (size_t)(p64 < 0 ? -p64 : p64);
         if (absPitch < minRow) {
             if (locked2d) buf2d->Unlock2D();
             else if (locked1d) buf->Unlock();
@@ -511,9 +517,12 @@ struct WebmAnimStream::Impl {
 
     bool RebuildReader(std::string& errOut) {
         lastTs100ns = -1;
-        return CreateWebmReader(rawBytes->data(), rawBytes->size(),
-                                memStream, byteStream, reader,
-                                fmt, defaultDelayMs, errOut);
+        if (!CreateWebmReader(rawBytes->data(), rawBytes->size(),
+                              memStream, byteStream, reader,
+                              fmt, defaultDelayMs, errOut)) {
+            return false;
+        }
+        return ValidateWebmDims(fmt, 16384, errOut);
     }
 };
 
