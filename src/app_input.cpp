@@ -343,6 +343,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     SetCursorHidden(false);
     {
         ModalAnimGuard animGuard(*this);
+        SetForegroundWindow(hwnd);
         TrackPopupMenu(m, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
     }
     DestroyMenu(m);
@@ -385,6 +386,7 @@ void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
     UINT cmd = 0;
     {
         ModalAnimGuard animGuard(*this);
+        SetForegroundWindow(hwnd);
         cmd = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
     }
     DestroyMenu(m);
@@ -468,6 +470,7 @@ void ViewerApp::HandleCommand(UINT id) {
         case IDM_COPY_PATH: CopyCurrentName(true); break;
         case IDM_DELETE_RECYCLE: DeleteCurrentTarget(); break;
         case IDM_IMPORT_CONFIG: {
+            ModalAnimGuard animGuard(*this);
             std::wstring p;
             if (mm::PickOpenIniFile(hwnd, p)) {
                 if (mm::LoadConfigIni(p, cfg)) {
@@ -482,6 +485,7 @@ void ViewerApp::HandleCommand(UINT id) {
             break;
         }
         case IDM_EXPORT_CONFIG: {
+            ModalAnimGuard animGuard(*this);
             SaveWindowPlacementToConfig();
             std::wstring p;
             if (mm::PickSaveIniFile(hwnd, p, L"MangaMeeyaX64_config.ini")) {
@@ -491,6 +495,7 @@ void ViewerApp::HandleCommand(UINT id) {
             break;
         }
         case IDM_IMPORT_LEGACY: {
+            ModalAnimGuard animGuard(*this);
             std::wstring p;
             if (mm::PickOpenIniFile(hwnd, p, L"Import Legacy MangaMeeya.ini")) {
                 std::string summary;
@@ -512,6 +517,7 @@ void ViewerApp::HandleCommand(UINT id) {
             break;
         }
         case IDM_REGISTER_SHELL: {
+            ModalAnimGuard animGuard(*this);
             wchar_t exePath[MAX_PATH * 2]{};
             GetModuleFileNameW(nullptr, exePath, (DWORD)(sizeof(exePath) / sizeof(wchar_t)));
             std::string err;
@@ -524,6 +530,7 @@ void ViewerApp::HandleCommand(UINT id) {
             break;
         }
         case IDM_UNREGISTER_SHELL: {
+            ModalAnimGuard animGuard(*this);
             std::string err;
             if (mm::UnregisterShellContextMenu(err)) {
                 MessageBoxW(hwnd, L"Removed MangaMeeyaX64 Explorer context menu entries.",
@@ -1085,6 +1092,7 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
                 if (!thumb.items.empty()) SelectThumbIndex(0);
             } else if (!doc.pages.empty()) {
                 CancelAllScrolls();
+                webtoonPageLockedToStep = false;
                 currentPage = 0;
                 scrollY = 0.0;
                 AnchorPageScroll();
@@ -1098,12 +1106,13 @@ void ViewerApp::ExecutePadAction(int action, bool isRepeat) {
                 if (!thumb.items.empty()) SelectThumbIndex((int)thumb.items.size() - 1);
             } else if (!doc.pages.empty()) {
                 CancelAllScrolls();
+                webtoonPageLockedToStep = false;
+                currentPage = (int)doc.pages.size() - 1;
                 if (webtoonMode) {
                     double maxX = 0.0, maxY = 0.0;
                     GetScrollBounds(maxX, maxY);
                     scrollY = maxY;
                 } else {
-                    currentPage = (int)doc.pages.size() - 1;
                     AnchorPageScroll();
                 }
                 SchedulePrefetch();
@@ -1379,6 +1388,7 @@ void ViewerApp::UpdateGamepadModal(double now, double frameDt) {
     if (mm::IsSettingsCapturingKeybind()) {
         ReleaseGamepadMouseLeft();
         pad.modalWheelAccum = 0.0;
+        if (gp.btnB) SendVirtualKeyTap(VK_ESCAPE);
         return;
     }
     if (gp.rightStickActive) {
@@ -2175,23 +2185,29 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     }
     if (mm::MatchesKeybind(c.kbFirstPage, vk, ctrlDown, shiftDown, altDown)) {
         app.CancelAllScrolls();
+        app.webtoonPageLockedToStep = false;
         app.currentPage = 0;
         app.scrollY = 0.0;
         app.AnchorPageScroll();
         app.SchedulePrefetch();
+        app.UpdateWindowTitle();
         app.dirty = true;
         return 0;
     }
     if (mm::MatchesKeybind(c.kbLastPage, vk, ctrlDown, shiftDown, altDown)) {
         app.CancelAllScrolls();
+        app.webtoonPageLockedToStep = false;
+        if (!app.doc.pages.empty()) {
+            app.currentPage = (int)app.doc.pages.size() - 1;
+        }
         if (app.webtoonMode) {
             app.GetScrollBounds(maxX, maxY);
             app.scrollY = maxY;
         } else if (!app.doc.pages.empty()) {
-            app.currentPage = (int)app.doc.pages.size() - 1;
             app.AnchorPageScroll();
         }
         app.SchedulePrefetch();
+        app.UpdateWindowTitle();
         app.dirty = true;
         return 0;
     }
