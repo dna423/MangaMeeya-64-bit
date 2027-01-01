@@ -11,6 +11,7 @@
 #include "thumb_browser.h"
 #include "thumb_search.h"
 #include "thumb_store.h"
+#include "webm_decoder.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -71,6 +72,7 @@ enum MenuCmd : UINT {
     IDM_SIDEBAR_SHOW = 1039,
     IDM_FAVORITES_VIEW = 1040,
     IDM_TOGGLE_FAVORITE = 1041,
+    IDM_ROTATE_CCW = 1042,
 };
 
 constexpr UINT WM_APP_PAGE_DECODED = WM_APP + 10;
@@ -78,6 +80,7 @@ constexpr UINT WM_APP_THUMB_DECODED = WM_APP + 11;
 constexpr UINT WM_APP_SEARCH_BATCH = WM_APP + 12;
 constexpr UINT WM_APP_SEARCH_READINGS = WM_APP + 13;
 constexpr UINT IDC_THUMB_SEARCH_EDIT = 4001;
+constexpr UINT_PTR kAnimModalTimerId = 9101;
 constexpr ULONG_PTR kCopyDataOpenTag = 0x4D4D5836UL; // "MMX6"
 constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\MangaMeeyaX64_SingleInstance";
 constexpr double kFullscreenCursorHideSec = 5.0;
@@ -141,6 +144,7 @@ struct EarlyPreloadState {
     std::wstring containerPath;
     std::wstring parentDir;
     std::vector<std::wstring> filePaths;
+    std::vector<std::pair<uint64_t, uint64_t>> fileMetas;
     std::vector<mm::ArchiveEntry> arcEntries;
     uint64_t arcFileSize = 0;
     uint64_t arcMtimeUtc = 0;
@@ -221,6 +225,7 @@ public:
     mm::DirSearchTable crawledDirTable;
     std::vector<mm::CompactSearchEntry> crawledSubEntries;
     std::unordered_map<int, std::shared_ptr<mm::DecodedFrame>> crawledSubFrameCache;
+    std::deque<int> crawledSubFrameLru;
     struct FavIndexSnapshot {
         uint64_t gen = 0;
         std::vector<mm::ThumbItem> items;
@@ -277,8 +282,25 @@ public:
     ViewerDoc doc;
     int currentPage = 0;
     bool webtoonMode = false;
+    bool webtoonManualMode = false;
     bool webtoonAutoTriggered = false;
     bool webtoonPageLockedToStep = false; // Prevents FrameTick midY sync from snapping past short (<vh/2) pages after StepPage
+    std::shared_ptr<EarlyPreloadState> pendingPreloadSiblings;
+    uint64_t pendingPreloadDocGen = 0;
+    static constexpr int kMaxAnimTracks = 8;
+    struct AnimTrack {
+        uint64_t pageKey = 0;
+        int pageIndex = -1;
+        int frameIdx = 0;
+        double nextFrameSec = 0.0;
+        std::unique_ptr<mm::WebpAnimStream> stream;
+        std::unique_ptr<mm::WebmAnimStream> webmStream;
+        mm::DecodedFrame streamFrame;
+        int streamSerial = 0;
+    };
+    AnimTrack animTracks[kMaxAnimTracks];
+    int modalAnimDepth = 0;
+    bool inModalRender = false;
     double userZoom = 1.0;
     double scrollX = 0.0;
     double scrollY = 0.0;
@@ -371,6 +393,7 @@ public:
     bool OpenPath(const std::wstring& rawPath, bool startAtLastPage = false, bool allowNestedFallback = true, bool enterNestedOnReverse = true);
     bool OpenFromPreload(const EarlyPreloadState& pre);
     bool OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs = false, bool enterNestedFromOuter = false);
+    void RotateCurrentPage(int delta);
     void RotateCurrentPageCW();
     void StepPage(int delta, bool allowContinuous = true);
     void ScheduleThumbArchivePreloads();
@@ -444,6 +467,13 @@ public:
     void UpdateWindowTitle();
     std::wstring BuildOsdText(double nowSec) const;
     bool HasPendingOsdTimer(double nowSec) const;
+    double AnimNextWaitMs(double nowSec) const;
+    void ResetAnimTrack(int slot);
+    void ResetAllAnimTracks();
+    void StepAnimations(double nowSec);
+    void BeginModalAnim();
+    void EndModalAnim();
+    void RenderCurrentFrameOnly(double nowSec);
     void FrameTick();
 
     // 3d. Menus, Window State, Cursor Auto-Hide & Gamepad (src/app_input.cpp)

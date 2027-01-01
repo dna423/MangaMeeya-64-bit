@@ -68,6 +68,8 @@ bool ReadFileUtf8(const std::wstring& path, std::string& out) {
     return true;
 }
 
+} // namespace
+
 void ClampConfig(AppConfig& c) {
     c.scaleMode = std::clamp(c.scaleMode, 0, 2);
     c.origin = std::clamp(c.origin, 0, 1);
@@ -90,10 +92,10 @@ void ClampConfig(AppConfig& c) {
     c.winMaximized = std::clamp(c.winMaximized, 0, 1);
     c.allowMultiInstance = std::clamp(c.allowMultiInstance, 0, 1);
     c.scrollUnit = std::clamp(c.scrollUnit, 0, 2);
-    c.keyBoardHScrollSpeed = std::max(1, c.keyBoardHScrollSpeed);
-    c.keyBoardVScrollSpeed = std::max(1, c.keyBoardVScrollSpeed);
-    c.mouseWheelHScrollSpeed = std::max(1, c.mouseWheelHScrollSpeed);
-    c.mouseWheelVScrollSpeed = std::max(1, c.mouseWheelVScrollSpeed);
+    c.keyBoardHScrollSpeed = std::clamp(c.keyBoardHScrollSpeed, 1, 10000);
+    c.keyBoardVScrollSpeed = std::clamp(c.keyBoardVScrollSpeed, 1, 10000);
+    c.mouseWheelHScrollSpeed = std::clamp(c.mouseWheelHScrollSpeed, 1, 10000);
+    c.mouseWheelVScrollSpeed = std::clamp(c.mouseWheelVScrollSpeed, 1, 10000);
     c.smoothScrollAccel = std::max(100.0, c.smoothScrollAccel);
     c.smoothScrollSpeed = std::max(0.0, c.smoothScrollSpeed);
     c.maxSpeedPxPerSec = std::max(0.0, c.maxSpeedPxPerSec);
@@ -101,15 +103,15 @@ void ClampConfig(AppConfig& c) {
     c.holdDelayMs = std::clamp(c.holdDelayMs, 0, 2000);
     c.mangaHoldSpeedPxPerSec = std::max(100.0, c.mangaHoldSpeedPxPerSec);
     c.webtoonFitWidthPct = std::clamp(c.webtoonFitWidthPct, 25, 100);
-    c.webtoonScrollStepPct = std::clamp(c.webtoonScrollStepPct, 1, 500);
-    c.webtoonWheelStepPct = std::clamp(c.webtoonWheelStepPct, 1, 500);
+    c.wtScrollUnit = std::clamp(c.wtScrollUnit, 0, 2);
+    c.webtoonScrollStepPct = std::clamp(c.webtoonScrollStepPct, 1, c.wtScrollUnit == 2 ? 10000 : 500);
+    c.webtoonWheelStepPct = std::clamp(c.webtoonWheelStepPct, 1, c.wtScrollUnit == 2 ? 10000 : 500);
     c.webtoonHoldSpeedPxPerSec = std::max(100.0, c.webtoonHoldSpeedPxPerSec);
     c.webtoonGapPx = std::clamp(c.webtoonGapPx, 0, 200);
     c.wtSmoothScroll = std::clamp(c.wtSmoothScroll, 0, 1);
     c.wtSmoothScrollAccel = std::max(100.0, c.wtSmoothScrollAccel);
     c.wtMaxSpeedPxPerSec = std::max(0.0, c.wtMaxSpeedPxPerSec);
-    c.wtScrollUnit = std::clamp(c.wtScrollUnit, 0, 2);
-    c.wtKeyBoardHScrollSpeed = std::max(1, c.wtKeyBoardHScrollSpeed);
+    c.wtKeyBoardHScrollSpeed = std::clamp(c.wtKeyBoardHScrollSpeed, 1, c.wtScrollUnit == 2 ? 10000 : 500);
     c.wtHoldToScrollEnabled = std::clamp(c.wtHoldToScrollEnabled, 0, 1);
     c.wtHoldDelayMs = std::clamp(c.wtHoldDelayMs, 0, 2000);
     c.gestureThresholdPx = std::clamp(c.gestureThresholdPx, 10, 200);
@@ -130,11 +132,11 @@ void ClampConfig(AppConfig& c) {
     c.thumbColumn = std::clamp(c.thumbColumn, 1, 20);
     c.thumbWidth = std::clamp(c.thumbWidth, 48, 1024);
     c.thumbHeight = std::clamp(c.thumbHeight, 48, 1024);
-    c.thumbScrollSpeedPct = std::clamp(c.thumbScrollSpeedPct, 1, 100);
+    c.thScrollUnit = std::clamp(c.thScrollUnit, 0, 2);
+    c.thumbScrollSpeedPct = std::clamp(c.thumbScrollSpeedPct, 1, c.thScrollUnit == 2 ? 10000 : 100);
     c.thSmoothScroll = std::clamp(c.thSmoothScroll, 0, 1);
     c.thSmoothScrollAccel = std::clamp(c.thSmoothScrollAccel, 100.0, 500000.0);
     c.thMaxSpeedPxPerSec = std::max(0.0, c.thMaxSpeedPxPerSec);
-    c.thScrollUnit = std::clamp(c.thScrollUnit, 0, 2);
     c.thumbSearchSubfolders = std::clamp(c.thumbSearchSubfolders, 0, 1);
     c.startInFavorites = std::clamp(c.startInFavorites, 0, 1);
     c.cacheDecodedMB = std::clamp(c.cacheDecodedMB, 64, 16384);
@@ -144,6 +146,8 @@ void ClampConfig(AppConfig& c) {
     c.warmParentThumbs = std::clamp(c.warmParentThumbs, 0, 1);
     c.solidSinglePassMaxMB = std::clamp(c.solidSinglePassMaxMB, 16, 1024);
 }
+
+namespace {
 
 struct KeyNameEntry {
     uint32_t vk;
@@ -310,8 +314,10 @@ void ResetDefaultKeybinds(AppConfig& cfg) {
     cfg.kbImageProps    = def.kbImageProps;
     cfg.kbCopyName      = def.kbCopyName;
     cfg.kbDeleteFile    = def.kbDeleteFile;
-    cfg.kbRotateCW      = def.kbRotateCW;
+    cfg.kbRotateCW       = def.kbRotateCW;
+    cfg.kbRotateCCW      = def.kbRotateCCW;
     cfg.kbToggleFavorite = def.kbToggleFavorite;
+    cfg.kbSearch         = def.kbSearch;
 }
 
 void ResetDefaultControllerBindings(AppConfig& cfg) {
@@ -473,7 +479,9 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "copyName") cfg.kbCopyName = kb;
             else if (key == "deleteFile") cfg.kbDeleteFile = kb;
             else if (key == "rotateCW") cfg.kbRotateCW = kb;
+            else if (key == "rotateCCW") cfg.kbRotateCCW = kb;
             else if (key == "toggleFavorite") cfg.kbToggleFavorite = kb;
+            else if (key == "search") cfg.kbSearch = kb;
         } else if (section == "Favorites") {
             if (key.rfind("item", 0) == 0 && !val.empty()) {
                 std::wstring wp = Utf8ToWide(val);
@@ -509,9 +517,9 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
 }
 
 bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
-    char buf[6144]{};
-    int n = std::snprintf(
-        buf, sizeof(buf),
+    AppConfig c = cfg;
+    ClampConfig(c);
+    static const char* kFmt =
         "; MangaMeeyaX64 configuration\r\n"
         "[Viewport]\r\n"
         "scaleMode=%d\r\n"
@@ -617,7 +625,9 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "copyName=%s\r\n"
         "deleteFile=%s\r\n"
         "rotateCW=%s\r\n"
+        "rotateCCW=%s\r\n"
         "toggleFavorite=%s\r\n"
+        "search=%s\r\n"
         "\r\n[Controller]\r\n"
         "stickMaxSpeed=%.1f\r\n"
         "stickAccel=%.1f\r\n"
@@ -640,59 +650,69 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "dpadUp=%d\r\n"
         "dpadDown=%d\r\n"
         "dpadLeft=%d\r\n"
-        "dpadRight=%d\r\n",
-        cfg.scaleMode, cfg.origin, cfg.viewingPosition, cfg.centering, cfg.autoRead, cfg.continuousBrowsing,
-        cfg.linearLightLanczos, cfg.antiRinging, cfg.bgColorRgb & 0xFFFFFFu, cfg.startFullscreen,
-        cfg.showOsd, cfg.osdFontSize, cfg.scrubBarEdge, cfg.imageSidebarMode, cfg.twoPageMode, cfg.twoPageRtl, cfg.twoPageCoverSingle, cfg.twoPageGapPx,
-        cfg.winX, cfg.winY, cfg.winW, cfg.winH, cfg.winMaximized, cfg.allowMultiInstance,
-        cfg.smoothScroll, cfg.smoothScrollSpeed, cfg.smoothScrollAccel, cfg.maxSpeedPxPerSec,
-        cfg.scrollUnit, cfg.keyBoardHScrollSpeed, cfg.keyBoardVScrollSpeed,
-        cfg.mouseWheelHScrollSpeed, cfg.mouseWheelVScrollSpeed,
-        cfg.holdToScrollEnabled, cfg.holdDelayMs, cfg.mangaHoldSpeedPxPerSec,
-        cfg.gestureThresholdPx, cfg.gamepadEnabled,
-        cfg.autoWebtoonRatio, cfg.webtoonFitWidthPct, cfg.webtoonScrollStepPct,
-        cfg.webtoonWheelStepPct, cfg.webtoonHoldSpeedPxPerSec, cfg.webtoonGapPx,
-        cfg.wtSmoothScroll, cfg.wtSmoothScrollAccel, cfg.wtMaxSpeedPxPerSec,
-        cfg.wtScrollUnit, cfg.wtKeyBoardHScrollSpeed, cfg.wtHoldToScrollEnabled, cfg.wtHoldDelayMs,
-        cfg.thumbColumn, cfg.thumbWidth, cfg.thumbHeight, cfg.thumbNameMode, cfg.thumbScrollSpeedPct,
-        cfg.thSmoothScroll, cfg.thSmoothScrollAccel, cfg.thMaxSpeedPxPerSec, cfg.thScrollUnit, cfg.thumbSearchSubfolders, cfg.startInFavorites,
-        cfg.prepageForward, cfg.prepageBackward, cfg.prepageDebounceMs,
-        cfg.cacheDecodedMB, cfg.cacheVramMB, cfg.cacheCompressedMB, cfg.maxDecodeEdge,
-        cfg.thumbPreloadPages, cfg.warmParentThumbs, cfg.solidSinglePassMaxMB,
-        cfg.portableCache, cfg.debugLog,
-        FormatKeybind(cfg.kbNextPage).c_str(),
-        FormatKeybind(cfg.kbPrevPage).c_str(),
-        FormatKeybind(cfg.kbScrollDown).c_str(),
-        FormatKeybind(cfg.kbScrollUp).c_str(),
-        FormatKeybind(cfg.kbNextContainer).c_str(),
-        FormatKeybind(cfg.kbPrevContainer).c_str(),
-        FormatKeybind(cfg.kbPageJumpFwd).c_str(),
-        FormatKeybind(cfg.kbPageJumpBack).c_str(),
-        FormatKeybind(cfg.kbFirstPage).c_str(),
-        FormatKeybind(cfg.kbLastPage).c_str(),
-        FormatKeybind(cfg.kbDrillUp).c_str(),
-        FormatKeybind(cfg.kbToggleThumbs).c_str(),
-        FormatKeybind(cfg.kbFullscreen).c_str(),
-        FormatKeybind(cfg.kbToggleWebtoon).c_str(),
-        FormatKeybind(cfg.kbToggleTwoPage).c_str(),
-        FormatKeybind(cfg.kbToggleLinear).c_str(),
-        FormatKeybind(cfg.kbScaleOrig).c_str(),
-        FormatKeybind(cfg.kbScaleFitW).c_str(),
-        FormatKeybind(cfg.kbScaleFitWin).c_str(),
-        FormatKeybind(cfg.kbImageProps).c_str(),
-        FormatKeybind(cfg.kbCopyName).c_str(),
-        FormatKeybind(cfg.kbDeleteFile).c_str(),
-        FormatKeybind(cfg.kbRotateCW).c_str(),
-        FormatKeybind(cfg.kbToggleFavorite).c_str(),
-        cfg.padStickMaxSpeed, cfg.padStickAccel, cfg.padStickDeadzone, cfg.padStickXMode,
-        cfg.padAllowDiagonals,
-        cfg.padDpadScrollPct, cfg.padDpadAccel, cfg.padDpadMaxSpeed,
-        cfg.padBtnA, cfg.padBtnB, cfg.padBtnX, cfg.padBtnY,
-        cfg.padBtnLB, cfg.padBtnRB, cfg.padBtnLT, cfg.padBtnRT,
-        cfg.padBtnStart, cfg.padBtnBack,
-        cfg.padDpadUp, cfg.padDpadDown, cfg.padDpadLeft, cfg.padDpadRight);
-    if (n <= 0) return false;
-    std::string out(buf, (size_t)n);
+        "dpadRight=%d\r\n";
+    auto fmtAll = [&](char* dst, size_t cap) -> int {
+        return std::snprintf(
+            dst, cap, kFmt,
+            c.scaleMode, c.origin, c.viewingPosition, c.centering, c.autoRead, c.continuousBrowsing,
+            c.linearLightLanczos, c.antiRinging, c.bgColorRgb & 0xFFFFFFu, c.startFullscreen,
+            c.showOsd, c.osdFontSize, c.scrubBarEdge, c.imageSidebarMode, c.twoPageMode, c.twoPageRtl, c.twoPageCoverSingle, c.twoPageGapPx,
+            c.winX, c.winY, c.winW, c.winH, c.winMaximized, c.allowMultiInstance,
+            c.smoothScroll, c.smoothScrollSpeed, c.smoothScrollAccel, c.maxSpeedPxPerSec,
+            c.scrollUnit, c.keyBoardHScrollSpeed, c.keyBoardVScrollSpeed,
+            c.mouseWheelHScrollSpeed, c.mouseWheelVScrollSpeed,
+            c.holdToScrollEnabled, c.holdDelayMs, c.mangaHoldSpeedPxPerSec,
+            c.gestureThresholdPx, c.gamepadEnabled,
+            c.autoWebtoonRatio, c.webtoonFitWidthPct, c.webtoonScrollStepPct,
+            c.webtoonWheelStepPct, c.webtoonHoldSpeedPxPerSec, c.webtoonGapPx,
+            c.wtSmoothScroll, c.wtSmoothScrollAccel, c.wtMaxSpeedPxPerSec,
+            c.wtScrollUnit, c.wtKeyBoardHScrollSpeed, c.wtHoldToScrollEnabled, c.wtHoldDelayMs,
+            c.thumbColumn, c.thumbWidth, c.thumbHeight, c.thumbNameMode, c.thumbScrollSpeedPct,
+            c.thSmoothScroll, c.thSmoothScrollAccel, c.thMaxSpeedPxPerSec, c.thScrollUnit, c.thumbSearchSubfolders, c.startInFavorites,
+            c.prepageForward, c.prepageBackward, c.prepageDebounceMs,
+            c.cacheDecodedMB, c.cacheVramMB, c.cacheCompressedMB, c.maxDecodeEdge,
+            c.thumbPreloadPages, c.warmParentThumbs, c.solidSinglePassMaxMB,
+            c.portableCache, c.debugLog,
+            FormatKeybind(c.kbNextPage).c_str(),
+            FormatKeybind(c.kbPrevPage).c_str(),
+            FormatKeybind(c.kbScrollDown).c_str(),
+            FormatKeybind(c.kbScrollUp).c_str(),
+            FormatKeybind(c.kbNextContainer).c_str(),
+            FormatKeybind(c.kbPrevContainer).c_str(),
+            FormatKeybind(c.kbPageJumpFwd).c_str(),
+            FormatKeybind(c.kbPageJumpBack).c_str(),
+            FormatKeybind(c.kbFirstPage).c_str(),
+            FormatKeybind(c.kbLastPage).c_str(),
+            FormatKeybind(c.kbDrillUp).c_str(),
+            FormatKeybind(c.kbToggleThumbs).c_str(),
+            FormatKeybind(c.kbFullscreen).c_str(),
+            FormatKeybind(c.kbToggleWebtoon).c_str(),
+            FormatKeybind(c.kbToggleTwoPage).c_str(),
+            FormatKeybind(c.kbToggleLinear).c_str(),
+            FormatKeybind(c.kbScaleOrig).c_str(),
+            FormatKeybind(c.kbScaleFitW).c_str(),
+            FormatKeybind(c.kbScaleFitWin).c_str(),
+            FormatKeybind(c.kbImageProps).c_str(),
+            FormatKeybind(c.kbCopyName).c_str(),
+            FormatKeybind(c.kbDeleteFile).c_str(),
+            FormatKeybind(c.kbRotateCW).c_str(),
+            FormatKeybind(c.kbRotateCCW).c_str(),
+            FormatKeybind(c.kbToggleFavorite).c_str(),
+            FormatKeybind(c.kbSearch).c_str(),
+            c.padStickMaxSpeed, c.padStickAccel, c.padStickDeadzone, c.padStickXMode,
+            c.padAllowDiagonals,
+            c.padDpadScrollPct, c.padDpadAccel, c.padDpadMaxSpeed,
+            c.padBtnA, c.padBtnB, c.padBtnX, c.padBtnY,
+            c.padBtnLB, c.padBtnRB, c.padBtnLT, c.padBtnRT,
+            c.padBtnStart, c.padBtnBack,
+            c.padDpadUp, c.padDpadDown, c.padDpadLeft, c.padDpadRight);
+    };
+    int needed = fmtAll(nullptr, 0);
+    if (needed <= 0) return false;
+    std::string out((size_t)needed, '\0');
+    int writtenLen = fmtAll(out.data(), (size_t)needed + 1);
+    if (writtenLen <= 0 || writtenLen > needed) return false;
+    out.resize((size_t)writtenLen);
     out += "\r\n[Favorites]\r\n";
     out += "count=" + std::to_string(cfg.favoritePaths.size()) + "\r\n";
     for (size_t i = 0; i < cfg.favoritePaths.size(); i++) {

@@ -202,7 +202,9 @@ constexpr KeybindFieldDesc kKeybindFields[] = {
     { L"Copy archive name",   &AppConfig::kbCopyName },
     { L"Recycle loose image", &AppConfig::kbDeleteFile },
     { L"Rotate 90\u00B0 CW",  &AppConfig::kbRotateCW },
+    { L"Rotate 90\u00B0 CCW", &AppConfig::kbRotateCCW },
     { L"Toggle favorite",     &AppConfig::kbToggleFavorite },
+    { L"Search thumbnails",   &AppConfig::kbSearch },
 };
 constexpr int kKeybindCount = (int)(sizeof(kKeybindFields) / sizeof(kKeybindFields[0]));
 
@@ -661,6 +663,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     case IDC_S_OK:
                     case IDOK:
                         ReadSettingsControls(hwnd, st->working, st->scrollProfile);
+                        ClampConfig(st->working);
                         st->accepted = true;
                         st->done = true;
                         return 0;
@@ -683,6 +686,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     case IDC_S_EXPORT: {
                         ReadSettingsControls(hwnd, st->working, st->scrollProfile);
+                        ClampConfig(st->working);
                         std::wstring p;
                         if (PickSaveIniFile(hwnd, p, L"MangaMeeyaX64_config.ini")) {
                             if (SaveConfigIni(p, st->working)) {
@@ -1073,19 +1077,19 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     AddTabHelpBadge(st, 3, bold, mx + 291, my,
                     L"Graphics card memory holding crisp resized pictures so scrolling stays sharp and shimmer-free.");
 
-    // --- Tab 4: Keybinds (22 actions, 2 columns x 11 rows) ---
+    // --- Tab 4: Keybinds (26 actions, 2 columns x 13 rows) ---
     AddTabCtrl(st, 4, font, L"STATIC",
-               L"Click a key button and press your new shortcut (Esc cancels). Mouse: L=next, R=prev, X1/X2=menu.",
-               0, px + 4, py + 8, pw - 150, 22);
+               L"Click a key button and press your new shortcut (Esc cancels).\nMouse: L=next, R=prev, X1/X2=menu.",
+               0, px + 4, py + 2, pw - 142, 36);
     AddTabCtrl(st, 4, font, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
-               px + pw - 130, py + 4, 126, 26, IDC_S_KB_RESET);
+               px + pw - 130, py + 5, 126, 26, IDC_S_KB_RESET);
 
     int colW = (pw - 18) / 2;
     for (int i = 0; i < kKeybindCount; i++) {
-        int col = i / 12;
-        int row = i % 12;
+        int col = i / 13;
+        int row = i % 13;
         int bx = px + 4 + col * (colW + 14);
-        int by = py + 38 + row * 31;
+        int by = py + 46 + row * 30;
         AddTabCtrl(st, 4, font, L"STATIC", kKeybindFields[i].label, 0, bx, by + 3, 146, 20);
         AddTabCtrl(st, 4, font, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP,
                    bx + 150, by, 114, 24, IDC_S_KB_BTN_BASE + i);

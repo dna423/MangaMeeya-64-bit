@@ -23,19 +23,21 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
   - **Kanji reading matching (requires Windows Japanese language pack):** Automatically detects the presence of **Microsoft Japanese IME (`IFELanguage` / `MSIME.Japan`)** in the background on launch — zero bundled dictionary bytes. When installed, `himitsu` and `ひみつ` also match Kanji titles like `秘密` (and `majo jk` matches `魔女とJK`). Resolved readings are cached persistently in `thumbs.db` (`ime_readings`). On systems without the Japanese IME, search degrades cleanly to Romaji/Hiragana/Katakana + exact Kanji text matching.
   - **Cache-safe filtering:** Keeps an immutable folder snapshot and freezes preload eviction while a query is active so typos or zero-match queries never wipe cached archives or re-upload VRAM textures.
 - **Webtoon Continuous Vertical Strip Mode (`W`):** Automatically detects or toggles seamless vertical stitching for split webtoon images, with header-only dimension probing for exact scrubber length without wasted decoding and separate **Normal** and **Webtoon** scroll physics profiles.
-- **Modern Image Formats Built In:**
+- **Modern Image & Animation Formats Built In:**
   - **JPEG / Progressive / CMYK + ICC** (`libjpeg-turbo` SIMD + `lcms2` color management)
-  - **PNG** (`libpng` + `zlib`)
-  - **WebP (static & animated)** (`libwebp` / `webpdemux`)
-  - **AVIF (8-bit & 10-bit native)** (`libavif` + statically linked `dav1d`, zero Microsoft Store extension required)
-  - **Animated GIF** (`stb_image`)
-  - **BMP / TIFF / JXR** (WIC fallback)
+  - **PNG** (`libpng` + `zlib`, with straight-alpha compositing over the configured background color)
+  - **WebP (static & animated)** (`libwebp` / `webpdemux`, with on-demand streaming playback for huge multi-hundred-frame animations so RAM stays flat instead of expanding to gigabytes)
+  - **AVIF (8-bit & 10-bit native, incl. `mif1`/`msf1`/`miaf` brands)** (`libavif` + statically linked `dav1d`, zero Microsoft Store extension required)
+  - **Animated GIF** (`stb_image` + Windows WIC fallback for truncated/quirky legacy GIFs missing a trailing `0x3B` terminator)
+  - **BMP / TIFF** (WIC fallback for TIFF)
+  - **Silent looping WebM** (Windows Media Foundation `IMFSourceReader`, **video-only — no audio or seek bar**, best-effort support for looping GIF-style clips; intentionally excluded from `File → Associate Image Extensions...`)
+  - Animations keep playing continuously across single-page view, two-page spreads, popup menus, Settings/Properties dialogs, and **visible-only Webtoon pages** (up to 8 active slots; off-screen decoders are released immediately on scroll).
 - **GPU Linear-Light Lanczos-3 Scaling (`L`):** Precompiled DXBC shaders (zero runtime `d3dcompiler_47.dll` dependency), linear-light resampling to keep manga screentones accurate, 4-tap anti-ringing, box pre-reduction above `4×`, and real neighbor halo tiling for seamless webtoons.
 - **Two-Tier LRU Cache & Smart Eviction:** Tier-1 decoded `BGRA8` RAM cache + Tier-2 compressed bytes cache, single-pass batching for solid `.7z`/`.rar` archives, sibling edge preloading for seamless `Shift+Left` / `Shift+Right` archive hopping, folder-scoped eviction with a 15-container cap (keeping head/tail warm on older containers), flat off-screen thumbnail preload eviction (both Tier-1 and Tier-2), and `SQLite WAL` thumbnail store.
 - **Smooth Damped Scrolling, Custom Scrollbars & Scrub Bar:** Velocity-continuous damped scrolling with bounded inertial release coast, rate-matched arrow-key repeat pacing (zero 144 Hz sawtooth), MangaMeeya-style **Fit Width** (no-margin cover) + **Viewing Position** presets + wide-only vertical-to-horizontal panning, independent thumbnail scroll speed, custom dark Direct2D scrollbar (always visible in Thumbnail View; `View → Sidebar`: `None` / `Auto-Hide` / `Show` in Image View), and an auto-hiding scrub/jump bar dockable to Bottom, Left, or Right (drag-to-scrub pages or `%` progress in Webtoon mode).
-- **Non-Destructive Rotate (`R`) with Persistent Memory:** Zero-copy GPU UV rotation (`0° / 90° / 180° / 270° CW`, non-Webtoon) saved separately in `rotations.txt` by content **SHA-256** — survives clearing `thumbs.db`, renaming archives, or moving drives.
+- **Non-Destructive Rotate (`R` / `Shift+R`) with Persistent Memory:** Zero-copy GPU UV rotation (`0° / 90° / 180° / 270° CW/CCW`, non-Webtoon) saved separately in `rotations.txt` by content **SHA-256** — survives clearing `thumbs.db`, renaming archives, or moving drives.
 - **Lazy XInput Gamepad Support:** Dynamically loads `xinput1_4.dll` (`xinput9_1_0.dll` fallback, zero static import) for Xbox / Steam Deck / XInput controllers. Scans empty slots only every `1.5 s` and uses `0%` CPU when disconnected or unfocused. Diagonals are locked off by default (first direction/axis wins; toggleable via **Allow diagonal inputs**), with separate stick/D-Pad sensitivity & acceleration plus remappable buttons.
-- **Tabbed Settings, Editable Keybinds & Controller Tab:** Organized into **General**, **Smooth Scroll** (with nested **Normal | Webtoon | Thumbnails** tabs and session-remembered tab/profile), **Webtoon**, **Memory**, **Keybinds** (24 shortcuts with press-a-key capture), and **Controller** tabs.
+- **Tabbed Settings, Editable Keybinds & Controller Tab:** Organized into **General**, **Smooth Scroll** (with nested **Normal | Webtoon | Thumbnails** tabs, unit-aware Literal Pixels limits up to 10,000 px, and session-remembered tab/profile), **Webtoon**, **Memory**, **Keybinds** (26 shortcuts including rebindable `Shift+R` and `Ctrl+F` with press-a-key capture), and **Controller** tabs.
 - **Fast Cold Launch (~230–260 ms to First Image):** Parallel Page 0 preload + split `D3D11CreateDevice` / `AttachWindow` init, lazy SQLite open on `ImageView` launches, and one-shot `Present(0, 0)` on Frame 1. Includes a permanent `--profile-startup` flag for benchmarking.
 - **Clean Windows Integration:**
   - Right-click Explorer context menu for **archives & folders** (`File → Register Explorer Context Menu`); opening, dragging, or pressing `Enter` on a folder always enters Thumbnail View directly.
@@ -49,7 +51,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 
 ## Download & Quick Start
 
-Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.0.0`)**](../../releases):
+Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.25`)**](../../releases):
 
 1. Extract `MangaMeeyaX64.zip` anywhere.
 2. Run `MangaMeeyaX64.exe`.
@@ -70,13 +72,13 @@ Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.0.0`)**](
 | Add / Remove Favorite | `X` (or right-click folder/archive in Thumbnail View) |
 | View Favorites | `View → Favorites` |
 | Scroll Page / Strip (pans wide-only spreads horizontally) | `Up` / `Down`, `Mouse Wheel` |
-| Zoom | `Ctrl + Mouse Wheel` |
+| Zoom | `Ctrl + Mouse Wheel` (cursor-anchored; fast bilinear preview while zooming) |
 | Folder / Outer Archive Thumbnails / Favorites (drill up) | `Backspace` (or right-drag Down from Archive/Folder Thumbs) |
 | Archive / Folder Image Thumbnails | `F5` (or right-drag Down in Image View; toggles back in Archive Thumbs) |
 | Fullscreen | `F` / `F11` (or right-drag Up; auto-hides cursor after 5 s) |
 | Two-Page Spread (`RTL`/`LTR`) | `D` |
 | Webtoon Strip Mode | `W` |
-| Rotate 90° CW (saved per image hash; non-Webtoon) | `R` |
+| Rotate 90° CW / CCW (saved per image hash; non-Webtoon) | `R` / `Shift + R` |
 | Original / Fit Width / Fit Window | `1` / `2` / `3` |
 | Toggle Linear-Light Lanczos-3 | `L` |
 | Image Properties | `I` |

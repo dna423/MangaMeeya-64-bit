@@ -97,6 +97,8 @@ void Log(LogLevel level, std::string_view msg) {
     if (g_logHandle != INVALID_HANDLE_VALUE) {
         if (g_maxBytes > 0 && g_bytesWritten + line.size() > g_maxBytes) {
             CloseHandle(g_logHandle);
+            std::wstring prevPath = g_logPath + L".prev";
+            MoveFileExW(g_logPath.c_str(), prevPath.c_str(), MOVEFILE_REPLACE_EXISTING);
             g_logHandle = CreateFileW(
                 g_logPath.c_str(),
                 GENERIC_WRITE,

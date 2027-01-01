@@ -299,6 +299,7 @@ struct ThumbStore::Impl {
     uint64_t flushSeqRequested = 0;
     uint64_t flushSeqCompleted = 0;
     std::atomic<bool> stopWriter{ false };
+    std::atomic<bool> ready{ false };
     std::thread writerThread;
 
     // Telemetry
@@ -542,12 +543,14 @@ bool ThumbStore::Open(const std::wstring& dbPath, uint64_t maxStoreBytes) {
 
     impl_->stopWriter = false;
     impl_->writerThread = std::thread([this]() { impl_->WriterLoop(); });
+    impl_->ready.store(true, std::memory_order_release);
     LogFmt(LogLevel::Info, "ThumbStore opened: page_size=%d auto_vacuum=%d journal=%s sync=%d",
            impl_->pageSize, impl_->autoVacuum, impl_->journalMode.c_str(), impl_->synchronous);
     return true;
 }
 
 void ThumbStore::Close() {
+    impl_->ready.store(false, std::memory_order_release);
     if (!impl_->writeDb) return;
     {
         std::lock_guard<std::mutex> lock(impl_->wMtx);
@@ -566,7 +569,7 @@ void ThumbStore::Close() {
 }
 
 bool ThumbStore::IsOpen() const {
-    return impl_ && impl_->writeDb != nullptr;
+    return impl_ && impl_->ready.load(std::memory_order_acquire);
 }
 
 bool ThumbStore::Lookup(const std::string& cacheKey, std::shared_ptr<DecodedFrame>& outFrame) {

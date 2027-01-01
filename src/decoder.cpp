@@ -1,5 +1,6 @@
 #include "decoder.h"
 #include "logger.h"
+#include "webm_decoder.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -41,6 +42,7 @@ const char* ImageFormatName(ImageFormat fmt) {
         case ImageFormat::Bmp:  return "BMP";
         case ImageFormat::Avif: return "AVIF";
         case ImageFormat::Tiff: return "TIFF";
+        case ImageFormat::Webm: return "WEBM";
         case ImageFormat::Other:return "OTHER";
         default:                return "UNKNOWN";
     }
@@ -73,6 +75,31 @@ ImageFormat SniffImageFormat(const uint8_t* data, size_t size) {
         const char* brand = (const char*)(data + 8);
         if (std::memcmp(brand, "avif", 4) == 0 || std::memcmp(brand, "avis", 4) == 0) {
             return ImageFormat::Avif;
+        }
+        // Handle mif1/msf1/miaf-major AVIF files by scanning ftyp compatible brands.
+        if (size >= 20 && (std::memcmp(brand, "mif1", 4) == 0 || std::memcmp(brand, "msf1", 4) == 0 ||
+                           std::memcmp(brand, "miaf", 4) == 0)) {
+            uint32_t boxSize = (uint32_t(data[0]) << 24) | (uint32_t(data[1]) << 16) |
+                               (uint32_t(data[2]) << 8) | uint32_t(data[3]);
+            size_t scanEnd = std::min<size_t>(size, (boxSize >= 16) ? (size_t)boxSize : 64u);
+            for (size_t off = 16; off + 4 <= scanEnd; off += 4) {
+                const char* cb = (const char*)(data + off);
+                if (std::memcmp(cb, "avif", 4) == 0 || std::memcmp(cb, "avis", 4) == 0) {
+                    return ImageFormat::Avif;
+                }
+            }
+        }
+    }
+    // EBML container magic (0x1A 0x45 0xDF 0xA3) + DocType "webm" (rejects generic .mkv)
+    if (size >= 16 && data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3) {
+        size_t scanEnd = std::min<size_t>(size, 96u);
+        for (size_t off = 4; off + 4 <= scanEnd; off++) {
+            if ((data[off] == 'w' || data[off] == 'W') &&
+                (data[off + 1] == 'e' || data[off + 1] == 'E') &&
+                (data[off + 2] == 'b' || data[off + 2] == 'B') &&
+                (data[off + 3] == 'm' || data[off + 3] == 'M')) {
+                return ImageFormat::Webm;
+            }
         }
     }
     return ImageFormat::Unknown;
@@ -424,7 +451,7 @@ bool DecodePng(const uint8_t* data, size_t size, const DecodeOptions& opts, Deco
     return true;
 }
 
-// 5. WebP Decoder (libwebp + libwebpdemux for animations -> BGRA8)
+// 5. WebP Decoder (libwebp + libwebpdemux for animations -> BGRA8, streaming fallback for huge animations)
 bool DecodeWebp(const uint8_t* data, size_t size, const DecodeOptions& opts, DecodedImage& out, std::string& errOut) {
     WebPBitstreamFeatures feat{};
     if (WebPGetFeatures(data, size, &feat) != VP8_STATUS_OK) {
@@ -440,7 +467,7 @@ bool DecodeWebp(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
         return false;
     }
 
-    if (!feat.has_animation || opts.firstFrameOnly) {
+    if (!feat.has_animation) {
         DecodedFrame frame;
         frame.width = feat.width;
         frame.height = feat.height;
@@ -465,25 +492,52 @@ bool DecodeWebp(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
     }
     WebPAnimInfo info{};
     WebPAnimDecoderGetInfo(dec, &info);
-    uint64_t est = uint64_t(info.canvas_width) * uint64_t(info.canvas_height) * 4ULL * std::max<uint32_t>(1, info.frame_count);
-    if (opts.maxGifBytes > 0 && est > opts.maxGifBytes) {
+    if (opts.maxDecodeEdge > 0 && ((int)info.canvas_width > opts.maxDecodeEdge || (int)info.canvas_height > opts.maxDecodeEdge)) {
         WebPAnimDecoderDelete(dec);
-        errOut = "Animated WebP exceeds decoded frame memory ceiling";
+        errOut = "Animated WebP exceeds maxDecodeEdge";
         return false;
     }
+    uint64_t frameBytes = uint64_t(info.canvas_width) * uint64_t(info.canvas_height) * 4ULL;
+    uint32_t fcount = std::max<uint32_t>(1, info.frame_count);
+    bool streamMode = (!opts.firstFrameOnly && opts.maxGifBytes > 0 && fcount > 1 &&
+                       frameBytes > 0 && (fcount > opts.maxGifBytes / frameBytes));
 
-    int prevTs = 0;
-    while (WebPAnimDecoderHasMoreFrames(dec)) {
+    if (opts.firstFrameOnly || streamMode) {
         uint8_t* buf = nullptr;
         int ts = 0;
-        if (!WebPAnimDecoderGetNext(dec, &buf, &ts)) break;
+        if (!WebPAnimDecoderGetNext(dec, &buf, &ts) || !buf) {
+            WebPAnimDecoderDelete(dec);
+            errOut = "Animated WebP yielded 0 frames";
+            return false;
+        }
         DecodedFrame frame;
         frame.width = (int)info.canvas_width;
         frame.height = (int)info.canvas_height;
         frame.stride = frame.width * 4;
         size_t bytes = (size_t)frame.stride * (size_t)frame.height;
         frame.bgra.assign(buf, buf + bytes);
-        frame.delayMs = (ts > prevTs) ? (ts - prevTs) : 100;
+        frame.delayMs = (ts > 0) ? std::max(10, ts) : 100;
+        if (streamMode) {
+            frame.animWebpBytes = std::make_shared<std::vector<uint8_t>>(data, data + size);
+            out.warning = "Animated WebP streaming mode enabled (" + std::to_string(fcount) + " frames)";
+        }
+        out.frames.push_back(std::move(frame));
+        WebPAnimDecoderDelete(dec);
+        return true;
+    }
+
+    int prevTs = 0;
+    while (WebPAnimDecoderHasMoreFrames(dec)) {
+        uint8_t* buf = nullptr;
+        int ts = 0;
+        if (!WebPAnimDecoderGetNext(dec, &buf, &ts) || !buf) break;
+        DecodedFrame frame;
+        frame.width = (int)info.canvas_width;
+        frame.height = (int)info.canvas_height;
+        frame.stride = frame.width * 4;
+        size_t bytes = (size_t)frame.stride * (size_t)frame.height;
+        frame.bgra.assign(buf, buf + bytes);
+        frame.delayMs = (ts > prevTs) ? std::max(10, ts - prevTs) : 100;
         prevTs = ts;
         out.frames.push_back(std::move(frame));
     }
@@ -495,7 +549,172 @@ bool DecodeWebp(const uint8_t* data, size_t size, const DecodeOptions& opts, Dec
     return true;
 }
 
-// 6. GIF Decoder (Pre-Scan Bomb Guard -> stbi_load_gif_from_memory -> RGBA->BGRA8)
+// 5b. WIC Animated GIF Fallback (recovers truncated/quirky legacy GIFs that stb_image rejects)
+bool DecodeGifWicFallback(const uint8_t* data, size_t size, const DecodeOptions& opts, DecodedImage& out, std::string& errOut) {
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool uninit = (hrInit == S_OK || hrInit == S_FALSE);
+
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICMetadataQueryReader* globalMeta = nullptr;
+    UINT frameCount = 0;
+    UINT canvasW = 0, canvasH = 0;
+    bool ok = false;
+
+    auto readMetaUint = [](IWICMetadataQueryReader* qr, const wchar_t* name, UINT defVal) -> UINT {
+        if (!qr) return defVal;
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        UINT val = defVal;
+        if (SUCCEEDED(qr->GetMetadataByName(name, &pv))) {
+            if (pv.vt == VT_UI1) val = pv.bVal;
+            else if (pv.vt == VT_UI2) val = pv.uiVal;
+            else if (pv.vt == VT_UI4) val = pv.ulVal;
+            else if (pv.vt == VT_I2 && pv.iVal >= 0) val = (UINT)pv.iVal;
+            else if (pv.vt == VT_I4 && pv.lVal >= 0) val = (UINT)pv.lVal;
+        }
+        PropVariantClear(&pv);
+        return val;
+    };
+
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_IWICImagingFactory, (void**)&factory);
+    if (FAILED(hr)) { errOut = "GIF WIC factory failed"; goto cleanup; }
+    hr = factory->CreateStream(&stream);
+    if (FAILED(hr)) { errOut = "GIF WIC CreateStream failed"; goto cleanup; }
+    hr = stream->InitializeFromMemory((BYTE*)const_cast<uint8_t*>(data), (DWORD)size);
+    if (FAILED(hr)) { errOut = "GIF WIC InitializeFromMemory failed"; goto cleanup; }
+    hr = factory->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder);
+    if (FAILED(hr)) { errOut = "GIF WIC CreateDecoderFromStream failed"; goto cleanup; }
+    hr = decoder->GetFrameCount(&frameCount);
+    if (FAILED(hr) || frameCount == 0) { errOut = "GIF WIC returned 0 frames"; goto cleanup; }
+
+    if (SUCCEEDED(decoder->GetMetadataQueryReader(&globalMeta)) && globalMeta) {
+        canvasW = readMetaUint(globalMeta, L"/logscrdesc/Width", 0);
+        canvasH = readMetaUint(globalMeta, L"/logscrdesc/Height", 0);
+    }
+    if (canvasW == 0 || canvasH == 0) {
+        IWICBitmapFrameDecode* f0 = nullptr;
+        if (SUCCEEDED(decoder->GetFrame(0, &f0)) && f0) {
+            f0->GetSize(&canvasW, &canvasH);
+            f0->Release();
+        }
+    }
+    if (canvasW == 0 || canvasH == 0 ||
+        (opts.maxDecodeEdge > 0 && ((int)canvasW > opts.maxDecodeEdge || (int)canvasH > opts.maxDecodeEdge))) {
+        errOut = "GIF WIC dimensions invalid or exceed maxDecodeEdge";
+        goto cleanup;
+    }
+
+    {
+        UINT take = opts.firstFrameOnly ? 1u : frameCount;
+        uint64_t perFrame = uint64_t(canvasW) * uint64_t(canvasH) * 4ULL;
+        if (opts.maxGifBytes > 0 && take > 0 && perFrame > (opts.maxGifBytes / uint64_t(take))) {
+            errOut = "GIF exceeds decoded memory bomb ceiling";
+            goto cleanup;
+        }
+        size_t canvasBytes = (size_t)perFrame;
+        std::vector<uint8_t> canvas(canvasBytes, 0);
+        std::vector<uint8_t> prevCanvas;
+        std::vector<uint8_t> frameBuf;
+        out.frames.reserve(take);
+
+        for (UINT i = 0; i < take; i++) {
+            IWICBitmapFrameDecode* frameDec = nullptr;
+            IWICFormatConverter* conv = nullptr;
+            IWICMetadataQueryReader* fMeta = nullptr;
+            if (FAILED(decoder->GetFrame(i, &frameDec)) || !frameDec) break;
+
+            UINT fw = 0, fh = 0;
+            frameDec->GetSize(&fw, &fh);
+            UINT left = 0, top = 0, delayCs = 10, disposal = 0;
+            if (SUCCEEDED(frameDec->GetMetadataQueryReader(&fMeta)) && fMeta) {
+                left = readMetaUint(fMeta, L"/imgdesc/Left", 0);
+                top = readMetaUint(fMeta, L"/imgdesc/Top", 0);
+                delayCs = readMetaUint(fMeta, L"/grctlext/Delay", 10);
+                disposal = readMetaUint(fMeta, L"/grctlext/Disposal", 0);
+                fMeta->Release();
+            }
+
+            bool frameOk = false;
+            if (fw > 0 && fh > 0 &&
+                SUCCEEDED(factory->CreateFormatConverter(&conv)) && conv &&
+                SUCCEEDED(conv->Initialize(frameDec, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                           nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                size_t fStride = (size_t)fw * 4u;
+                frameBuf.resize(fStride * (size_t)fh);
+                if (SUCCEEDED(conv->CopyPixels(nullptr, (UINT)fStride, (UINT)frameBuf.size(), frameBuf.data()))) {
+                    frameOk = true;
+                }
+            }
+            if (conv) conv->Release();
+            frameDec->Release();
+            if (!frameOk) {
+                // Truncated final frame -> keep all previously decoded valid frames!
+                break;
+            }
+
+            if (disposal == 3) prevCanvas = canvas;
+            UINT copyW = (left < canvasW) ? std::min(fw, canvasW - left) : 0;
+            UINT copyH = (top < canvasH) ? std::min(fh, canvasH - top) : 0;
+            for (UINT y = 0; y < copyH; y++) {
+                const uint8_t* srcRow = frameBuf.data() + (size_t)y * (size_t)fw * 4u;
+                uint8_t* dstRow = canvas.data() + ((size_t)(top + y) * (size_t)canvasW + (size_t)left) * 4u;
+                for (UINT x = 0; x < copyW; x++) {
+                    uint8_t sa = srcRow[x * 4 + 3];
+                    if (sa == 255) {
+                        std::memcpy(dstRow + x * 4, srcRow + x * 4, 4);
+                    } else if (sa > 0) {
+                        uint8_t da = dstRow[x * 4 + 3];
+                        uint32_t outA = sa + (da * (255u - sa) + 127u) / 255u;
+                        if (outA > 0) {
+                            for (int c = 0; c < 3; c++) {
+                                uint32_t num = srcRow[x * 4 + c] * sa * 255u + dstRow[x * 4 + c] * da * (255u - sa);
+                                dstRow[x * 4 + c] = (uint8_t)((num + outA * 127u) / (outA * 255u));
+                            }
+                        }
+                        dstRow[x * 4 + 3] = (uint8_t)outA;
+                    }
+                }
+            }
+
+            DecodedFrame df;
+            df.width = (int)canvasW;
+            df.height = (int)canvasH;
+            df.stride = (int)canvasW * 4;
+            df.delayMs = (delayCs >= 2u) ? (int)(delayCs * 10u) : 100;
+            df.bgra = canvas;
+            out.frames.push_back(std::move(df));
+
+            if (disposal == 2) {
+                for (UINT y = 0; y < copyH; y++) {
+                    uint8_t* dstRow = canvas.data() + ((size_t)(top + y) * (size_t)canvasW + (size_t)left) * 4u;
+                    std::memset(dstRow, 0, (size_t)copyW * 4u);
+                }
+            } else if (disposal == 3 && prevCanvas.size() == canvas.size()) {
+                canvas = prevCanvas;
+            }
+        }
+        if (!out.frames.empty()) {
+            out.usedWicFallback = true;
+            out.warning = "GIF decoded via WIC fallback";
+            ok = true;
+        } else {
+            errOut = "GIF WIC fallback decoded 0 frames";
+        }
+    }
+
+cleanup:
+    if (globalMeta) globalMeta->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (uninit) CoUninitialize();
+    return ok;
+}
+
+// 6. GIF Decoder (Pre-Scan Bomb Guard -> stbi_load_gif_from_memory -> WIC fallback for truncated GIFs)
 bool DecodeGif(const uint8_t* data, size_t size, const DecodeOptions& opts, DecodedImage& out, std::string& errOut) {
     GifHeaderInfo info = PrescanGifHeader(data, size);
     if (!info.valid || info.frameCount <= 0) {
@@ -517,7 +736,10 @@ bool DecodeGif(const uint8_t* data, size_t size, const DecodeOptions& opts, Deco
     if (!pixels || x <= 0 || y <= 0 || z <= 0) {
         if (pixels) stbi_image_free(pixels);
         if (delays) std::free(delays);
-        errOut = "stbi_load_gif_from_memory failed";
+        if (opts.allowWicFallback && DecodeGifWicFallback(data, size, opts, out, errOut)) {
+            return true;
+        }
+        if (errOut.empty()) errOut = "stbi_load_gif_from_memory failed";
         return false;
     }
 
@@ -529,7 +751,7 @@ bool DecodeGif(const uint8_t* data, size_t size, const DecodeOptions& opts, Deco
         f.width = x;
         f.height = y;
         f.stride = x * 4;
-        f.delayMs = (delays && delays[i] > 0) ? delays[i] : 100;
+        f.delayMs = (delays && delays[i] >= 20) ? delays[i] : 100;
         const uint8_t* src = pixels + (size_t)i * frameBytes;
         f.bgra.assign(src, src + frameBytes);
         SwizzleRgbaToBgraInPlace(f.bgra.data(), (size_t)x * (size_t)y);
@@ -879,6 +1101,9 @@ bool DecodeImageFromMemory(
             if (opts.allowWicFallback) ok = DecodeWicFallback(data, size, opts, out, errOut);
             else errOut = "TIFF WIC fallback disabled";
             break;
+        case ImageFormat::Webm:
+            ok = DecodeWebmFirstFrame(data, size, opts, out, errOut);
+            break;
         default:
             // Strictly reject non-image magic bytes (e.g. MZ DLLs, ELF, ZIP, scripts) before touching WIC!
             errOut = "unrecognized image magic bytes";
@@ -1004,6 +1229,117 @@ bool ProbeImageSizeFromMemory(const uint8_t* data, size_t size, int& outW, int& 
         return false;
     }
     return false;
+}
+
+std::shared_ptr<DecodedFrame> FinalizeDecodedImageToFrame(DecodedImage& img) {
+    if (img.Empty()) return nullptr;
+    auto frame = std::make_shared<DecodedFrame>(std::move(img.frames[0]));
+    if (img.frames.size() > 1) {
+        auto seq = std::make_shared<AnimSequence>();
+        seq->delaysMs.reserve(img.frames.size());
+        seq->delaysMs.push_back((frame->delayMs >= 10) ? frame->delayMs : 100);
+        seq->frames.reserve(img.frames.size() - 1);
+        for (size_t i = 1; i < img.frames.size(); i++) {
+            DecodedFrame nf = std::move(img.frames[i]);
+            int d = (nf.delayMs >= 10) ? nf.delayMs : 100;
+            nf.delayMs = d;
+            seq->totalBytes += nf.bgra.size();
+            seq->delaysMs.push_back(d);
+            seq->frames.push_back(std::move(nf));
+        }
+        frame->anim = std::move(seq);
+    }
+    img.frames.clear();
+    return frame;
+}
+
+// 12. Streaming Animated WebP Decoder (on-demand frame stepping, ~1 frame in RAM)
+struct WebpAnimStream::Impl {
+    std::shared_ptr<const std::vector<uint8_t>> rawBytes;
+    WebPAnimDecoder* dec = nullptr;
+    WebPAnimInfo info{};
+    int prevTs = 0;
+    ~Impl() {
+        if (dec) {
+            WebPAnimDecoderDelete(dec);
+            dec = nullptr;
+        }
+    }
+};
+
+WebpAnimStream::~WebpAnimStream() = default;
+
+std::unique_ptr<WebpAnimStream> WebpAnimStream::Create(
+    std::shared_ptr<const std::vector<uint8_t>> rawBytes,
+    int& outW,
+    int& outH,
+    int& outFrameCount,
+    std::string& errOut)
+{
+    outW = outH = outFrameCount = 0;
+    if (!rawBytes || rawBytes->empty()) {
+        errOut = "empty animated WebP buffer";
+        return nullptr;
+    }
+    WebPData wd{ rawBytes->data(), rawBytes->size() };
+    WebPAnimDecoderOptions decOpts{};
+    WebPAnimDecoderOptionsInit(&decOpts);
+    decOpts.color_mode = MODE_BGRA;
+    WebPAnimDecoder* dec = WebPAnimDecoderNew(&wd, &decOpts);
+    if (!dec) {
+        errOut = "WebPAnimDecoderNew failed";
+        return nullptr;
+    }
+    WebPAnimInfo info{};
+    if (!WebPAnimDecoderGetInfo(dec, &info) || info.canvas_width == 0 || info.canvas_height == 0) {
+        WebPAnimDecoderDelete(dec);
+        errOut = "WebPAnimDecoderGetInfo failed";
+        return nullptr;
+    }
+    auto st = std::unique_ptr<WebpAnimStream>(new WebpAnimStream());
+    st->impl_ = std::make_unique<Impl>();
+    st->impl_->rawBytes = std::move(rawBytes);
+    st->impl_->dec = dec;
+    st->impl_->info = info;
+    st->impl_->prevTs = 0;
+    outW = (int)info.canvas_width;
+    outH = (int)info.canvas_height;
+    outFrameCount = (int)info.frame_count;
+    return st;
+}
+
+void WebpAnimStream::Reset() {
+    if (!impl_ || !impl_->dec) return;
+    WebPAnimDecoderReset(impl_->dec);
+    impl_->prevTs = 0;
+}
+
+bool WebpAnimStream::NextFrame(DecodedFrame& reusableFrame, int& outDelayMs) {
+    outDelayMs = 100;
+    if (!impl_ || !impl_->dec) return false;
+    if (!WebPAnimDecoderHasMoreFrames(impl_->dec)) {
+        WebPAnimDecoderReset(impl_->dec);
+        impl_->prevTs = 0;
+    }
+    uint8_t* buf = nullptr;
+    int ts = 0;
+    if (!WebPAnimDecoderGetNext(impl_->dec, &buf, &ts) || !buf) {
+        WebPAnimDecoderReset(impl_->dec);
+        impl_->prevTs = 0;
+        if (!WebPAnimDecoderGetNext(impl_->dec, &buf, &ts) || !buf) return false;
+    }
+    int w = (int)impl_->info.canvas_width;
+    int h = (int)impl_->info.canvas_height;
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    reusableFrame.width = w;
+    reusableFrame.height = h;
+    reusableFrame.stride = w * 4;
+    reusableFrame.bgra.assign(buf, buf + bytes);
+    int d = (ts > impl_->prevTs) ? (ts - impl_->prevTs) : 100;
+    impl_->prevTs = ts;
+    outDelayMs = std::max(10, d);
+    reusableFrame.delayMs = outDelayMs;
+    return true;
 }
 
 } // namespace mm

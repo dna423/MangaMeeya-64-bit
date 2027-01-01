@@ -130,13 +130,8 @@ const std::vector<ImageAssocEntry>& GetSupportedImageAssocExtensions() {
         { L".avif", L"AVIF Image (.avif)" },
         { L".gif",  L"GIF Image (.gif)" },
         { L".bmp",  L"Bitmap Image (.bmp)" },
-        { L".dib",  L"Device-Independent Bitmap (.dib)" },
         { L".tif",  L"TIFF Image (.tif)" },
         { L".tiff", L"TIFF Image (.tiff)" },
-        { L".jxr",  L"JPEG XR Image (.jxr)" },
-        { L".hdp",  L"HD Photo (.hdp)" },
-        { L".wdp",  L"Windows Media Photo (.wdp)" },
-        { L".ico",  L"Icon File (.ico)" },
     };
     return kExts;
 }

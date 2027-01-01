@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MangaMeeyaX64 VERSION 0.1.0 LANGUAGES C CXX)
+project(MangaMeeyaX64 VERSION 1.25.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -111,6 +111,7 @@ add_library(mm_core STATIC
     src/path_sort.cpp
     src/archive_7z.cpp
     src/decoder.cpp
+    src/webm_decoder.cpp
     src/config.cpp
     src/scroll_physics.cpp
     src/cache_pool.cpp
@@ -149,6 +150,10 @@ target_link_libraries(mm_core PUBLIC
     shlwapi
     ole32
     oleaut32
+    mfplat
+    mfreadwrite
+    mfuuid
+    propsys
     windowscodecs
     uuid
     shell32
@@ -193,20 +198,19 @@ if(NOT MSVC)
     target_link_options(mmx64_cli PRIVATE -municode)
 endif()
 
-add_executable(phase1_tests tests/phase1_tests.cpp)
-target_link_libraries(phase1_tests PRIVATE mm_core)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/phase1_tests.cpp")
+    add_executable(phase1_tests tests/phase1_tests.cpp)
+    target_link_libraries(phase1_tests PRIVATE mm_core)
+    add_executable(phase2_tests tests/phase2_tests.cpp)
+    target_link_libraries(phase2_tests PRIVATE mm_render)
+    add_executable(phase3_tests tests/phase3_tests.cpp)
+    target_link_libraries(phase3_tests PRIVATE mm_render)
+    add_executable(phase4_tests tests/phase4_tests.cpp)
+    target_link_libraries(phase4_tests PRIVATE mm_render)
 
-add_executable(phase2_tests tests/phase2_tests.cpp)
-target_link_libraries(phase2_tests PRIVATE mm_render)
-
-add_executable(phase3_tests tests/phase3_tests.cpp)
-target_link_libraries(phase3_tests PRIVATE mm_render)
-
-add_executable(phase4_tests tests/phase4_tests.cpp)
-target_link_libraries(phase4_tests PRIVATE mm_render)
-
-enable_testing()
-add_test(NAME phase1_tests COMMAND phase1_tests)
-add_test(NAME phase2_tests COMMAND phase2_tests)
-add_test(NAME phase3_tests COMMAND phase3_tests)
-add_test(NAME phase4_tests COMMAND phase4_tests)
+    enable_testing()
+    add_test(NAME phase1_tests COMMAND phase1_tests)
+    add_test(NAME phase2_tests COMMAND phase2_tests)
+    add_test(NAME phase3_tests COMMAND phase3_tests)
+    add_test(NAME phase4_tests COMMAND phase4_tests)
+endif()

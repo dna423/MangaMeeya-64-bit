@@ -15,6 +15,10 @@ struct PageInput {
     int srcW = 0;                                  // Known or decoded width
     int srcH = 0;                                  // Known or decoded height
     uint8_t rotation = 0;                          // 0..3 quarter-turns CW (GPU UV rotation, non-webtoon)
+    int animFrameIdx = 0;                          // Active animation frame (or stream serial)
+    int animSlotIdx = -1;                          // GPU anim slot (0..7); -1 uses default per-mode slot
+    bool decodeFailed = false;                     // True after decode error (stops infinite prefetch retry)
+    const DecodedFrame* animFrameOverride = nullptr; // Transient frame pointer for streaming WebP playback
     std::string contentHash;                       // SHA-256 hex of encoded bytes for persistent rotation
     std::shared_ptr<const DecodedFrame> frame;     // Null if not yet decoded (placeholder rendered)
 };
@@ -195,7 +199,8 @@ public:
         double scrollY,
         const RenderSettings& settings,
         const std::wstring& osdText,
-        bool& outDeviceLost);
+        bool& outDeviceLost,
+        double scrollX = 0.0);
 
     // Draws ThumbNail4 grid with DirectWrite JP/CJK labels & folder/archive badges.
     bool RenderThumbnailGrid(

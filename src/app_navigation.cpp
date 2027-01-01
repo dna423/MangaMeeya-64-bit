@@ -69,21 +69,29 @@ bool IsSameOrAncestorKey(const std::wstring& candNorm, const std::wstring& activ
            activeNorm[candNorm.size()] == L'\\';
 }
 
-std::vector<std::wstring> ListFolderImages(const std::wstring& folder) {
+static void ListFolderImagesWithMeta(
+    const std::wstring& folder,
+    std::vector<std::wstring>& outPaths,
+    std::vector<std::pair<uint64_t, uint64_t>>& outMetas)
+{
+    outPaths.clear();
+    outMetas.clear();
     std::vector<mm::ArchiveSortKey> keys;
     std::vector<std::wstring> fullPaths;
+    std::vector<std::pair<uint64_t, uint64_t>> metas;
     std::wstring pat = folder;
     if (!pat.empty() && pat.back() != L'\\' && pat.back() != L'/') pat.push_back(L'\\');
     pat.push_back(L'*');
 
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW(pat.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return {};
+    if (h == INVALID_HANDLE_VALUE) return;
     do {
         std::wstring name = fd.cFileName;
         if (name == L"." || name == L"..") continue;
         bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         uint64_t fsz = (uint64_t(fd.nFileSizeHigh) << 32) | uint64_t(fd.nFileSizeLow);
+        uint64_t mt = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fd.ftLastWriteTime.dwLowDateTime);
         if (!mm::ShouldIncludeArchiveEntryW(name, fsz, isDir, false)) continue;
 
         mm::ArchiveSortKey sk;
@@ -94,14 +102,24 @@ std::vector<std::wstring> ListFolderImages(const std::wstring& folder) {
         if (!fp.empty() && fp.back() != L'\\' && fp.back() != L'/') fp.push_back(L'\\');
         fp += name;
         fullPaths.push_back(std::move(fp));
+        metas.emplace_back(fsz, mt);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 
     std::sort(keys.begin(), keys.end(), mm::LessArchiveSortKey);
-    std::vector<std::wstring> sorted;
-    sorted.reserve(keys.size());
-    for (const auto& k : keys) sorted.push_back(std::move(fullPaths[k.rawIndex]));
-    return sorted;
+    outPaths.reserve(keys.size());
+    outMetas.reserve(keys.size());
+    for (const auto& k : keys) {
+        outPaths.push_back(std::move(fullPaths[k.rawIndex]));
+        outMetas.push_back(metas[k.rawIndex]);
+    }
+}
+
+std::vector<std::wstring> ListFolderImages(const std::wstring& folder) {
+    std::vector<std::wstring> paths;
+    std::vector<std::pair<uint64_t, uint64_t>> metas;
+    ListFolderImagesWithMeta(folder, paths, metas);
+    return paths;
 }
 
 std::vector<std::wstring> ListSiblingContainers(const std::wstring& parentDir) {
@@ -277,11 +295,12 @@ void RunEarlyPreloadWorker(
     std::wstring containerPath = path;
     int initIdx = 0;
     std::vector<std::wstring> files;
+    std::vector<std::pair<uint64_t, uint64_t>> fileMetas;
     std::vector<mm::ArchiveEntry> entries;
     uint64_t fsz = 0, mtime = 0;
 
     if (isDir) {
-        files = ListFolderImages(path);
+        ListFolderImagesWithMeta(path, files, fileMetas);
         if (files.empty()) {
             auto sibs = ListSiblingContainers(path);
             bool foundArc = false;
@@ -308,7 +327,7 @@ void RunEarlyPreloadWorker(
     } else if (isImg) {
         std::wstring parent = TrimTrailingSlashesW(GetParentDirW(path));
         containerPath = parent;
-        files = ListFolderImages(containerPath);
+        ListFolderImagesWithMeta(containerPath, files, fileMetas);
         for (size_t i = 0; i < files.size(); i++) {
             if (_wcsicmp(files[i].c_str(), path.c_str()) == 0) {
                 initIdx = (int)i;
@@ -377,7 +396,7 @@ void RunEarlyPreloadWorker(
             preload->formatName = img.frames[0].formatName;
             preload->isCmyk = img.isCmyk;
             preload->hasIcc = img.hasIcc;
-            frame = std::make_shared<mm::DecodedFrame>(std::move(img.frames[0]));
+            frame = mm::FinalizeDecodedImageToFrame(img);
             frame->contentHash = mm::ComputeSha256Hex(rawBytes.data(), rawBytes.size());
         }
     }
@@ -393,6 +412,7 @@ void RunEarlyPreloadWorker(
         preload->containerPath = containerPath;
         preload->parentDir = parentDir;
         preload->filePaths = std::move(files);
+        preload->fileMetas = std::move(fileMetas);
         preload->arcEntries = std::move(entries);
         preload->arcFileSize = fsz;
         preload->arcMtimeUtc = mtime;
@@ -453,6 +473,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     double opT1 = opT0, opT2 = opT0, opT3 = opT0;
 
     std::vector<std::wstring> preFiles;
+    std::vector<std::pair<uint64_t, uint64_t>> preFileMetas;
     std::vector<mm::ArchiveEntry> preArcEntries;
     std::vector<mm::ArchiveEntry> preNestedArcs;
     uint64_t preArcSize = 0, preArcMtime = 0;
@@ -461,7 +482,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     int initialPage = 0;
 
     if (targetIsDir) {
-        preFiles = ListFolderImages(path);
+        ListFolderImagesWithMeta(path, preFiles, preFileMetas);
         opT1 = mm::GetMonotonicTimeSec();
         if (!preFiles.empty()) {
             if (startAtLastPage) initialPage = (int)preFiles.size() - 1;
@@ -514,7 +535,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
         // Single image file -> open its parent folder starting on this image!
         std::wstring parent = GetParentDirW(path);
         containerPath = TrimTrailingSlashesW(parent);
-        preFiles = ListFolderImages(containerPath);
+        ListFolderImagesWithMeta(containerPath, preFiles, preFileMetas);
         opT1 = mm::GetMonotonicTimeSec();
         if (preFiles.empty()) return false;
         for (size_t i = 0; i < preFiles.size(); i++) {
@@ -615,12 +636,11 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
         }
     } else {
         nd.filePaths = std::move(preFiles);
-        nd.fileMetas.resize(nd.filePaths.size());
+        nd.fileMetas = std::move(preFileMetas);
         nd.pages.resize(nd.filePaths.size());
         for (size_t i = 0; i < nd.filePaths.size(); i++) {
-            uint64_t fsz = 0, mt = 0;
-            mm::QueryFileMeta(nd.filePaths[i], fsz, mt);
-            nd.fileMetas[i] = { fsz, mt };
+            uint64_t fsz = (i < nd.fileMetas.size()) ? nd.fileMetas[i].first : 0;
+            uint64_t mt = (i < nd.fileMetas.size()) ? nd.fileMetas[i].second : 0;
             nd.pages[i].pageKey = cachePool.GetOrAssignPageId(nd.filePaths[i], fsz, mt, false, 0);
             nd.pages[i].pageIndex = (int)i;
         }
@@ -654,7 +674,14 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     currentPage = std::clamp(initialPage, 0, std::max(0, (int)doc.pages.size() - 1));
     scrollX = scrollY = 0.0;
     userZoom = 1.0;
+    webtoonMode = webtoonManualMode;
     webtoonAutoTriggered = false;
+    pendingPreloadSiblings.reset();
+    pendingPreloadDocGen = 0;
+    ResetAllAnimTracks();
+
+    bool initialEncrypted = (doc.isArchive && currentPage < (int)doc.arcEntries.size() &&
+                             doc.arcEntries[currentPage].encrypted);
 
     if (initialCacheHit && doc.pages[currentPage].frame) {
         heldFrameValid = false;
@@ -680,13 +707,17 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
         cachePool.ScheduleParentFolderThumbWarm(doc.parentDir, std::max(cfg.thumbWidth, cfg.thumbHeight));
     }
 
-    if (cfg.showOsd != 0) {
+    if (initialEncrypted) {
+        FlashOsd(L"Password-protected archive (unsupported)", 3.0);
+    } else if (cfg.showOsd != 0) {
         archiveOsdUntilSec = mm::GetMonotonicTimeSec() + 5.0;
+        osdFlashUntilSec = 0.0;
+        osdFlashText.clear();
     } else {
         archiveOsdUntilSec = 0.0;
+        osdFlashUntilSec = 0.0;
+        osdFlashText.clear();
     }
-    osdFlashUntilSec = 0.0;
-    osdFlashText.clear();
     dirty = true;
     UpdateWindowTitle();
     mm::LogFmt(mm::LogLevel::Info, "Opened '%s' pages=%zu startPage=%d archive=%d t1Hit=%d",
@@ -740,7 +771,12 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
         nd.pages.resize(nd.filePaths.size());
         for (size_t i = 0; i < nd.filePaths.size(); i++) {
             uint64_t fsz = 0, mt = 0;
-            mm::QueryFileMeta(nd.filePaths[i], fsz, mt);
+            if (i < pre.fileMetas.size()) {
+                fsz = pre.fileMetas[i].first;
+                mt = pre.fileMetas[i].second;
+            } else {
+                mm::QueryFileMeta(nd.filePaths[i], fsz, mt);
+            }
             nd.fileMetas[i] = { fsz, mt };
             nd.pages[i].pageKey = cachePool.GetOrAssignPageId(nd.filePaths[i], fsz, mt, false, 0);
             nd.pages[i].pageIndex = (int)i;
@@ -770,9 +806,13 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     currentPage = initIdx;
     scrollX = scrollY = 0.0;
     userZoom = 1.0;
+    webtoonMode = webtoonManualMode;
     webtoonAutoTriggered = false;
     webtoonPageLockedToStep = false;
     heldFrameValid = false;
+    pendingPreloadSiblings.reset();
+    pendingPreloadDocGen = 0;
+    ResetAllAnimTracks();
 
     if (initialHit && doc.pages[currentPage].frame) {
         const auto& p = doc.pages[currentPage];
@@ -927,7 +967,7 @@ bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allow
     return false;
 }
 
-void ViewerApp::RotateCurrentPageCW() {
+void ViewerApp::RotateCurrentPage(int delta) {
     if (viewMode != AppViewMode::ImageView || doc.pages.empty() ||
         currentPage < 0 || currentPage >= (int)doc.pages.size()) {
         return;
@@ -938,7 +978,7 @@ void ViewerApp::RotateCurrentPageCW() {
     }
     SavePanLockPosition();
     auto& pg = doc.pages[currentPage];
-    pg.rotation = (uint8_t)((pg.rotation + 1u) & 3u);
+    pg.rotation = (uint8_t)(((int)pg.rotation + delta + 4) & 3);
     bool saved = false;
     if (!pg.contentHash.empty()) {
         saved = rotationStore.Set(pg.contentHash, pg.rotation);
@@ -951,11 +991,15 @@ void ViewerApp::RotateCurrentPageCW() {
         L"Rotation reset (0\u00B0)", L"Rotated 90\u00B0 CW",
         L"Rotated 180\u00B0", L"Rotated 270\u00B0 CW"
     };
-    FlashOsd(kLabels[pg.rotation], 1.3);
-    mm::LogFmt(mm::LogLevel::Info, "Rotate page=%d rot=%u saved=%d hash=%s",
-               currentPage, (unsigned)pg.rotation, saved ? 1 : 0,
+    FlashOsd((delta < 0 && pg.rotation == 3) ? L"Rotated 90\u00B0 CCW" : kLabels[pg.rotation], 1.3);
+    mm::LogFmt(mm::LogLevel::Info, "Rotate page=%d delta=%d rot=%u saved=%d hash=%s",
+               currentPage, delta, (unsigned)pg.rotation, saved ? 1 : 0,
                pg.contentHash.empty() ? "<none>" : pg.contentHash.substr(0, 12).c_str());
     dirty = true;
+}
+
+void ViewerApp::RotateCurrentPageCW() {
+    RotateCurrentPage(1);
 }
 
 void ViewerApp::StepPage(int delta, bool allowContinuous) {
@@ -1857,6 +1901,14 @@ void ViewerApp::DrainCompletedThumbs() {
                 int ci = -(mapped + 2);
                 if (ci >= 0 && ci < (int)crawledSubItems.size()) {
                     crawledSubFrameCache[ci] = m.frame;
+                    auto lit = std::find(crawledSubFrameLru.begin(), crawledSubFrameLru.end(), ci);
+                    if (lit != crawledSubFrameLru.end()) crawledSubFrameLru.erase(lit);
+                    crawledSubFrameLru.push_back(ci);
+                    while (crawledSubFrameLru.size() > 300) {
+                        int oldCi = crawledSubFrameLru.front();
+                        crawledSubFrameLru.pop_front();
+                        crawledSubFrameCache.erase(oldCi);
+                    }
                 }
             }
         }
@@ -2064,6 +2116,7 @@ void ViewerApp::CancelRecursiveSearchCrawl() {
     crawledDirTable.Clear();
     crawledSubEntries.clear();
     crawledSubFrameCache.clear();
+    crawledSubFrameLru.clear();
 }
 
 void ViewerApp::StartFavoritesIndexLoadAndReconcile() {
@@ -2338,6 +2391,7 @@ void ViewerApp::DrainFavoritesIndexSnapshot() {
     crawledDirTable = std::move(snap->dirTable);
     crawledSubEntries = std::move(snap->entries);
     crawledSubFrameCache.clear();
+    crawledSubFrameLru.clear();
 
     if (!snap->imeReqs.empty()) {
         uint64_t g = imeGen.load(std::memory_order_acquire);
@@ -2676,7 +2730,30 @@ void ViewerApp::DeleteCurrentTarget() {
             }
         }
     } else if (deleteThumbIdx >= 0 && viewMode == AppViewMode::FolderThumbs) {
-        EnterFolderThumbs(thumbFolderPath, L"");
+        if (thumbFavoritesView) {
+            int mapped = (deleteThumbIdx < (int)filteredMapToAll.size()) ? filteredMapToAll[deleteThumbIdx] : -1;
+            if (mapped <= -2) {
+                int ci = -(mapped + 2);
+                if (ci >= 0 && ci < (int)crawledSubEntries.size()) crawledSubEntries[ci].index = -1;
+                crawledSubFrameCache.erase(ci);
+                auto lit = std::find(crawledSubFrameLru.begin(), crawledSubFrameLru.end(), ci);
+                if (lit != crawledSubFrameLru.end()) crawledSubFrameLru.erase(lit);
+            } else if (mapped >= 0 && mapped < (int)allSearchEntries.size()) {
+                allSearchEntries[mapped].index = -1;
+            }
+            if (deleteThumbIdx < (int)thumbItems.size()) thumbItems.erase(thumbItems.begin() + deleteThumbIdx);
+            if (deleteThumbIdx < (int)thumbCells.size()) thumbCells.erase(thumbCells.begin() + deleteThumbIdx);
+            if (deleteThumbIdx < (int)filteredMapToAll.size()) filteredMapToAll.erase(filteredMapToAll.begin() + deleteThumbIdx);
+            if (thumbSelected >= (int)thumbItems.size()) thumbSelected = (int)thumbItems.size() - 1;
+            if (thumbLastVisited >= (int)thumbItems.size()) thumbLastVisited = (int)thumbItems.size() - 1;
+            EnsureThumbStoreOpen();
+            thumbStore.ApplyFavoritesIndexDelta({}, { target });
+            RecomputeThumbLayout();
+            SyncThumbSelectionFlags();
+            UpdateWindowTitle();
+        } else {
+            EnterFolderThumbs(thumbFolderPath, L"");
+        }
     }
     FlashOsd(L"Recycled: " + leaf, 2.2);
     dirty = true;

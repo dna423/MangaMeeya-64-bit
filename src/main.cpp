@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -174,8 +175,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONUP:        return mm::app::HandleRButtonUp(*app, lp);
         case WM_XBUTTONUP:        return mm::app::HandleXButtonUp(*app, hwnd, lp);
         case WM_MOUSEWHEEL:       return mm::app::HandleMouseWheel(*app, wp);
-        case WM_ENTERMENULOOP:    app->inMenuLoop = true; app->SetCursorHidden(false); return 0;
-        case WM_EXITMENULOOP:     app->inMenuLoop = false; app->ResetCursorIdleTimer(); return 0;
+        case WM_ENTERMENULOOP:    app->inMenuLoop = true; app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
+        case WM_EXITMENULOOP:     app->inMenuLoop = false; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
+        case WM_TIMER:
+            if (wp == kAnimModalTimerId && app->modalAnimDepth > 0 &&
+                app->viewMode == AppViewMode::ImageView) {
+                double now = mm::GetMonotonicTimeSec();
+                app->StepAnimations(now);
+                if (app->dirty) app->RenderCurrentFrameOnly(now);
+                return 0;
+            }
+            break;
         case WM_SYSKEYDOWN:
             if (wp == VK_RETURN) { app->ToggleFullscreen(); return 0; }
             break;
@@ -188,6 +198,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            KillTimer(hwnd, kAnimModalTimerId);
             app->CancelRecursiveSearchCrawl();
             if (app->searchEditHwnd) {
                 DestroyWindow(app->searchEditHwnd);
@@ -281,6 +292,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
             openInThumbs = true;
         } else if (a == L"--webtoon") {
             app.webtoonMode = true;
+            app.webtoonManualMode = true;
         } else if (openTarget.empty()) {
             openTarget = a;
         }
@@ -522,6 +534,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                 app.EnterFolderThumbs(preload->containerPath, L"");
             } else if (preload->ok && app.OpenFromPreload(*preload)) {
                 handledPreload = true;
+                if (!preload->siblingsReady) {
+                    app.pendingPreloadSiblings = preload;
+                    app.pendingPreloadDocGen = app.doc.gen;
+                }
                 app.SchedulePrefetch();
                 // Present Frame 1 immediately with Present(0, 0) BEFORE ShowWindow (no blank flash!)
                 app.renderer.SetNextPresentSyncInterval(0);
@@ -576,6 +592,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         if (!app.dirty && !app.scroller.IsActive() && !app.padScroller.IsActive() && !app.thumbScroller.IsActive() &&
             !app.padStickMoving && !app.holdTracker.IsAnyHeld() && !app.interactiveZoom && !app.smokeTest) {
             DWORD waitMs = app.gamepad.IsConnected() ? 8u : 16u;
+            double animWaitMs = app.AnimNextWaitMs(mm::GetMonotonicTimeSec());
+            if (animWaitMs > 0.0 && animWaitMs < (double)waitMs) {
+                waitMs = (DWORD)std::max(1.0, std::ceil(animWaitMs));
+            }
             MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
         }
         app.FrameTick();

@@ -220,7 +220,7 @@ bool IsKnownImageExtensionW(std::wstring_view path) {
     static const std::wstring_view kAllow[] = {
         L".jpg", L".jpeg", L".jpe", L".jfif",
         L".png", L".webp", L".gif", L".bmp",
-        L".tif", L".tiff", L".avif", L".jxl", L".tga"
+        L".tif", L".tiff", L".avif", L".webm"
     };
     for (auto a : kAllow) {
         if (ext == a) return true;

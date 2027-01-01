@@ -178,7 +178,9 @@ struct AppConfig {
     uint32_t kbCopyName      = MakeKeybind('C', true);        // Ctrl+C
     uint32_t kbDeleteFile     = MakeKeybind(0x2E);            // Delete
     uint32_t kbRotateCW       = MakeKeybind('R');             // R (non-webtoon only)
+    uint32_t kbRotateCCW      = MakeKeybind('R', false, true);// Shift+R (non-webtoon only)
     uint32_t kbToggleFavorite = MakeKeybind('X');             // X (add/remove favorite folder or archive)
+    uint32_t kbSearch         = MakeKeybind('F', true);       // Ctrl+F (thumbnail search)
 };
 
 // 2. Keybind Helpers
@@ -191,6 +193,7 @@ void ResetDefaultControllerBindings(AppConfig& cfg);
 
 // 3. Load / Save & Legacy MangaMeeya.ini Import
 std::wstring GetDefaultConfigPath(const std::wstring& exeDir);
+void ClampConfig(AppConfig& cfg);
 bool LoadConfigIni(const std::wstring& path, AppConfig& cfg);
 bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg);
 bool ImportLegacyMangaMeeyaIni(const std::wstring& legacyPath, AppConfig& cfg, std::string& summaryOut);

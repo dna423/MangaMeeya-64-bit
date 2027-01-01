@@ -107,7 +107,10 @@ std::vector<std::wstring> ListFolderImagesSorted(const std::wstring& folder) {
 }
 
 size_t EstimateFrameBytes(const DecodedFrame& f) {
-    return f.bgra.size();
+    return f.bgra.size() +
+           (f.anim ? f.anim->totalBytes : 0u) +
+           (f.animWebpBytes ? f.animWebpBytes->size() : 0u) +
+           (f.animWebmBytes ? f.animWebmBytes->size() : 0u);
 }
 
 } // namespace
@@ -449,7 +452,8 @@ struct CachePool::Impl {
             return false;
         }
 
-        auto frame = std::make_shared<DecodedFrame>(std::move(img.frames[0]));
+        auto frame = FinalizeDecodedImageToFrame(img);
+        if (!frame) return false;
         if (req.category == CacheJobCategory::ImagePage) {
             frame->contentHash = ComputeSha256Hex(rawBytes.data(), rawBytes.size());
         }

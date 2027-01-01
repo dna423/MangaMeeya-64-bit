@@ -187,6 +187,7 @@ HMENU ViewerApp::BuildMainMenu() {
     AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_WEBTOON, L"Webtoon Strip Mode\tW");
     AppendMenuW(mView, MF_STRING, IDM_ROTATE_CW, L"Rotate 90\u00B0 CW\tR");
+    AppendMenuW(mView, MF_STRING, IDM_ROTATE_CCW, L"Rotate 90\u00B0 CCW\tShift+R");
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_LINEAR, L"Linear-Light Lanczos-3\tL");
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_OSD, L"Show Archive Name Overlay");
     AppendMenuW(mView, MF_STRING, IDM_TOGGLE_FULLSCREEN, L"Fullscreen\tF / F11");
@@ -223,7 +224,16 @@ void ViewerApp::SyncMenuChecks() {
     chk(IDM_FAVORITES_VIEW, viewMode == AppViewMode::FolderThumbs && thumbFavoritesView);
 }
 
+namespace {
+struct ModalAnimGuard {
+    ViewerApp& app;
+    explicit ModalAnimGuard(ViewerApp& a) : app(a) { app.BeginModalAnim(); }
+    ~ModalAnimGuard() { app.EndModalAnim(); }
+};
+} // namespace
+
 void ViewerApp::ShowCurrentImageProperties() {
+    ModalAnimGuard animGuard(*this);
     if (doc.pages.empty() || currentPage < 0 || currentPage >= (int)doc.pages.size()) return;
     const auto& pg = doc.pages[currentPage];
     mm::ImagePropsInfo info;
@@ -281,6 +291,7 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     AppendMenuW(m, MF_STRING | (cfg.twoPageMode ? MF_CHECKED : 0), IDM_TOGGLE_TWOPAGE, L"Two-Page Spread\tD");
     AppendMenuW(m, MF_STRING | (webtoonMode ? MF_CHECKED : 0), IDM_TOGGLE_WEBTOON, L"Webtoon Strip Mode\tW");
     AppendMenuW(m, MF_STRING, IDM_ROTATE_CW, L"Rotate 90\u00B0 CW\tR");
+    AppendMenuW(m, MF_STRING, IDM_ROTATE_CCW, L"Rotate 90\u00B0 CCW\tShift+R");
     AppendMenuW(m, MF_STRING | (cfg.linearLightLanczos ? MF_CHECKED : 0), IDM_TOGGLE_LINEAR, L"Linear-Light Lanczos-3\tL");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (cfg.scaleMode == 0 ? MF_CHECKED : 0), IDM_SCALE_ORIGINAL, L"Original Size (100%)\t1");
@@ -295,7 +306,10 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"Exit");
     SetCursorHidden(false);
-    TrackPopupMenu(m, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    {
+        ModalAnimGuard animGuard(*this);
+        TrackPopupMenu(m, TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    }
     DestroyMenu(m);
     ResetCursorIdleTimer();
 }
@@ -360,6 +374,7 @@ void ViewerApp::HandleCommand(UINT id) {
         case IDM_FOLDER_THUMBS: HandleBackspace(); break;
         case IDM_ARCHIVE_THUMBS: HandleF5(); break;
         case IDM_OPEN_FOLDER_DLG: {
+            ModalAnimGuard animGuard(*this);
             std::wstring fld;
             if (mm::PickFolderDialog(hwnd, fld)) {
                 enteredFromFavorites = false;
@@ -413,6 +428,7 @@ void ViewerApp::HandleCommand(UINT id) {
             break;
         }
         case IDM_ASSOC_EXTENSIONS: {
+            ModalAnimGuard animGuard(*this);
             wchar_t exePath[MAX_PATH * 2]{};
             GetModuleFileNameW(nullptr, exePath, (DWORD)(sizeof(exePath) / sizeof(wchar_t)));
             mm::ShowFileAssociationsDialog(hwnd, exePath);
@@ -440,7 +456,8 @@ void ViewerApp::HandleCommand(UINT id) {
             }
             break;
         }
-        case IDM_SETTINGS_DLG:
+        case IDM_SETTINGS_DLG: {
+            ModalAnimGuard animGuard(*this);
             if (mm::ShowSettingsDialog(hwnd, cfg, configPath)) {
                 ApplyScrollConfig();
                 cachePool.UpdateConfig(MakeCacheConfig());
@@ -452,10 +469,14 @@ void ViewerApp::HandleCommand(UINT id) {
                 dirty = true;
             }
             break;
+        }
         case IDM_IMAGE_PROPS: ShowCurrentImageProperties(); break;
         case IDM_TOGGLE_TWOPAGE:
             cfg.twoPageMode = cfg.twoPageMode ? 0 : 1;
-            if (cfg.twoPageMode) webtoonMode = false;
+            if (cfg.twoPageMode) {
+                webtoonMode = false;
+                webtoonManualMode = false;
+            }
             AnchorPageScroll();
             SchedulePrefetch();
             SyncMenuChecks();
@@ -496,7 +517,10 @@ void ViewerApp::HandleCommand(UINT id) {
             SyncMenuChecks();
             break;
         case IDM_ROTATE_CW:
-            RotateCurrentPageCW();
+            RotateCurrentPage(1);
+            break;
+        case IDM_ROTATE_CCW:
+            RotateCurrentPage(-1);
             break;
         case IDM_TOGGLE_LINEAR:
             cfg.linearLightLanczos = cfg.linearLightLanczos ? 0 : 1;
@@ -542,12 +566,25 @@ void ViewerApp::HandleCommand(UINT id) {
             dirty = true;
             break;
         case IDM_TOGGLE_FULLSCREEN: ToggleFullscreen(); break;
-        case IDM_OPEN_FOLDER:
-            if (!doc.sourcePath.empty()) {
-                std::wstring parent = mm::app::IsDirectoryW(doc.sourcePath) ? doc.sourcePath : mm::app::GetParentDirW(doc.sourcePath);
-                ShellExecuteW(hwnd, L"open", parent.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        case IDM_OPEN_FOLDER: {
+            std::wstring target;
+            if (viewMode == AppViewMode::FolderThumbs) {
+                if (thumbFavoritesView && thumbSelected >= 0 && thumbSelected < (int)thumbItems.size()) {
+                    std::wstring disk = mm::GetOuterDiskFilePath(thumbItems[thumbSelected].path);
+                    target = mm::app::IsDirectoryW(disk) ? disk : mm::app::GetParentDirW(disk);
+                } else if (!thumbFolderPath.empty()) {
+                    std::wstring disk = mm::GetOuterDiskFilePath(thumbFolderPath);
+                    target = mm::app::IsDirectoryW(disk) ? disk : mm::app::GetParentDirW(disk);
+                }
+            } else if (!doc.sourcePath.empty()) {
+                std::wstring disk = mm::GetOuterDiskFilePath(doc.sourcePath);
+                target = mm::app::IsDirectoryW(disk) ? disk : mm::app::GetParentDirW(disk);
+            }
+            if (!target.empty()) {
+                ShellExecuteW(hwnd, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
             break;
+        }
         case IDM_SAVE_CONFIG:
             SaveWindowPlacementToConfig();
             mm::SaveConfigIni(configPath, cfg);
@@ -760,7 +797,10 @@ LRESULT HandleCopyData(ViewerApp& app, HWND hwnd, LPARAM lp) {
             if (mode == L'T') {
                 app.EnterFolderThumbs(path, L"");
             } else {
-                if (mode == L'W') app.webtoonMode = true;
+                if (mode == L'W') {
+                    app.webtoonMode = true;
+                    app.webtoonManualMode = true;
+                }
                 if (app.OpenPath(path)) app.SchedulePrefetch();
             }
         } else if (!payload.empty()) {
@@ -1204,12 +1244,65 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
         return 0;
     }
     if ((GET_KEYSTATE_WPARAM(wp) & MK_CONTROL) != 0) {
+        double vw = (double)std::max(1, app.renderer.ViewportW());
+        double vh = (double)std::max(1, app.renderer.ViewportH());
+        double mx = vw * 0.5, my = vh * 0.5;
+        POINT pt{};
+        if (app.hwnd && GetCursorPos(&pt) && ScreenToClient(app.hwnd, &pt)) {
+            if (pt.x >= 0 && pt.x <= (int)vw && pt.y >= 0 && pt.y <= (int)vh) {
+                mx = (double)pt.x;
+                my = (double)pt.y;
+            }
+        }
         double factor = std::pow(1.15, notches);
-        app.userZoom = std::clamp(app.userZoom * factor, 0.1, 6.0);
-        app.interactiveZoom = true;
-        app.zoomSettleDeadlineSec = mm::GetMonotonicTimeSec() + 0.12;
-        if (app.webtoonMode) app.RecomputeWebtoonLayout(true);
-        else app.ClampScroll();
+        if (app.webtoonMode) {
+            int oldTW = app.GetWebtoonTargetW();
+            double oldDrawX0 = (oldTW < (int)vw) ? std::floor((vw - (double)oldTW) * 0.5) : -std::floor(app.scrollX);
+            double u = (oldTW > 0) ? std::clamp((mx - oldDrawX0) / (double)oldTW, 0.0, 1.0) : 0.5;
+            double oldDocY = app.scrollY + my;
+            int anchorIdx = -1;
+            double anchorFrac = 0.0;
+            if (!app.doc.webtoonLayout.empty()) {
+                for (const auto& it : app.doc.webtoonLayout) {
+                    if (oldDocY < (double)(it.yTop + it.scaledH + app.cfg.webtoonGapPx) ||
+                        it.pageIndex == app.doc.webtoonLayout.back().pageIndex) {
+                        anchorIdx = it.pageIndex;
+                        anchorFrac = std::clamp((oldDocY - (double)it.yTop) / std::max(1.0, (double)it.scaledH), 0.0, 1.0);
+                        break;
+                    }
+                }
+            }
+            app.userZoom = std::clamp(app.userZoom * factor, 0.1, 6.0);
+            app.interactiveZoom = true;
+            app.zoomSettleDeadlineSec = mm::GetMonotonicTimeSec() + 0.12;
+            app.RecomputeWebtoonLayout(false);
+            int newTW = app.GetWebtoonTargetW();
+            app.scrollX = (newTW > (int)vw) ? (u * (double)newTW - mx) : 0.0;
+            if (anchorIdx >= 0) {
+                for (const auto& it : app.doc.webtoonLayout) {
+                    if (it.pageIndex == anchorIdx) {
+                        app.scrollY = (double)it.yTop + anchorFrac * (double)it.scaledH - my;
+                        break;
+                    }
+                }
+            }
+            app.ClampScroll();
+        } else {
+            int oldW = 0, oldH = 0;
+            app.GetCurrentScaledSize(oldW, oldH);
+            double oldDrawX0 = (oldW < (int)vw) ? std::floor((vw - (double)oldW) * 0.5) : -std::floor(app.scrollX);
+            double oldDrawY0 = (oldH < (int)vh) ? std::floor((vh - (double)oldH) * 0.5) : -std::floor(app.scrollY);
+            double u = (oldW > 0) ? std::clamp((mx - oldDrawX0) / (double)oldW, 0.0, 1.0) : 0.5;
+            double v = (oldH > 0) ? std::clamp((my - oldDrawY0) / (double)oldH, 0.0, 1.0) : 0.5;
+            app.userZoom = std::clamp(app.userZoom * factor, 0.1, 6.0);
+            app.interactiveZoom = true;
+            app.zoomSettleDeadlineSec = mm::GetMonotonicTimeSec() + 0.12;
+            int newW = 0, newH = 0;
+            app.GetCurrentScaledSize(newW, newH);
+            app.scrollX = (newW > (int)vw) ? (u * (double)newW - mx) : 0.0;
+            app.scrollY = (newH > (int)vh) ? (v * (double)newH - my) : 0.0;
+            app.ClampScroll();
+        }
         app.dirty = true;
     } else {
         double vw = (double)std::max(1, app.renderer.ViewportW());
@@ -1224,7 +1317,9 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
             double hDir = mm::HorizontalScrollDirForVerticalInput(app.cfg.viewingPosition, app.cfg.origin);
             app.IssueScrollStep(-notches * step * hDir, 0.0);
         } else {
-            double contentH = app.webtoonMode ? (double)app.doc.totalStripH : 0.0;
+            int dw = 0, dh = 0;
+            app.GetCurrentScaledSize(dw, dh);
+            double contentH = app.webtoonMode ? (double)app.doc.totalStripH : (double)dh;
             double step = mm::ResolveScrollStepPx(unit, vh, contentH, pct);
             app.IssueScrollStep(0.0, -notches * step);
             if (app.webtoonMode) app.SchedulePrefetch();
@@ -1257,7 +1352,7 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     }
 
     if (app.viewMode != AppViewMode::ImageView) {
-        if (ctrlDown && !shiftDown && !altDown && vk == 'F') {
+        if (mm::MatchesKeybind(c.kbSearch, vk, ctrlDown, shiftDown, altDown)) {
             app.OpenSearchBar();
             return 0;
         }
@@ -1389,7 +1484,8 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     if (mm::MatchesKeybind(c.kbScaleOrig, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_ORIGINAL); return 0; }
     if (mm::MatchesKeybind(c.kbScaleFitW, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_FITWIDTH); return 0; }
     if (mm::MatchesKeybind(c.kbScaleFitWin, vk, ctrlDown, shiftDown, altDown)) { app.HandleCommand(IDM_SCALE_FITWIN); return 0; }
-    if (mm::MatchesKeybind(c.kbRotateCW, vk, ctrlDown, shiftDown, altDown)) { app.RotateCurrentPageCW(); return 0; }
+    if (mm::MatchesKeybind(c.kbRotateCW, vk, ctrlDown, shiftDown, altDown)) { app.RotateCurrentPage(1); return 0; }
+    if (mm::MatchesKeybind(c.kbRotateCCW, vk, ctrlDown, shiftDown, altDown)) { app.RotateCurrentPage(-1); return 0; }
     return 0;
 }
 

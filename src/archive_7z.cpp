@@ -673,6 +673,7 @@ bool IsSameOrAncestorArcFolder(const std::wstring& candFolderNorm, const std::ws
 // 3. ArchiveEngine Implementation & Handle Pool
 struct ArchiveEngine::Impl {
     HMODULE dll = nullptr;
+    std::atomic<bool> initialized{ false };
     PFN_CreateObject createObj = nullptr;
     PFN_GetNumberOfFormats getNumFormats = nullptr;
     PFN_GetHandlerProperty2 getHandlerProp = nullptr;
@@ -1032,6 +1033,7 @@ struct ArchiveEngine::Impl {
 
         // Universal fallback: extract compressed/solid/non-zip child entry once into shared RAM buffer.
         ExtractOptions eo;
+        eo.maxEntryBytes = 2ULL * 1024 * 1024 * 1024; // Allow nested volumes > 256 MB (images keep 256 MB cap)
         std::vector<uint32_t> one = { childRawIdx };
         auto buf = std::make_shared<std::vector<uint8_t>>();
         bool gotChild = false;
@@ -1339,6 +1341,7 @@ bool ArchiveEngine::Initialize(const std::wstring& exeDir, std::string& errOut) 
             impl_->getNumFormats = nf;
             impl_->getHandlerProp = hp;
             impl_->LoadFormats();
+            impl_->initialized.store(true, std::memory_order_release);
             LogFmt(LogLevel::Info, "Loaded 7z.dll (%zu format handlers) from %s",
                    impl_->formats.size(), WideToUtf8(c).c_str());
             return true;
@@ -1350,7 +1353,7 @@ bool ArchiveEngine::Initialize(const std::wstring& exeDir, std::string& errOut) 
 }
 
 bool ArchiveEngine::IsInitialized() const {
-    return impl_->dll != nullptr;
+    return impl_ && impl_->initialized.load(std::memory_order_acquire);
 }
 
 ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, bool allowExtensionless) {

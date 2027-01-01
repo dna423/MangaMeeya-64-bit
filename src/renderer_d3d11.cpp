@@ -199,6 +199,29 @@ struct RendererD3D11::Impl {
     ComPtr<ID3D11Buffer> resampleCb;
     ComPtr<ID3D11RasterizerState> rsNoCull;
     ComPtr<ID3D11BlendState> bsOpaque;
+    ComPtr<ID3D11BlendState> bsAlpha;
+
+    // Reusable GPU tile slots for looping GIF/WebP/AVIF/WebM playback (single, spread, or visible webtoon pages)
+    static constexpr int kMaxAnimSlots = 8;
+    struct AnimTileSlot {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        uint64_t pageKey = 0;
+        int cachedIdx = -1;
+        int cachedW = 0;
+        int cachedH = 0;
+        bool cachedLinear = true;
+        int cachedArMilli = 1000;
+        void Reset() {
+            srv.Reset();
+            tex.Reset();
+            pageKey = 0;
+            cachedIdx = -1;
+            cachedW = 0;
+            cachedH = 0;
+        }
+    };
+    AnimTileSlot animSlots[kMaxAnimSlots];
 
     // D2D1 / DirectWrite interop for OSD status text, ThumbNail4 labels & MinGW ABI smoke test
     ComPtr<ID2D1Factory> d2dFactory;
@@ -309,7 +332,8 @@ struct RendererD3D11::Impl {
         swapChain.Reset();
         rsNoCull.Reset();
         bsOpaque.Reset();
-        quadCb.Reset();
+        bsAlpha.Reset();
+        for (int i = 0; i < kMaxAnimSlots; i++) animSlots[i].Reset();
         resampleCb.Reset();
         sampPoint.Reset();
         sampLinear.Reset();
@@ -525,6 +549,17 @@ struct RendererD3D11::Impl {
         bd.RenderTarget[0].BlendEnable = FALSE;
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         device->CreateBlendState(&bd, &bsOpaque);
+
+        D3D11_BLEND_DESC abd{};
+        abd.RenderTarget[0].BlendEnable = TRUE;
+        abd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        abd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        abd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        abd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        abd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        abd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        abd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        device->CreateBlendState(&abd, &bsAlpha);
         QueryPerformanceCounter(&p3);
         LogFmt(LogLevel::Info,
                "PROF_D3D11_DEV device=%.2fms shaders=%.2fms states=%.2fms total=%.2fms",
@@ -856,6 +891,88 @@ struct RendererD3D11::Impl {
         EvictVramIfNeeded(settings.vramBudgetBytes);
         auto fit = tileCache.find(key);
         return (fit != tileCache.end()) ? &fit->second : nullptr;
+    }
+
+    // Finds cached tiles at the closest existing resolution for zero-Lanczos interactive wheel zooming.
+    bool FindBestZoomFallbackTiles(
+        uint64_t pageKey,
+        int targetPreW,
+        int& outBestW,
+        int& outBestH,
+        std::vector<const CachedTile*>& outTiles) const
+    {
+        outTiles.clear();
+        outBestW = 0;
+        outBestH = 0;
+        int bestDiff = INT_MAX;
+        for (const auto& kv : tileCache) {
+            if (kv.first.pageKey != pageKey) continue;
+            int diff = std::abs(kv.first.dstW - targetPreW);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                outBestW = kv.first.dstW;
+                outBestH = kv.first.dstH;
+            }
+        }
+        if (outBestW <= 0 || outBestH <= 0) return false;
+        for (const auto& kv : tileCache) {
+            if (kv.first.pageKey == pageKey && kv.first.dstW == outBestW && kv.first.dstH == outBestH) {
+                outTiles.push_back(&kv.second);
+            }
+        }
+        return !outTiles.empty();
+    }
+
+    ID3D11ShaderResourceView* GetOrBuildAnimFrameSrv(
+        const PageInput& page,
+        int preW,
+        int preH,
+        const RenderSettings& settings,
+        int slotIdx = 0)
+    {
+        AnimTileSlot& slot = animSlots[std::clamp(slotIdx, 0, kMaxAnimSlots - 1)];
+        const DecodedFrame* overrideSrc = page.animFrameOverride;
+        if (!overrideSrc && (!page.frame || !page.frame->anim)) return nullptr;
+        int idx = 0;
+        if (overrideSrc) {
+            idx = page.animFrameIdx;
+        } else {
+            int total = 1 + (int)page.frame->anim->frames.size();
+            idx = ((page.animFrameIdx % total) + total) % total;
+        }
+        int arMilli = (int)std::lround(std::clamp(settings.antiRinging, 0.0f, 1.0f) * 1000.0f);
+        int tw = std::clamp(preW, 1, 16384);
+        int th = std::clamp(preH, 1, 16384);
+
+        if (slot.srv && slot.pageKey == page.pageKey &&
+            (settings.interactiveZoom ||
+             (slot.cachedIdx == idx && slot.cachedW == tw && slot.cachedH == th &&
+              slot.cachedLinear == settings.linearLightLanczos && slot.cachedArMilli == arMilli))) {
+            return slot.srv.Get();
+        }
+        const DecodedFrame& src = overrideSrc
+            ? *overrideSrc
+            : ((idx == 0) ? *page.frame : page.frame->anim->frames[(size_t)(idx - 1)]);
+        if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) return slot.srv.Get();
+
+        TileSlicePlan fullSlice{};
+        fullSlice.tileIndex = 0;
+        fullSlice.dstY0 = 0;
+        fullSlice.dstH = th;
+        ComPtr<ID3D11Texture2D> newTex;
+        ComPtr<ID3D11ShaderResourceView> newSrv;
+        if (!BuildResampledTileGpu(src, nullptr, nullptr, tw, th, fullSlice, settings, newTex, newSrv)) {
+            return slot.srv.Get();
+        }
+        slot.tex = std::move(newTex);
+        slot.srv = std::move(newSrv);
+        slot.pageKey = page.pageKey;
+        slot.cachedIdx = idx;
+        slot.cachedW = tw;
+        slot.cachedH = th;
+        slot.cachedLinear = settings.linearLightLanczos;
+        slot.cachedArMilli = arMilli;
+        return slot.srv.Get();
     }
 
     void DrawQuad(ID3D11ShaderResourceView* srv, float x0, float y0, float x1, float y1, bool bilinear, int rotQuarters = 0) {
@@ -1272,7 +1389,7 @@ struct RendererD3D11::Impl {
         D3D11_VIEWPORT vp{ 0.0f, 0.0f, (float)vpW, (float)vpH, 0.0f, 1.0f };
         ctx->RSSetViewports(1, &vp);
         ctx->RSSetState(rsNoCull.Get());
-        ctx->OMSetBlendState(bsOpaque.Get(), nullptr, 0xFFFFFFFF);
+        ctx->OMSetBlendState(bsAlpha ? bsAlpha.Get() : bsOpaque.Get(), nullptr, 0xFFFFFFFF);
         ID3D11RenderTargetView* rtv = backBufferRtv.Get();
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
     }
@@ -1552,30 +1669,54 @@ bool RendererD3D11::RenderSinglePage(
         double drawX0 = (dstW < impl_->vpW) ? std::floor((impl_->vpW - dstW) * 0.5) : -std::floor(scrollX);
         double drawY0 = (dstH < impl_->vpH) ? std::floor((impl_->vpH - dstH) * 0.5) : -std::floor(scrollY);
 
-        auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, preW, preH);
-        for (const auto& s : slices) {
+        auto pushRotatedRect = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen) {
             float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
             if (rot == 0) {
                 tx0 = (float)drawX0; tx1 = (float)(drawX0 + dstW);
-                ty0 = (float)(drawY0 + s.dstY0); ty1 = ty0 + (float)s.dstH;
+                ty0 = (float)(drawY0 + yStart); ty1 = (float)(ty0 + yLen);
             } else if (rot == 1) {
-                tx0 = (float)(drawX0 + dstW - (s.dstY0 + s.dstH));
-                tx1 = (float)(drawX0 + dstW - s.dstY0);
+                tx0 = (float)(drawX0 + dstW - (yStart + yLen));
+                tx1 = (float)(drawX0 + dstW - yStart);
                 ty0 = (float)drawY0; ty1 = (float)(drawY0 + dstH);
             } else if (rot == 2) {
                 tx0 = (float)drawX0; tx1 = (float)(drawX0 + dstW);
-                ty0 = (float)(drawY0 + dstH - (s.dstY0 + s.dstH));
-                ty1 = (float)(drawY0 + dstH - s.dstY0);
+                ty0 = (float)(drawY0 + dstH - (yStart + yLen));
+                ty1 = (float)(drawY0 + dstH - yStart);
             } else {
-                tx0 = (float)(drawX0 + s.dstY0);
-                tx1 = (float)(drawX0 + s.dstY0 + s.dstH);
+                tx0 = (float)(drawX0 + yStart);
+                tx1 = (float)(drawX0 + yStart + yLen);
                 ty0 = (float)drawY0; ty1 = (float)(drawY0 + dstH);
             }
-            if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) continue;
+            if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) return;
+            draws.push_back({ srv, tx0, ty0, tx1, ty1, rot });
+        };
 
-            CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
-            if (!ct || !ct->srv) continue;
-            draws.push_back({ ct->srv, tx0, ty0, tx1, ty1, rot });
+        if (page.animFrameOverride || (page.frame->anim && !page.frame->anim->frames.empty())) {
+            if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(page, preW, preH, settings, 0)) {
+                pushRotatedRect(asrv, 0.0, (double)preH);
+            }
+        } else {
+            bool usedZoomFallback = false;
+            if (settings.interactiveZoom) {
+                int bw = 0, bh = 0;
+                std::vector<const CachedTile*> cached;
+                if (impl_->FindBestZoomFallbackTiles(page.pageKey, preW, bw, bh, cached)) {
+                    double sy = (double)preH / (double)bh;
+                    for (const CachedTile* ct : cached) {
+                        if (!ct || !ct->srv) continue;
+                        pushRotatedRect(ct->srv.Get(), (double)ct->dstY0 * sy, (double)ct->dstH * sy);
+                    }
+                    usedZoomFallback = !draws.empty();
+                }
+            }
+            if (!usedZoomFallback) {
+                auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, preW, preH);
+                for (const auto& s : slices) {
+                    CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
+                    if (!ct || !ct->srv) continue;
+                    pushRotatedRect(ct->srv.Get(), (double)s.dstY0, (double)s.dstH);
+                }
+            }
         }
     }
 
@@ -1617,46 +1758,68 @@ bool RendererD3D11::RenderTwoPageSpread(
     double baseY = (totalH < impl_->vpH) ? std::floor((impl_->vpH - totalH) * 0.5) : -std::floor(scrollY);
 
     std::vector<Impl::PreparedDraw> draws;
-    auto collectOne = [&](const PageInput& pg, int dw, int dh, double px0, double py0) {
+    auto collectOne = [&](const PageInput& pg, int dw, int dh, double px0, double py0, int animSlotIdx) {
         if (!pg.frame || dw <= 0 || dh <= 0) return;
         int rot = (int)(pg.rotation & 3u);
         bool odd = (rot == 1 || rot == 3);
         int preW = odd ? dh : dw;
         int preH = odd ? dw : dh;
-        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, preW, preH);
-        for (const auto& s : slices) {
+        auto pushRot = [&](ID3D11ShaderResourceView* srv, double yStart, double yLen) {
             float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
             if (rot == 0) {
                 tx0 = (float)px0; tx1 = (float)(px0 + dw);
-                ty0 = (float)(py0 + s.dstY0); ty1 = ty0 + (float)s.dstH;
+                ty0 = (float)(py0 + yStart); ty1 = (float)(ty0 + yLen);
             } else if (rot == 1) {
-                tx0 = (float)(px0 + dw - (s.dstY0 + s.dstH));
-                tx1 = (float)(px0 + dw - s.dstY0);
+                tx0 = (float)(px0 + dw - (yStart + yLen));
+                tx1 = (float)(px0 + dw - yStart);
                 ty0 = (float)py0; ty1 = (float)(py0 + dh);
             } else if (rot == 2) {
                 tx0 = (float)px0; tx1 = (float)(px0 + dw);
-                ty0 = (float)(py0 + dh - (s.dstY0 + s.dstH));
-                ty1 = (float)(py0 + dh - s.dstY0);
+                ty0 = (float)(py0 + dh - (yStart + yLen));
+                ty1 = (float)(py0 + dh - yStart);
             } else {
-                tx0 = (float)(px0 + s.dstY0);
-                tx1 = (float)(px0 + s.dstY0 + s.dstH);
+                tx0 = (float)(px0 + yStart);
+                tx1 = (float)(px0 + yStart + yLen);
                 ty0 = (float)py0; ty1 = (float)(py0 + dh);
             }
-            if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) continue;
+            if (ty1 < 0.0f || ty0 > (float)impl_->vpH || tx1 < 0.0f || tx0 > (float)impl_->vpW) return;
+            draws.push_back({ srv, tx0, ty0, tx1, ty1, rot });
+        };
+        if (pg.animFrameOverride || (pg.frame->anim && !pg.frame->anim->frames.empty())) {
+            if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(pg, preW, preH, settings, animSlotIdx)) {
+                pushRot(asrv, 0.0, (double)preH);
+            }
+            return;
+        }
+        if (settings.interactiveZoom) {
+            int bw = 0, bh = 0;
+            std::vector<const CachedTile*> cached;
+            if (impl_->FindBestZoomFallbackTiles(pg.pageKey, preW, bw, bh, cached)) {
+                double sy = (double)preH / (double)bh;
+                size_t before = draws.size();
+                for (const CachedTile* ct : cached) {
+                    if (!ct || !ct->srv) continue;
+                    pushRot(ct->srv.Get(), (double)ct->dstY0 * sy, (double)ct->dstH * sy);
+                }
+                if (draws.size() > before) return;
+            }
+        }
+        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, preW, preH);
+        for (const auto& s : slices) {
             CachedTile* ct = impl_->GetOrBuildTile(pg, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
             if (!ct || !ct->srv) continue;
-            draws.push_back({ ct->srv, tx0, ty0, tx1, ty1, rot });
+            pushRot(ct->srv.Get(), (double)s.dstY0, (double)s.dstH);
         }
     };
 
     if (hasL) {
         double ly = baseY + std::floor((totalH - leftDstH) * 0.5);
-        collectOne(leftPage, leftDstW, leftDstH, baseX, ly);
+        collectOne(leftPage, leftDstW, leftDstH, baseX, ly, 0);
     }
     if (hasR) {
         double rx = baseX + (hasL ? (double)(leftDstW + gap) : 0.0);
         double ry = baseY + std::floor((totalH - rightDstH) * 0.5);
-        collectOne(rightPage, rightDstW, rightDstH, rx, ry);
+        collectOne(rightPage, rightDstW, rightDstH, rx, ry, 1);
     }
 
     impl_->BeginBackBuffer(settings.bgColorRgb);
@@ -1674,7 +1837,8 @@ bool RendererD3D11::RenderWebtoonStrip(
     double scrollY,
     const RenderSettings& settings,
     const std::wstring& osdText,
-    bool& outDeviceLost)
+    bool& outDeviceLost,
+    double scrollX)
 {
     outDeviceLost = false;
     if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
@@ -1682,7 +1846,7 @@ bool RendererD3D11::RenderWebtoonStrip(
 
     // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
     std::vector<Impl::PreparedDraw> draws;
-    double drawX0 = (targetW < impl_->vpW) ? std::floor((impl_->vpW - targetW) * 0.5) : 0.0;
+    double drawX0 = (targetW < impl_->vpW) ? std::floor((impl_->vpW - targetW) * 0.5) : -std::floor(scrollX);
     double viewTop = std::floor(scrollY);
 
     for (size_t i = 0; i < layout.size(); i++) {
@@ -1700,6 +1864,29 @@ bool RendererD3D11::RenderWebtoonStrip(
 
         int dstW = item.scaledW;
         int dstH = (int)std::min<int64_t>(item.scaledH, 200000); // Per-page safety ceiling
+        if (pg.animSlotIdx >= 0 &&
+            (pg.animFrameOverride || (pg.frame->anim && !pg.frame->anim->frames.empty()))) {
+            if (auto* asrv = impl_->GetOrBuildAnimFrameSrv(pg, dstW, dstH, settings, pg.animSlotIdx)) {
+                draws.push_back({ asrv, (float)drawX0, (float)py0, (float)(drawX0 + dstW), (float)(py0 + dstH) });
+            }
+            continue;
+        }
+        if (settings.interactiveZoom) {
+            int bw = 0, bh = 0;
+            std::vector<const CachedTile*> cached;
+            if (impl_->FindBestZoomFallbackTiles(pg.pageKey, dstW, bw, bh, cached)) {
+                double sy = (double)dstH / (double)bh;
+                size_t before = draws.size();
+                for (const CachedTile* ct : cached) {
+                    if (!ct || !ct->srv) continue;
+                    float ty0 = (float)(py0 + (double)ct->dstY0 * sy);
+                    float ty1 = (float)(ty0 + (double)ct->dstH * sy);
+                    if (ty1 < -16.0f || ty0 > (float)impl_->vpH + 16.0f) continue;
+                    draws.push_back({ ct->srv, (float)drawX0, ty0, (float)(drawX0 + dstW), ty1 });
+                }
+                if (draws.size() > before) continue;
+            }
+        }
         auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, dstW, dstH);
         for (const auto& s : slices) {
             float ty0 = (float)(py0 + s.dstY0);
