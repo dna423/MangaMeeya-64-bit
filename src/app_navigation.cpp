@@ -6,6 +6,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <unordered_set>
@@ -24,11 +25,13 @@ std::wstring GetExeDirW() {
 }
 
 bool IsDirectoryW(const std::wstring& path) {
+    if (mm::IsVirtualArchivePathW(path)) return false;
     DWORD a = GetFileAttributesW(path.c_str());
     return (a != INVALID_FILE_ATTRIBUTES) && ((a & FILE_ATTRIBUTE_DIRECTORY) != 0);
 }
 
 std::wstring GetParentDirW(const std::wstring& path) {
+    if (mm::IsVirtualArchivePathW(path)) return mm::GetVirtualOuterPath(path);
     std::wstring p = path;
     while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
     size_t sl = p.find_last_of(L"\\/");
@@ -38,6 +41,7 @@ std::wstring GetParentDirW(const std::wstring& path) {
 }
 
 std::wstring GetLeafNameW(const std::wstring& path) {
+    if (mm::IsVirtualArchivePathW(path)) return mm::GetVirtualInnerName(path);
     size_t sl = path.find_last_of(L"\\/");
     return (sl == std::wstring::npos) ? path : path.substr(sl + 1);
 }
@@ -315,6 +319,9 @@ void RunEarlyPreloadWorker(
 
     std::vector<uint8_t> rawBytes;
     bool gotBytes = false;
+    bool hasNested = false;
+    std::wstring outerContainerPath;
+    std::wstring nestedNextSib;
     std::string err;
     if (isArc) {
         app.EnsureArchiveInitialized();
@@ -323,6 +330,17 @@ void RunEarlyPreloadWorker(
         auto res = app.archive.OpenAndIndex(containerPath);
         double tIdx = mm::GetMonotonicTimeSec();
         preload->indexMs = (tIdx - tInit) * 1000.0;
+        if (res.ok && res.entries.empty() && !res.nestedArchives.empty()) {
+            outerContainerPath = containerPath;
+            containerPath = mm::MakeVirtualArchivePath(containerPath, res.nestedArchives.front().rawFullPath);
+            nestedNextSib = (res.nestedArchives.size() > 1)
+                ? mm::MakeVirtualArchivePath(outerContainerPath, res.nestedArchives[1].rawFullPath)
+                : L"";
+            res = app.archive.OpenAndIndex(containerPath);
+        } else if (res.ok && !res.nestedArchives.empty()) {
+            hasNested = true;
+            nestedNextSib = mm::MakeVirtualArchivePath(containerPath, res.nestedArchives.front().rawFullPath);
+        }
         if (res.ok && !res.entries.empty()) {
             entries = res.entries;
             fsz = res.key.fileSize;
@@ -364,11 +382,14 @@ void RunEarlyPreloadWorker(
         }
     }
 
-    std::wstring parentDir = GetParentDirW(containerPath);
+    std::wstring diskContainer = mm::GetOuterDiskFilePath(containerPath);
+    std::wstring parentDir = GetParentDirW(diskContainer);
     {
         std::lock_guard<std::mutex> lock(preload->mtx);
         preload->ok = ok;
         preload->isArchive = isArc;
+        preload->hasNestedArchives = hasNested;
+        preload->outerContainerPath = outerContainerPath;
         preload->containerPath = containerPath;
         preload->parentDir = parentDir;
         preload->filePaths = std::move(files);
@@ -378,16 +399,20 @@ void RunEarlyPreloadWorker(
         preload->initialPage = initIdx;
         preload->frame = std::move(frame);
         preload->err = std::move(err);
+        if (!nestedNextSib.empty()) {
+            preload->nextSiblingPath = nestedNextSib;
+            preload->siblingsReady = true;
+        }
         preload->ready = true;
         preload->cv.notify_all();
     }
 
     // Enumerate sibling containers AFTER signaling Page 0 ready so it never delays Frame 1!
-    if (ok) {
+    if (ok && nestedNextSib.empty()) {
         double ts0 = mm::GetMonotonicTimeSec();
         auto sibs = ListSiblingContainers(parentDir);
         std::wstring prevS, nextS;
-        FindAdjacentViewableSiblings(sibs, containerPath, prevS, nextS);
+        FindAdjacentViewableSiblings(sibs, diskContainer, prevS, nextS);
         double ts1 = mm::GetMonotonicTimeSec();
         std::lock_guard<std::mutex> lock(preload->mtx);
         preload->prevSiblingPath = std::move(prevS);
@@ -407,7 +432,7 @@ void RunEarlyPreloadWorker(
 } // namespace mm::app
 
 // 3. Archive / Folder Opening, Sibling Hopping & Page Stepping
-bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool allowNestedFallback) {
+bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool allowNestedFallback, bool enterNestedOnReverse) {
     using namespace mm::app;
     std::wstring path = rawPath;
     if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
@@ -429,8 +454,10 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
 
     std::vector<std::wstring> preFiles;
     std::vector<mm::ArchiveEntry> preArcEntries;
+    std::vector<mm::ArchiveEntry> preNestedArcs;
     uint64_t preArcSize = 0, preArcMtime = 0;
     std::wstring containerPath = path;
+    std::wstring outerContainerPath;
     int initialPage = 0;
 
     if (targetIsDir) {
@@ -439,10 +466,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
         if (!preFiles.empty()) {
             if (startAtLastPage) initialPage = (int)preFiles.size() - 1;
         } else {
-            // During sibling hopping, never descend into child archives (traps navigation)
-            // or switch into empty FolderThumbs (black screen + folder-only loop).
             if (!allowNestedFallback) return false;
-            // Direct user open: try first direct archive (sorted), else fall back to thumbnail view.
             auto siblings = ListSiblingContainers(path);
             for (const auto& cand : siblings) {
                 if (!IsDirectoryW(cand) && mm::IsSupportedArchiveExtW(cand)) {
@@ -457,14 +481,34 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
         opT1 = mm::GetMonotonicTimeSec();
         auto res = cachePool.GetArchiveIndex(path);
         opT2 = mm::GetMonotonicTimeSec();
-        if (!res || !res->ok || res->entries.empty()) {
-            FlashOsd((res && res->ok) ? L"No supported images in archive" : L"Archive open failed");
+        if (!res || !res->ok) {
+            FlashOsd(L"Archive open failed");
             mm::LogFmt(mm::LogLevel::Error, "OpenAndIndex failed: %s", res ? res->error.c_str() : "null");
             return false;
+        }
+        preNestedArcs = res->nestedArchives;
+        if (res->entries.empty()) {
+            if (!preNestedArcs.empty()) {
+                size_t pick = startAtLastPage ? (preNestedArcs.size() - 1) : 0;
+                std::wstring innerPath = mm::MakeVirtualArchivePath(path, preNestedArcs[pick].rawFullPath);
+                return OpenPath(innerPath, startAtLastPage, allowNestedFallback);
+            }
+            FlashOsd(L"No supported images in archive");
+            return false;
+        }
+        // When stepping backwards from an OUTSIDE sibling into an archive that has inner zips,
+        // land at the END of the last inner zip for seamless reverse traversal!
+        // When stepping backwards from inner zip 1 back to its OWN outer cover, keep enterNestedOnReverse=false.
+        if (startAtLastPage && enterNestedOnReverse && !preNestedArcs.empty() && !mm::IsVirtualArchivePathW(path)) {
+            std::wstring lastInner = mm::MakeVirtualArchivePath(path, preNestedArcs.back().rawFullPath);
+            return OpenPath(lastInner, true, allowNestedFallback, true);
         }
         preArcEntries = res->entries;
         preArcSize = res->key.fileSize;
         preArcMtime = res->key.lastWriteUtc;
+        if (mm::IsVirtualArchivePathW(path)) {
+            outerContainerPath = mm::GetVirtualOuterPath(path);
+        }
         if (startAtLastPage) initialPage = (int)preArcEntries.size() - 1;
     } else {
         // Single image file -> open its parent folder starting on this image!
@@ -483,6 +527,9 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
 
     // Hold the currently displayed frame until the incoming page finishes decoding (zero grey flash!)
     SnapshotHeldFrame();
+    CloseSearchBar(false);
+    CancelRecursiveSearchCrawl();
+    thumbContainerView = false;
 
     CancelAllScrolls();
     thumbPool.CancelAll();
@@ -496,18 +543,56 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
     ViewerDoc nd;
     nd.gen = newGen;
     nd.sourcePath = containerPath;
-    nd.parentDir = GetParentDirW(containerPath);
+    nd.outerContainerPath = outerContainerPath;
+    nd.hasNestedArchives = !preNestedArcs.empty();
+    std::wstring diskPath = mm::GetOuterDiskFilePath(containerPath);
+    nd.parentDir = GetParentDirW(diskPath);
     SwitchActiveCacheFolder(nd.parentDir);
-    nd.displayTitle = GetLeafNameW(containerPath);
+    if (!outerContainerPath.empty()) {
+        nd.displayTitle = GetLeafNameW(diskPath) + L" / " + mm::GetVirtualInnerName(containerPath);
+    } else {
+        nd.displayTitle = GetLeafNameW(containerPath);
+    }
     nd.isArchive = targetIsArc;
     nd.arcFileSize = preArcSize;
     nd.arcMtimeUtc = preArcMtime;
 
-    // Resolve sibling neighbors once per container open (skip empty / archive-only folders)
+    // Resolve sibling neighbors once per container open (nested chapters or outer folder siblings)
     {
         double s0 = mm::GetMonotonicTimeSec();
-        auto siblings = ListSiblingContainers(nd.parentDir);
-        FindAdjacentViewableSiblings(siblings, containerPath, nd.prevSiblingPath, nd.nextSiblingPath);
+        size_t sibCount = 0;
+        if (!outerContainerPath.empty()) {
+            auto outerRes = cachePool.GetArchiveIndex(outerContainerPath);
+            if (outerRes && outerRes->ok) {
+                std::vector<std::wstring> innerList;
+                if (!outerRes->entries.empty()) innerList.push_back(outerContainerPath);
+                for (const auto& na : outerRes->nestedArchives) {
+                    innerList.push_back(mm::MakeVirtualArchivePath(outerContainerPath, na.rawFullPath));
+                }
+                sibCount = innerList.size();
+                for (size_t i = 0; i < innerList.size(); i++) {
+                    if (_wcsicmp(innerList[i].c_str(), containerPath.c_str()) == 0) {
+                        if (i > 0) nd.prevSiblingPath = innerList[i - 1];
+                        if (i + 1 < innerList.size()) nd.nextSiblingPath = innerList[i + 1];
+                        break;
+                    }
+                }
+            }
+            if (nd.prevSiblingPath.empty() || nd.nextSiblingPath.empty()) {
+                auto outerSibs = ListSiblingContainers(nd.parentDir);
+                std::wstring op, on;
+                FindAdjacentViewableSiblings(outerSibs, diskPath, op, on);
+                if (nd.prevSiblingPath.empty()) nd.prevSiblingPath = op;
+                if (nd.nextSiblingPath.empty()) nd.nextSiblingPath = on;
+            }
+        } else {
+            auto siblings = ListSiblingContainers(nd.parentDir);
+            sibCount = siblings.size();
+            FindAdjacentViewableSiblings(siblings, containerPath, nd.prevSiblingPath, nd.nextSiblingPath);
+            if (nd.hasNestedArchives) {
+                nd.nextSiblingPath = mm::MakeVirtualArchivePath(containerPath, preNestedArcs.front().rawFullPath);
+            }
+        }
         opT3 = mm::GetMonotonicTimeSec();
         if (profileStartup) {
             mm::LogFmt(mm::LogLevel::Info,
@@ -515,7 +600,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
                        (opT1 - opT0) * 1000.0,
                        (opT2 > opT1 ? (opT2 - opT1) * 1000.0 : 0.0),
                        (opT3 - s0) * 1000.0,
-                       siblings.size(),
+                       sibCount,
                        (opT3 - opT0) * 1000.0);
         }
     }
@@ -624,9 +709,15 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     ViewerDoc nd;
     nd.gen = newGen;
     nd.sourcePath = pre.containerPath;
+    nd.outerContainerPath = pre.outerContainerPath;
+    nd.hasNestedArchives = pre.hasNestedArchives;
     nd.parentDir = pre.parentDir;
     SwitchActiveCacheFolder(nd.parentDir);
-    nd.displayTitle = GetLeafNameW(pre.containerPath);
+    if (!nd.outerContainerPath.empty()) {
+        nd.displayTitle = GetLeafNameW(mm::GetOuterDiskFilePath(pre.containerPath)) + L" / " + mm::GetVirtualInnerName(pre.containerPath);
+    } else {
+        nd.displayTitle = GetLeafNameW(pre.containerPath);
+    }
     nd.isArchive = pre.isArchive;
     nd.arcFileSize = pre.arcFileSize;
     nd.arcMtimeUtc = pre.arcMtimeUtc;
@@ -713,9 +804,95 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     return true;
 }
 
-bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs) {
+bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs, bool enterNestedFromOuter) {
     using namespace mm::app;
     if (doc.sourcePath.empty() || delta == 0) return false;
+    int step = (delta > 0) ? 1 : -1;
+    if (viewMode == AppViewMode::ImageView && !webtoonMode) {
+        SavePanLockPosition();
+    }
+
+    // 1. Inside an outer archive with loose images + nested archives (e.g. test.zip cover):
+    //    Next page (enterNestedFromOuter=true) enters 1.zip; Shift+Right (false) skips straight to test2.zip!
+    if (enterNestedFromOuter && doc.hasNestedArchives && doc.outerContainerPath.empty() && step > 0) {
+        auto outerRes = cachePool.GetArchiveIndex(doc.sourcePath);
+        if (outerRes && outerRes->ok && !outerRes->nestedArchives.empty()) {
+            std::wstring nextInner = mm::MakeVirtualArchivePath(doc.sourcePath, outerRes->nestedArchives.front().rawFullPath);
+            if (OpenPath(nextInner, false, false)) {
+                SchedulePrefetch();
+                return true;
+            }
+        }
+    }
+
+    // 2. Inside a nested virtual archive (outer.zip|k.zip): step siblings inside outer, then exit to outer folder!
+    if (!doc.outerContainerPath.empty()) {
+        std::wstring walkOuter = doc.outerContainerPath;
+        std::wstring walkCur = doc.sourcePath;
+        while (!walkOuter.empty()) {
+            auto outerRes = cachePool.GetArchiveIndex(walkOuter);
+            if (outerRes && outerRes->ok) {
+                std::vector<std::wstring> innerList;
+                if (!outerRes->entries.empty()) innerList.push_back(walkOuter);
+                for (const auto& na : outerRes->nestedArchives) {
+                    innerList.push_back(mm::MakeVirtualArchivePath(walkOuter, na.rawFullPath));
+                }
+                int curIdx = -1;
+                for (size_t i = 0; i < innerList.size(); i++) {
+                    if (_wcsicmp(innerList[i].c_str(), walkCur.c_str()) == 0) {
+                        curIdx = (int)i;
+                        break;
+                    }
+                }
+                if (curIdx >= 0) {
+                    for (int idx = curIdx + step; idx >= 0 && idx < (int)innerList.size(); idx += step) {
+                        // Returning from inner[0] back to walkOuter's own loose cover must NOT bounce to lastInner!
+                        bool enterNested = (_wcsicmp(innerList[idx].c_str(), walkOuter.c_str()) != 0);
+                        if (OpenPath(innerList[idx], startAtLastPage, false, enterNested)) {
+                            SchedulePrefetch();
+                            return true;
+                        }
+                    }
+                }
+            }
+            // Exhausted this outer archive -> climb out one level.
+            walkCur = walkOuter;
+            if (mm::IsVirtualArchivePathW(walkOuter)) {
+                walkOuter = mm::GetVirtualOuterPath(walkOuter);
+            } else {
+                break;
+            }
+        }
+        // Now hop siblings in the real filesystem folder containing walkCur!
+        std::wstring outerParent = GetParentDirW(mm::GetOuterDiskFilePath(walkCur));
+        auto siblings = ListSiblingContainers(outerParent);
+        int curIdx = -1;
+        for (size_t i = 0; i < siblings.size(); i++) {
+            if (_wcsicmp(TrimTrailingSlashesW(siblings[i]).c_str(), TrimTrailingSlashesW(walkCur).c_str()) == 0) {
+                curIdx = (int)i;
+                break;
+            }
+        }
+        int tries = 0;
+        for (int idx = curIdx + step; curIdx >= 0 && idx >= 0 && idx < (int)siblings.size() && tries < 12; idx += step) {
+            const auto& cand = siblings[idx];
+            if (IsDirectoryW(cand) && !mm::FolderHasDirectImages(cand)) {
+                if (!allowFolderThumbs) continue;
+                EnterFolderThumbs(cand, L"");
+                if (!thumbItems.empty()) FlashOsd(GetLeafNameW(cand), 1.3);
+                return true;
+            }
+            tries++;
+            if (OpenPath(cand, startAtLastPage, false)) {
+                SchedulePrefetch();
+                return true;
+            }
+        }
+        FlashOsd(step > 0 ? L"Last archive/folder" : L"First archive/folder", 1.2);
+        return false;
+    }
+
+    // 3. Normal top-level container sibling hop
     std::wstring cur = TrimTrailingSlashesW(doc.sourcePath);
     std::wstring parent = GetParentDirW(cur);
     auto siblings = ListSiblingContainers(parent);
@@ -729,11 +906,7 @@ bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allow
         }
     }
     if (curIdx < 0) return false;
-    if (viewMode == AppViewMode::ImageView && !webtoonMode) {
-        SavePanLockPosition();
-    }
 
-    int step = (delta > 0) ? 1 : -1;
     int tries = 0;
     for (int idx = curIdx + step; idx >= 0 && idx < (int)siblings.size() && tries < 12; idx += step) {
         const auto& cand = siblings[idx];
@@ -804,7 +977,7 @@ void ViewerApp::StepPage(int delta, bool allowContinuous) {
     }
     if (target >= n) {
         if (allowContinuous && cfg.continuousBrowsing != 0) {
-            OpenSiblingContainer(1, false);
+            OpenSiblingContainer(1, false, false, true);
         } else {
             FlashOsd(L"End of archive", 1.0);
         }
@@ -844,6 +1017,8 @@ void ViewerApp::StepPage(int delta, bool allowContinuous) {
 // 4. Thumbnail Browser State Machine & Priority Preloading
 void ViewerApp::ScheduleThumbArchivePreloads() {
     if (viewMode != AppViewMode::FolderThumbs || cfg.thumbPreloadPages <= 0 || thumbItems.empty()) return;
+    // Freeze TrimThumbPreloads & speculative preloads while Ctrl+F search is active so typos/0-match queries never wipe warm caches!
+    if (searchBarOpen && (!searchQuery.empty() || thumbItems.empty())) return;
     int vs = 0, ve = 0;
     GetVisibleThumbRange(vs, ve);
     int focusIdx = (thumbSelected >= 0) ? thumbSelected : thumbLastVisited;
@@ -926,13 +1101,22 @@ void ViewerApp::ScheduleThumbArchivePreloads() {
 
 void ViewerApp::RecomputeThumbLayout() {
     int vw = renderer.ViewportW();
+    float topOffset = searchBarOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
     thumbLayout = mm::ComputeThumbGridLayout(
         vw, cfg.thumbColumn,
         cfg.thumbWidth, cfg.thumbHeight, 34, 10, (int)thumbItems.size());
-    if (thumbLayout.totalH > (float)renderer.ViewportH() + 1.0f && vw > 220) {
+    if (thumbLayout.totalH + topOffset > (float)renderer.ViewportH() + 1.0f && vw > 220) {
         thumbLayout = mm::ComputeThumbGridLayout(
             vw - (int)mm::kThumbScrollbarWidthPx, cfg.thumbColumn,
             cfg.thumbWidth, cfg.thumbHeight, 34, 10, (int)thumbItems.size());
+    }
+    if (topOffset > 0.0f) {
+        for (auto& c : thumbLayout.cells) {
+            c.cellY += topOffset;
+            c.imgBoxY += topOffset;
+            c.labelY += topOffset;
+        }
+        thumbLayout.totalH += topOffset;
     }
     ClampThumbScroll();
 }
@@ -968,17 +1152,18 @@ void ViewerApp::EnsureThumbSelectedVisible(bool smooth) {
     double vh = (double)std::max(1, renderer.ViewportH());
     double maxY = std::max(0.0, (double)thumbLayout.totalH - vh);
 
-    double baseY = (smooth && cfg.smoothScroll != 0) ? (thumbScrollY + thumbScroller.RemainingY()) : thumbScrollY;
+    double baseY = (smooth && cfg.thSmoothScroll != 0) ? (thumbScrollY + thumbScroller.RemainingY()) : thumbScrollY;
+    double topPad = searchBarOpen ? (double)mm::kThumbSearchBarHeightPx + 4.0 : 4.0;
     double targetY = baseY;
-    if (c.cellY - 4.0 < baseY) {
-        targetY = (double)c.cellY - 4.0;
+    if (c.cellY - topPad < baseY) {
+        targetY = (double)c.cellY - topPad;
     } else if (c.cellY + c.cellH + 10.0 > baseY + vh) {
         targetY = (double)c.cellY + (double)c.cellH + 10.0 - vh;
     }
     targetY = std::clamp(targetY, 0.0, maxY);
 
     if (std::fabs(targetY - baseY) < 0.5) return;
-    if (smooth && cfg.smoothScroll != 0) {
+    if (smooth && cfg.thSmoothScroll != 0) {
         thumbScroller.AddDelta(0.0, targetY - baseY, mm::GetMonotonicTimeSec());
     } else {
         thumbScroller.Cancel();
@@ -1008,7 +1193,7 @@ void ViewerApp::SelectThumbIndex(int idx, bool ensureVisible, bool smooth) {
 }
 
 void ViewerApp::SaveCurrentThumbScroll() {
-    if (viewMode == AppViewMode::FolderThumbs && !thumbFolderPath.empty()) {
+    if (viewMode == AppViewMode::FolderThumbs && !thumbFavoritesView && !thumbFolderPath.empty()) {
         savedThumbScrollY[mm::app::NormalizeFolderKey(thumbFolderPath)] = thumbScrollY;
     }
 }
@@ -1044,6 +1229,14 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     EnsureThumbStoreOpen();
     EnsureArchiveInitialized();
     SaveCurrentThumbScroll();
+    CloseSearchBar(false);
+    CancelRecursiveSearchCrawl();
+    thumbContainerView = false;
+    thumbFavoritesView = false;
+    if (enteredFromFavorites && !IsSameOrAncestorKey(favoriteReturnRootNorm, NormalizeFolderKey(folderPath))) {
+        enteredFromFavorites = false;
+        favoriteReturnRootNorm.clear();
+    }
     heldFrameValid = false;
     thumbScrollBarHover = false;
     thumbScrollBarDrag = false;
@@ -1101,10 +1294,23 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     int vs = 0, ve = 0;
     GetVisibleThumbRange(vs, ve);
     thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve);
-    for (auto& c : thumbCells) {
-        c.thumbKey = (thumbViewGen << 32) | (uint64_t)(&c - thumbCells.data());
+    for (size_t i = 0; i < thumbCells.size(); i++) {
+        thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
     }
+    // Store immutable unfiltered snapshot for instant, zero-eviction Ctrl+F search!
+    allThumbItems = thumbItems;
+    allThumbCells = thumbCells;
+    allDirTable.Clear();
+    allSearchEntries.clear();
+    allSearchEntries.reserve(allThumbItems.size());
+    filteredMapToAll.resize(allThumbItems.size());
+    for (size_t i = 0; i < allThumbItems.size(); i++) {
+        allSearchEntries.push_back(mm::MakeCompactSearchEntry((int)i, -1, allThumbItems[i].name));
+        filteredMapToAll[i] = (int)i;
+    }
+    SeedImeCacheFromStore();
     ScheduleThumbArchivePreloads();
+    QueueImeReadingsForBaseItems(imeGen.fetch_add(1, std::memory_order_acq_rel) + 1);
     if (thumbItems.empty()) {
         FlashOsd(L"Empty folder: " + GetLeafNameW(thumbFolderPath), 2.5);
     }
@@ -1114,9 +1320,257 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     dirty = true;
 }
 
+bool ViewerApp::IsFavoritePath(const std::wstring& path) const {
+    if (path.empty()) return false;
+    std::wstring key = mm::app::NormalizeFolderKey(path);
+    for (const auto& f : cfg.favoritePaths) {
+        if (mm::app::NormalizeFolderKey(f) == key) return true;
+    }
+    return false;
+}
+
+bool ViewerApp::IsPathInsideFavorites(const std::wstring& path) const {
+    if (path.empty()) return false;
+    std::wstring diskPath = mm::GetOuterDiskFilePath(path);
+    std::wstring key = mm::app::NormalizeFolderKey(diskPath);
+    for (const auto& f : cfg.favoritePaths) {
+        std::wstring fKey = mm::app::NormalizeFolderKey(f);
+        if (fKey.empty()) continue;
+        if (mm::app::IsSameOrAncestorKey(fKey, key)) return true;
+        if (fKey.size() == 3 && fKey[2] == L'\\' &&
+            key.size() >= 3 && key.compare(0, 3, fKey) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ViewerApp::ToggleFavoritePath(const std::wstring& rawPath) {
+    std::wstring path = mm::app::TrimTrailingSlashesW(rawPath);
+    if (path.empty()) return;
+    std::wstring key = mm::app::NormalizeFolderKey(path);
+    bool removed = false;
+    for (auto it = cfg.favoritePaths.begin(); it != cfg.favoritePaths.end(); ++it) {
+        if (mm::app::NormalizeFolderKey(*it) == key) {
+            cfg.favoritePaths.erase(it);
+            removed = true;
+            break;
+        }
+    }
+    if (!removed) cfg.favoritePaths.push_back(path);
+    if (removed) {
+        EnsureThumbStoreOpen();
+        thumbStore.DeleteFavoritesRoot(path);
+    }
+    if (!smokeTest) mm::SaveConfigIni(configPath, cfg);
+    SyncMenuChecks();
+    FlashOsd((removed ? L"Removed from Favorites: " : L"Added to Favorites: ") + mm::app::GetLeafNameW(path), 1.8);
+    if (viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) {
+        EnterFavoritesThumbs();
+    }
+}
+
+void ViewerApp::ToggleFavoriteCurrent() {
+    std::wstring target;
+    if (viewMode == AppViewMode::FolderThumbs) {
+        if (thumbSelected >= 0 && thumbSelected < (int)thumbItems.size()) {
+            if (thumbItems[thumbSelected].kind == mm::ThumbItemKind::LooseImage) {
+                FlashOsd(L"Only folders and archives can be favorited", 1.5);
+                return;
+            }
+            target = thumbItems[thumbSelected].path;
+        } else if (!thumbFavoritesView && !thumbContainerView) {
+            target = thumbFolderPath;
+        } else if (thumbContainerView) {
+            target = thumbFolderPath;
+        }
+    } else if (!doc.sourcePath.empty()) {
+        target = doc.sourcePath;
+    }
+    if (!target.empty()) ToggleFavoritePath(target);
+}
+
+void ViewerApp::EnterFavoritesThumbs(const std::wstring& selectPath) {
+    using namespace mm::app;
+    EnsureThumbStoreOpen();
+    EnsureArchiveInitialized();
+    SaveCurrentThumbScroll();
+    CloseSearchBar(false);
+    CancelRecursiveSearchCrawl();
+    thumbContainerView = false;
+    thumbFavoritesView = true;
+    enteredFromFavorites = false;
+    favoriteReturnRootNorm.clear();
+    heldFrameValid = false;
+    thumbScrollBarHover = false;
+    thumbScrollBarDrag = false;
+    CancelAllScrolls();
+    thumbScroller.Cancel();
+    renderer.ClearThumbTextures();
+    thumbPool.CancelAll();
+    cachePool.BumpImageGen();
+    cachePool.BumpThumbPreloadGen();
+    cachePool.CancelParentWarm();
+    thumbPreloadedT1.clear();
+    thumbPreloadedT2.clear();
+    lastThumbVisStart = lastThumbVisEnd = lastThumbFocusIdx = -1;
+    {
+        std::lock_guard<std::mutex> lock(thumbResMtx);
+        thumbCompleted.clear();
+    }
+
+    thumbFolderPath.clear();
+    viewMode = AppViewMode::FolderThumbs;
+    thumbItems.clear();
+    thumbCells.clear();
+    thumbSelected = -1;
+    thumbLastVisited = -1;
+    std::wstring selNorm = selectPath.empty() ? L"" : NormalizeFolderKey(selectPath);
+    int maxDim = std::max(cfg.thumbWidth, cfg.thumbHeight);
+    for (const auto& fp : cfg.favoritePaths) {
+        mm::ThumbItem it;
+        if (!mm::MakeThumbItemForPath(fp, maxDim, it)) continue;
+        mm::ThumbCellInput ci;
+        ci.label = it.name;
+        ci.subLabel = it.relDir;
+        ci.badge = it.badge;
+        ci.isFolder = (it.kind == mm::ThumbItemKind::Folder);
+        ci.isArchive = (it.kind == mm::ThumbItemKind::Archive);
+        if (!selNorm.empty() && NormalizeFolderKey(it.path) == selNorm) {
+            thumbLastVisited = (int)thumbItems.size();
+        }
+        thumbItems.push_back(std::move(it));
+        thumbCells.push_back(std::move(ci));
+    }
+
+    thumbHits = 0;
+    thumbMisses = 0;
+    thumbEnterTimeSec = mm::GetMonotonicTimeSec();
+    smokeThumbsLogged = false;
+    RecomputeThumbLayout();
+    SyncThumbSelectionFlags();
+    thumbScrollY = 0.0;
+    EnsureThumbSelectedVisible(false);
+
+    int vs = 0, ve = 0;
+    GetVisibleThumbRange(vs, ve);
+    thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve);
+    for (size_t i = 0; i < thumbCells.size(); i++) {
+        thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
+    }
+    allThumbItems = thumbItems;
+    allThumbCells = thumbCells;
+    allDirTable.Clear();
+    allSearchEntries.clear();
+    allSearchEntries.reserve(allThumbItems.size());
+    filteredMapToAll.resize(allThumbItems.size());
+    for (size_t i = 0; i < allThumbItems.size(); i++) {
+        int di = allDirTable.Intern(allThumbItems[i].relDir);
+        allSearchEntries.push_back(mm::MakeCompactSearchEntry((int)i, di, allThumbItems[i].name));
+        filteredMapToAll[i] = (int)i;
+    }
+    SeedImeCacheFromStore();
+    QueueImeReadingsForBaseItems(imeGen.fetch_add(1, std::memory_order_acq_rel) + 1);
+    StartFavoritesIndexLoadAndReconcile();
+    if (thumbItems.empty()) {
+        FlashOsd(L"No favorites yet \u2014 press X or right-click a folder/zip to add", 3.0);
+    }
+    SyncMenuChecks();
+    UpdateWindowTitle();
+    dirty = true;
+}
+
+void ViewerApp::EnterContainerThumbs(const std::wstring& outerArchivePath, const std::wstring& selectChildPath) {
+    using namespace mm::app;
+    if (outerArchivePath.empty()) return;
+    EnsureThumbStoreOpen();
+    EnsureArchiveInitialized();
+    SaveCurrentThumbScroll();
+    CloseSearchBar(false);
+    CancelRecursiveSearchCrawl();
+    auto res = cachePool.GetArchiveIndex(outerArchivePath);
+    if (!res || !res->ok) {
+        EnterFolderThumbs(GetParentDirW(mm::GetOuterDiskFilePath(outerArchivePath)), outerArchivePath);
+        return;
+    }
+    heldFrameValid = false;
+    thumbScrollBarHover = false;
+    thumbScrollBarDrag = false;
+    CancelAllScrolls();
+    thumbScroller.Cancel();
+    renderer.ClearThumbTextures();
+    thumbPool.CancelAll();
+    cachePool.BumpImageGen();
+    cachePool.BumpThumbPreloadGen();
+    cachePool.CancelParentWarm();
+    SwitchActiveCacheFolder(GetParentDirW(mm::GetOuterDiskFilePath(outerArchivePath)));
+    thumbPreloadedT1.clear();
+    thumbPreloadedT2.clear();
+    lastThumbVisStart = lastThumbVisEnd = lastThumbFocusIdx = -1;
+    {
+        std::lock_guard<std::mutex> lock(thumbResMtx);
+        thumbCompleted.clear();
+    }
+
+    thumbContainerView = true;
+    thumbFolderPath = outerArchivePath;
+    viewMode = AppViewMode::FolderThumbs;
+    thumbItems = mm::ListNestedArchiveThumbItems(outerArchivePath, *res, std::max(cfg.thumbWidth, cfg.thumbHeight));
+    thumbCells.clear();
+    thumbCells.reserve(thumbItems.size());
+    thumbSelected = -1;
+    thumbLastVisited = -1;
+    for (size_t i = 0; i < thumbItems.size(); i++) {
+        mm::ThumbCellInput ci;
+        ci.thumbKey = ((uint64_t)(i + 1) << 32) | 1ULL;
+        ci.label = thumbItems[i].name;
+        ci.badge = thumbItems[i].badge;
+        ci.isArchive = (thumbItems[i].kind == mm::ThumbItemKind::Archive);
+        if (!selectChildPath.empty() && _wcsicmp(thumbItems[i].path.c_str(), selectChildPath.c_str()) == 0) {
+            thumbLastVisited = (int)i;
+        }
+        thumbCells.push_back(std::move(ci));
+    }
+    thumbHits = 0;
+    thumbMisses = 0;
+    thumbEnterTimeSec = mm::GetMonotonicTimeSec();
+    smokeThumbsLogged = false;
+    RecomputeThumbLayout();
+    SyncThumbSelectionFlags();
+    auto sit = savedThumbScrollY.find(NormalizeFolderKey(thumbFolderPath));
+    thumbScrollY = (sit != savedThumbScrollY.end()) ? sit->second : 0.0;
+    ClampThumbScroll();
+    EnsureThumbSelectedVisible(false);
+
+    int vs = 0, ve = 0;
+    GetVisibleThumbRange(vs, ve);
+    thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve);
+    for (size_t i = 0; i < thumbCells.size(); i++) {
+        thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
+    }
+    allThumbItems = thumbItems;
+    allThumbCells = thumbCells;
+    allDirTable.Clear();
+    allSearchEntries.clear();
+    allSearchEntries.reserve(allThumbItems.size());
+    filteredMapToAll.resize(allThumbItems.size());
+    for (size_t i = 0; i < allThumbItems.size(); i++) {
+        allSearchEntries.push_back(mm::MakeCompactSearchEntry((int)i, -1, allThumbItems[i].name));
+        filteredMapToAll[i] = (int)i;
+    }
+    SeedImeCacheFromStore();
+    QueueImeReadingsForBaseItems(imeGen.fetch_add(1, std::memory_order_acq_rel) + 1);
+    UpdateWindowTitle();
+    dirty = true;
+}
+
 void ViewerApp::EnterArchiveThumbs() {
     if (doc.pages.empty()) return;
     EnsureThumbStoreOpen();
+    CloseSearchBar(false);
+    CancelRecursiveSearchCrawl();
+    thumbContainerView = false;
+    thumbFavoritesView = false;
     heldFrameValid = false;
     thumbScrollBarHover = false;
     thumbScrollBarDrag = false;
@@ -1171,11 +1625,26 @@ void ViewerApp::EnterArchiveThumbs() {
     for (size_t i = 0; i < thumbCells.size(); i++) {
         thumbCells[i].thumbKey = (thumbViewGen << 32) | (uint64_t)i;
     }
+    allThumbItems = thumbItems;
+    allThumbCells = thumbCells;
+    allDirTable.Clear();
+    allSearchEntries.clear();
+    allSearchEntries.reserve(allThumbItems.size());
+    filteredMapToAll.resize(allThumbItems.size());
+    for (size_t i = 0; i < allThumbItems.size(); i++) {
+        allSearchEntries.push_back(mm::MakeCompactSearchEntry((int)i, -1, allThumbItems[i].name));
+        filteredMapToAll[i] = (int)i;
+    }
+    SeedImeCacheFromStore();
+    QueueImeReadingsForBaseItems(imeGen.fetch_add(1, std::memory_order_acq_rel) + 1);
     UpdateWindowTitle();
     dirty = true;
 }
 
 void ViewerApp::ReturnToImageView(int pageIdx) {
+    CloseSearchBar(false);
+    CancelRecursiveSearchCrawl();
+    thumbContainerView = false;
     thumbScrollBarHover = false;
     thumbScrollBarDrag = false;
     thumbPool.CancelAll();
@@ -1198,17 +1667,35 @@ void ViewerApp::ReturnToImageView(int pageIdx) {
 void ViewerApp::OpenSelectedThumbItem() {
     if (thumbItems.empty() || thumbSelected < 0 || thumbSelected >= (int)thumbItems.size()) return;
     SaveCurrentThumbScroll();
-    const auto& it = thumbItems[thumbSelected];
+    mm::ThumbItem it = thumbItems[thumbSelected];
+    bool wasContainerView = thumbContainerView;
+    bool wasFavoritesView = thumbFavoritesView;
+    CloseSearchBar(false);
+    if (wasFavoritesView) {
+        enteredFromFavorites = true;
+        // OpenPath opens a loose image's parent folder as doc.sourcePath, so anchor return root there.
+        std::wstring retRoot = (it.kind == mm::ThumbItemKind::LooseImage)
+            ? mm::app::GetParentDirW(it.path)
+            : it.path;
+        favoriteReturnRootNorm = mm::app::NormalizeFolderKey(retRoot);
+    }
     if (viewMode == AppViewMode::ArchiveThumbs) {
         ReturnToImageView(it.pageIndex >= 0 ? it.pageIndex : thumbSelected);
         return;
     }
-    if (it.kind == mm::ThumbItemKind::Folder) {
-        if (mm::FolderHasDirectImages(it.path)) {
-            if (OpenPath(it.path, false)) SchedulePrefetch();
-        } else {
-            EnterFolderThumbs(it.path, L"");
+    if (wasContainerView && it.kind == mm::ThumbItemKind::ArchivePage) {
+        if (OpenPath(it.path, false)) {
+            currentPage = std::clamp(it.pageIndex, 0, std::max(0, (int)doc.pages.size() - 1));
+            AnchorPageScroll();
+            ClampScroll();
+            SchedulePrefetch();
+            UpdateWindowTitle();
+            dirty = true;
         }
+        return;
+    }
+    if (it.kind == mm::ThumbItemKind::Folder) {
+        EnterFolderThumbs(it.path, L"");
     } else {
         if (OpenPath(it.path, false)) SchedulePrefetch();
     }
@@ -1218,10 +1705,35 @@ void ViewerApp::HandleBackspace() {
     using namespace mm::app;
     if (viewMode == AppViewMode::ImageView || viewMode == AppViewMode::ArchiveThumbs) {
         if (doc.sourcePath.empty()) return;
+        if (!doc.outerContainerPath.empty()) {
+            EnterContainerThumbs(doc.outerContainerPath, doc.sourcePath);
+            return;
+        }
+        if (enteredFromFavorites && NormalizeFolderKey(doc.sourcePath) == favoriteReturnRootNorm) {
+            EnterFavoritesThumbs(doc.sourcePath);
+            return;
+        }
         std::wstring cur = TrimTrailingSlashesW(doc.sourcePath);
         std::wstring parent = GetParentDirW(cur);
         EnterFolderThumbs(parent, cur);
     } else if (viewMode == AppViewMode::FolderThumbs) {
+        if (thumbFavoritesView) {
+            FlashOsd(L"Already in Favorites", 1.0);
+            return;
+        }
+        if (thumbContainerView) {
+            std::wstring cur = thumbFolderPath;
+            if (mm::IsVirtualArchivePathW(cur)) {
+                EnterContainerThumbs(mm::GetVirtualOuterPath(cur), cur);
+            } else {
+                EnterFolderThumbs(GetParentDirW(cur), cur);
+            }
+            return;
+        }
+        if (enteredFromFavorites && NormalizeFolderKey(thumbFolderPath) == favoriteReturnRootNorm) {
+            EnterFavoritesThumbs(thumbFolderPath);
+            return;
+        }
         std::wstring cur = TrimTrailingSlashesW(thumbFolderPath);
         std::wstring parent = TrimTrailingSlashesW(GetParentDirW(cur));
         if (_wcsicmp(parent.c_str(), cur.c_str()) == 0) {
@@ -1234,7 +1746,7 @@ void ViewerApp::HandleBackspace() {
 
 bool ViewerApp::HopSiblingFolderInThumbs(int delta) {
     using namespace mm::app;
-    if (viewMode != AppViewMode::FolderThumbs || thumbFolderPath.empty() || delta == 0) return false;
+    if (viewMode != AppViewMode::FolderThumbs || thumbContainerView || thumbFavoritesView || thumbFolderPath.empty() || delta == 0) return false;
     std::wstring cur = TrimTrailingSlashesW(thumbFolderPath);
     std::wstring parent = TrimTrailingSlashesW(GetParentDirW(cur));
     if (_wcsicmp(parent.c_str(), cur.c_str()) == 0) {
@@ -1320,7 +1832,9 @@ void ViewerApp::HandleF5() {
     } else {
         std::wstring keepPath = (thumbSelected >= 0 && thumbSelected < (int)thumbItems.size())
                                     ? thumbItems[thumbSelected].path : L"";
-        EnterFolderThumbs(thumbFolderPath, keepPath);
+        if (thumbFavoritesView) EnterFavoritesThumbs(keepPath);
+        else if (thumbContainerView) EnterContainerThumbs(thumbFolderPath, keepPath);
+        else EnterFolderThumbs(thumbFolderPath, keepPath);
     }
 }
 
@@ -1334,6 +1848,18 @@ void ViewerApp::DrainCompletedThumbs() {
 
     for (auto& m : local) {
         if (m.gen != thumbViewGen || m.index < 0 || m.index >= (int)thumbCells.size()) continue;
+        // Mirror decoded cover into the immutable search backing store so clearing Ctrl+F stays instant!
+        if (m.index < (int)filteredMapToAll.size()) {
+            int mapped = filteredMapToAll[m.index];
+            if (mapped >= 0 && mapped < (int)allThumbCells.size()) {
+                allThumbCells[mapped].frame = m.frame;
+            } else if (mapped <= -2) {
+                int ci = -(mapped + 2);
+                if (ci >= 0 && ci < (int)crawledSubItems.size()) {
+                    crawledSubFrameCache[ci] = m.frame;
+                }
+            }
+        }
         thumbCells[m.index].frame = std::move(m.frame);
         if (m.cacheHit) thumbHits++;
         else thumbMisses++;
@@ -1355,6 +1881,711 @@ void ViewerApp::DrainCompletedThumbs() {
             smokeThumbsLogged = true;
         }
     }
+}
+
+// 4b. Ctrl+F Everything-Style Thumbnail Search Bar & Non-Destructive Recursive Crawl
+namespace {
+
+LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* app = reinterpret_cast<ViewerApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!app || !app->origSearchEditProc) return DefWindowProcW(hwnd, msg, wp, lp);
+    if (msg == WM_KEYDOWN) {
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wp == VK_ESCAPE) {
+            app->CloseSearchBar(true);
+            return 0;
+        }
+        if (wp == VK_RETURN || wp == VK_DOWN) {
+            SetFocus(app->hwnd);
+            if (!app->thumbItems.empty() && app->thumbSelected < 0) {
+                app->SelectThumbIndex(0, true, false);
+            }
+            return 0;
+        }
+        if (ctrl && (wp == 'F' || wp == 'A')) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
+    } else if (msg == WM_CHAR && (wp == VK_ESCAPE || wp == VK_RETURN)) {
+        return 0; // Suppress Win32 single-line EDIT beep on Esc/Enter
+    }
+    return CallWindowProcW(app->origSearchEditProc, hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+bool ViewerApp::IsSearchActive() const {
+    return searchBarOpen && !searchQuery.empty();
+}
+
+void ViewerApp::LayoutSearchEditControl() {
+    if (!searchEditHwnd) return;
+    if (!searchBarOpen || viewMode == AppViewMode::ImageView) {
+        ShowWindow(searchEditHwnd, SW_HIDE);
+        return;
+    }
+    auto r = mm::ComputeThumbSearchBarRects(renderer.ViewportW());
+    MoveWindow(searchEditHwnd, (int)r.inputX, (int)r.inputY,
+               std::max(40, (int)r.inputW), std::max(18, (int)r.inputH), TRUE);
+    ShowWindow(searchEditHwnd, SW_SHOW);
+}
+
+void ViewerApp::OpenSearchBar() {
+    if (viewMode == AppViewMode::ImageView) return;
+    if (!searchEditHwnd) {
+        searchEditBrush = CreateSolidBrush(RGB(36, 41, 51));
+        searchEditFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        searchEditHwnd = CreateWindowExW(
+            0, L"EDIT", L"",
+            WS_CHILD | ES_AUTOHSCROLL | ES_LEFT,
+            16, 8, 300, 22,
+            hwnd, (HMENU)(UINT_PTR)IDC_THUMB_SEARCH_EDIT,
+            GetModuleHandleW(nullptr), nullptr);
+        if (searchEditHwnd) {
+            SendMessageW(searchEditHwnd, WM_SETFONT, (WPARAM)searchEditFont, TRUE);
+            SendMessageW(searchEditHwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(2, 2));
+            SetWindowLongPtrW(searchEditHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            origSearchEditProc = reinterpret_cast<WNDPROC>(
+                SetWindowLongPtrW(searchEditHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(SearchEditSubclassProc)));
+        }
+    }
+    bool wasOpen = searchBarOpen;
+    searchBarOpen = true;
+    searchSubfolders = (cfg.thumbSearchSubfolders != 0);
+    if (!wasOpen) {
+        SaveCurrentThumbScroll();
+        RecomputeThumbLayout();
+    }
+    LayoutSearchEditControl();
+    if (searchEditHwnd) {
+        SetFocus(searchEditHwnd);
+        SendMessageW(searchEditHwnd, EM_SETSEL, 0, -1);
+    }
+    if (thumbFavoritesView) {
+        if (!crawlStarted) {
+            StartFavoritesIndexLoadAndReconcile();
+        }
+        if (!favIndexReady.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(favSnapMtx);
+            favSnapCv.wait_for(lock, std::chrono::milliseconds(1500), [&]() {
+                return favIndexReady.load(std::memory_order_acquire) || !crawlStarted;
+            });
+        }
+        DrainFavoritesIndexSnapshot();
+    } else if (searchSubfolders && viewMode == AppViewMode::FolderThumbs && !thumbContainerView && !crawlStarted) {
+        StartRecursiveSearchCrawl();
+    }
+    dirty = true;
+}
+
+void ViewerApp::CloseSearchBar(bool restoreFocus) {
+    bool wasOpen = searchBarOpen;
+    bool hadQuery = !searchQuery.empty();
+    searchBarOpen = false;
+    searchClearHover = false;
+    searchSubHover = false;
+    searchQuery.clear();
+    if (searchEditHwnd) {
+        SetWindowTextW(searchEditHwnd, L"");
+        ShowWindow(searchEditHwnd, SW_HIDE);
+        if (restoreFocus && hwnd) SetFocus(hwnd);
+    }
+    if (hadQuery && !allThumbItems.empty()) {
+        thumbItems = allThumbItems;
+        thumbCells = allThumbCells;
+        filteredMapToAll.resize(allThumbItems.size());
+        for (size_t i = 0; i < allThumbItems.size(); i++) filteredMapToAll[i] = (int)i;
+        thumbSelected = -1;
+        SyncThumbSelectionFlags();
+    }
+    if (wasOpen) {
+        RecomputeThumbLayout();
+        if (viewMode == AppViewMode::FolderThumbs && !thumbFolderPath.empty()) {
+            auto sit = savedThumbScrollY.find(mm::app::NormalizeFolderKey(thumbFolderPath));
+            if (sit != savedThumbScrollY.end()) {
+                thumbScrollY = sit->second;
+                ClampThumbScroll();
+            }
+        }
+        int vs = 0, ve = 0;
+        GetVisibleThumbRange(vs, ve);
+        std::vector<bool> skip(thumbCells.size(), false);
+        for (size_t i = 0; i < thumbCells.size(); i++) skip[i] = (thumbCells[i].frame != nullptr);
+        thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve, skip);
+        if (hadQuery && viewMode == AppViewMode::FolderThumbs) ScheduleThumbArchivePreloads();
+        dirty = true;
+    }
+}
+
+void ViewerApp::ClearSearchQuery() {
+    if (!searchEditHwnd) return;
+    SetWindowTextW(searchEditHwnd, L"");
+    SetFocus(searchEditHwnd);
+}
+
+void ViewerApp::ToggleSearchSubfolders() {
+    searchSubfolders = !searchSubfolders;
+    cfg.thumbSearchSubfolders = searchSubfolders ? 1 : 0;
+    if (searchSubfolders && viewMode == AppViewMode::FolderThumbs && !thumbContainerView && !crawlStarted) {
+        StartRecursiveSearchCrawl();
+    }
+    ApplySearchFilter(true);
+    if (searchEditHwnd) SetFocus(searchEditHwnd);
+}
+
+void ViewerApp::SeedImeCacheFromStore() {
+    if (imeCacheSeeded.load(std::memory_order_acquire)) return;
+    if (!thumbStore.IsOpen()) return;
+    auto pairs = thumbStore.LoadAllImeReadings();
+    if (!pairs.empty()) imeWorker.SeedCache(pairs);
+    imeCacheSeeded.store(true, std::memory_order_release);
+}
+
+void ViewerApp::CancelRecursiveSearchCrawl() {
+    crawlGen.fetch_add(1, std::memory_order_acq_rel);
+    favSnapCv.notify_all();
+    if (crawlThread.joinable()) crawlThread.join();
+    {
+        std::lock_guard<std::mutex> lock(crawlMtx);
+        crawlPendingBatch.clear();
+        crawlPendingDeletePaths.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(favSnapMtx);
+        pendingFavSnapshot.reset();
+    }
+    favIndexReady.store(false, std::memory_order_release);
+    crawlRootFolder.clear();
+    crawlStarted = false;
+    crawlComplete = false;
+    crawledSubItems.clear();
+    crawledDirTable.Clear();
+    crawledSubEntries.clear();
+    crawledSubFrameCache.clear();
+}
+
+void ViewerApp::StartFavoritesIndexLoadAndReconcile() {
+    if (viewMode != AppViewMode::FolderThumbs || !thumbFavoritesView) return;
+    CancelRecursiveSearchCrawl();
+    crawlRootFolder = L"::FAVORITES::";
+    crawlStarted = true;
+    crawlComplete = false;
+    favIndexReady.store(false, std::memory_order_release);
+
+    std::vector<std::wstring> roots;
+    for (const auto& fp : cfg.favoritePaths) {
+        if (mm::app::IsDirectoryW(fp)) roots.push_back(mm::app::TrimTrailingSlashesW(fp));
+    }
+    if (roots.empty()) {
+        favIndexReady.store(true, std::memory_order_release);
+        crawlComplete = true;
+        favSnapCv.notify_all();
+        return;
+    }
+
+    uint64_t gen = crawlGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int maxDim = std::max(cfg.thumbWidth, cfg.thumbHeight);
+    crawlThread = std::thread([this, roots, maxDim, gen]() {
+        auto cancelled = [&]() {
+            return crawlGen.load(std::memory_order_acquire) != gen;
+        };
+        double t0 = mm::GetMonotonicTimeSec();
+        EnsureThumbStoreOpen();
+
+        // Phase A: Load cached MS-IME readings + persisted favorites_index rows off the UI thread.
+        auto imePairs = thumbStore.LoadAllImeReadings();
+        std::unordered_map<std::wstring, std::wstring> imeMap;
+        imeMap.reserve(imePairs.size() + 64);
+        for (const auto& kv : imePairs) imeMap[kv.first] = kv.second;
+        if (!imePairs.empty()) {
+            imeWorker.SeedCache(imePairs);
+            imeCacheSeeded.store(true, std::memory_order_release);
+        }
+
+        auto existingRows = thumbStore.LoadFavoritesIndex(roots);
+        if (cancelled()) {
+            favIndexReady.store(true, std::memory_order_release);
+            favSnapCv.notify_all();
+            return;
+        }
+
+        auto snap = std::make_unique<FavIndexSnapshot>();
+        snap->gen = gen;
+        snap->items.reserve(existingRows.size());
+        snap->entries.reserve(existingRows.size());
+
+        std::vector<std::wstring> rootKeys;
+        rootKeys.reserve(roots.size());
+        std::unordered_map<std::wstring, size_t> rootIdxByKey;
+        for (size_t i = 0; i < roots.size(); i++) {
+            std::wstring rk = mm::app::NormalizeFolderKey(roots[i]);
+            rootKeys.push_back(rk);
+            rootIdxByKey[rk] = i;
+        }
+        std::vector<std::vector<mm::FavIndexRow>> existingByRoot(roots.size());
+
+        for (size_t i = 0; i < existingRows.size(); i++) {
+            if ((i & 4095u) == 0 && cancelled()) {
+                favIndexReady.store(true, std::memory_order_release);
+                favSnapCv.notify_all();
+                return;
+            }
+            const auto& r = existingRows[i];
+            int subIdx = (int)snap->items.size();
+            size_t prevDirCount = snap->dirTable.dirs.size();
+            int dirIdx = snap->dirTable.Intern(r.relDir);
+            if (dirIdx >= 0 && snap->dirTable.dirs.size() > prevDirCount) {
+                auto dit = imeMap.find(r.relDir);
+                if (dit != imeMap.end()) {
+                    snap->dirTable.SetReading(dirIdx, dit->second);
+                } else if (mm::ContainsKanjiW(r.relDir)) {
+                    snap->imeReqs.push_back({ dirIdx, {}, r.relDir, true });
+                }
+            }
+
+            mm::CompactSearchEntry ce = mm::MakeCompactSearchEntry(-(subIdx + 2), dirIdx, r.name);
+            auto nit = imeMap.find(r.name);
+            if (nit != imeMap.end()) {
+                mm::SetCompactSearchEntryReading(ce, nit->second);
+            } else if (mm::ContainsKanjiW(r.name)) {
+                snap->imeReqs.push_back({ -(subIdx + 2), r.name, {}, false });
+            }
+
+            mm::ThumbItem ti;
+            ti.kind = (mm::ThumbItemKind)std::clamp(r.kind, 0, 2);
+            ti.path = r.path;
+            ti.name = r.name;
+            if (ti.kind == mm::ThumbItemKind::Folder) ti.badge = L"DIR";
+            else if (ti.kind == mm::ThumbItemKind::Archive) {
+                std::wstring ext = mm::GetExtensionLowerW(r.name);
+                ti.badge = (ext == L".zip" || ext == L".cbz") ? L"ZIP"
+                         : (ext == L".7z" || ext == L".cb7") ? L"7Z"
+                         : (ext == L".rar" || ext == L".cbr") ? L"RAR" : L"ARC";
+            }
+            ti.fileSize = r.fileSize;
+            ti.lastWriteUtc = r.lastWriteUtc;
+            // Keep ti.relDir and ti.cacheKey empty in RAM (resolved lazily via crawledDirTable / LoadOrGenerateThumbForItem).
+            snap->items.push_back(std::move(ti));
+            snap->entries.push_back(std::move(ce));
+
+            auto rit = rootIdxByKey.find(mm::app::NormalizeFolderKey(r.rootKey));
+            if (rit != rootIdxByKey.end()) {
+                existingByRoot[rit->second].push_back(r);
+            }
+        }
+        existingRows.clear();
+        existingRows.shrink_to_fit();
+
+        double loadMs = (mm::GetMonotonicTimeSec() - t0) * 1000.0;
+        mm::LogFmt(mm::LogLevel::Info, "FAV_INDEX_LOADED rows=%zu dirs=%zu imeCached=%zu imePending=%zu ms=%.1f",
+                   snap->items.size(), snap->dirTable.dirs.size(), imeMap.size(), snap->imeReqs.size(), loadMs);
+
+        {
+            std::lock_guard<std::mutex> lock(favSnapMtx);
+            if (!cancelled()) {
+                pendingFavSnapshot = std::move(snap);
+            }
+            favIndexReady.store(true, std::memory_order_release);
+        }
+        favSnapCv.notify_all();
+        if (!cancelled() && hwnd) PostMessageW(hwnd, WM_APP_SEARCH_BATCH, (WPARAM)gen, 2);
+
+        // Phase B: Silent background disk reconcile (zero BCrypt hashing, skips offline roots safely!).
+        auto prefixes = mm::MakeFavoriteRootPrefixes(roots);
+        double recT0 = mm::GetMonotonicTimeSec();
+        size_t totalUpserts = 0, totalDeletes = 0;
+
+        for (size_t ri = 0; ri < roots.size(); ri++) {
+            if (cancelled()) return;
+            const auto& rootRows = existingByRoot[ri];
+            std::unordered_map<std::wstring, size_t> rowMap;
+            rowMap.reserve(rootRows.size() + 64);
+            for (size_t j = 0; j < rootRows.size(); j++) {
+                rowMap[mm::app::NormalizeFolderKey(rootRows[j].path)] = j;
+            }
+            std::vector<uint8_t> seen(rootRows.size(), 0);
+            std::vector<mm::FavIndexRow> upserts;
+            std::vector<mm::ThumbItem> uiAdds;
+            std::vector<std::wstring> uiDels;
+
+            auto pushUiDelta = [&]() {
+                if (uiAdds.empty() && uiDels.empty()) return;
+                if (cancelled()) return;
+                {
+                    std::lock_guard<std::mutex> lock(crawlMtx);
+                    for (auto& p : uiDels) crawlPendingDeletePaths.push_back(std::move(p));
+                    for (auto& it : uiAdds) crawlPendingBatch.push_back(std::move(it));
+                }
+                uiDels.clear();
+                uiAdds.clear();
+                if (hwnd) PostMessageW(hwnd, WM_APP_SEARCH_BATCH, (WPARAM)gen, 0);
+            };
+
+            bool fullyOk = mm::CrawlSingleRootThumbItemsRecursive(
+                roots[ri], prefixes[ri], maxDim, &crawlGen, gen, 12, 1000000, true, false,
+                [&](std::vector<mm::ThumbItem>&& batch) {
+                    if (cancelled()) return;
+                    for (auto& it : batch) {
+                        std::wstring pk = mm::app::NormalizeFolderKey(it.path);
+                        auto mit = rowMap.find(pk);
+                        bool needUpsert = true;
+                        if (mit != rowMap.end()) {
+                            size_t idx = mit->second;
+                            seen[idx] = 1;
+                            const auto& ex = rootRows[idx];
+                            if (ex.kind == (int)it.kind &&
+                                ex.fileSize == it.fileSize &&
+                                ex.lastWriteUtc == it.lastWriteUtc &&
+                                ex.name == it.name &&
+                                ex.relDir == it.relDir) {
+                                needUpsert = false;
+                            } else {
+                                uiDels.push_back(ex.path);
+                            }
+                        }
+                        if (needUpsert) {
+                            mm::FavIndexRow ur;
+                            ur.rootKey = rootKeys[ri];
+                            ur.path = it.path;
+                            ur.name = it.name;
+                            ur.relDir = it.relDir;
+                            ur.kind = (int)it.kind;
+                            ur.fileSize = it.fileSize;
+                            ur.lastWriteUtc = it.lastWriteUtc;
+                            upserts.push_back(std::move(ur));
+                            uiAdds.push_back(std::move(it));
+                            totalUpserts++;
+                        }
+                    }
+                    if (upserts.size() >= 4096) {
+                        thumbStore.ApplyFavoritesIndexDelta(upserts, {}, &crawlGen, gen);
+                        upserts.clear();
+                    }
+                    if (uiAdds.size() >= 512 || uiDels.size() >= 128) {
+                        pushUiDelta();
+                    }
+                });
+
+            std::vector<std::wstring> deletes;
+            if (fullyOk && !cancelled()) {
+                for (size_t j = 0; j < rootRows.size(); j++) {
+                    if (!seen[j]) {
+                        deletes.push_back(rootRows[j].path);
+                        uiDels.push_back(rootRows[j].path);
+                        totalDeletes++;
+                    }
+                }
+            }
+            if (!upserts.empty() || !deletes.empty()) {
+                thumbStore.ApplyFavoritesIndexDelta(upserts, deletes, &crawlGen, gen);
+            }
+            pushUiDelta();
+            existingByRoot[ri].clear();
+        }
+
+        double recMs = (mm::GetMonotonicTimeSec() - recT0) * 1000.0;
+        mm::LogFmt(mm::LogLevel::Info, "FAV_INDEX_RECONCILE roots=%zu upserts=%zu deletes=%zu ms=%.1f",
+                   roots.size(), totalUpserts, totalDeletes, recMs);
+        if (!cancelled() && hwnd) PostMessageW(hwnd, WM_APP_SEARCH_BATCH, (WPARAM)gen, 1);
+    });
+}
+
+void ViewerApp::StartRecursiveSearchCrawl() {
+    if (viewMode != AppViewMode::FolderThumbs || thumbContainerView) return;
+    if (thumbFavoritesView) {
+        StartFavoritesIndexLoadAndReconcile();
+        return;
+    }
+    if (thumbFolderPath.empty()) return;
+    CancelRecursiveSearchCrawl();
+    crawlRootFolder = thumbFolderPath;
+    crawlStarted = true;
+    crawlComplete = false;
+    favIndexReady.store(true, std::memory_order_release);
+    uint64_t gen = crawlGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    int maxDim = std::max(cfg.thumbWidth, cfg.thumbHeight);
+    std::wstring root = thumbFolderPath;
+    crawlThread = std::thread([this, root, maxDim, gen]() {
+        mm::CrawlFolderThumbItemsRecursive(
+            root, maxDim, &crawlGen, gen, 12, 1000000,
+            [this, gen](std::vector<mm::ThumbItem>&& batch) {
+                if (crawlGen.load(std::memory_order_acquire) != gen) return;
+                {
+                    std::lock_guard<std::mutex> lock(crawlMtx);
+                    for (auto& it : batch) crawlPendingBatch.push_back(std::move(it));
+                }
+                if (hwnd) PostMessageW(hwnd, WM_APP_SEARCH_BATCH, (WPARAM)gen, 0);
+            },
+            true, false);
+        if (crawlGen.load(std::memory_order_acquire) == gen) {
+            if (hwnd) PostMessageW(hwnd, WM_APP_SEARCH_BATCH, (WPARAM)gen, 1);
+        }
+    });
+}
+
+void ViewerApp::DrainFavoritesIndexSnapshot() {
+    std::unique_ptr<FavIndexSnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lock(favSnapMtx);
+        snap = std::move(pendingFavSnapshot);
+    }
+    if (!snap) return;
+    if (snap->gen != crawlGen.load(std::memory_order_acquire)) return;
+
+    crawledSubItems = std::move(snap->items);
+    crawledDirTable = std::move(snap->dirTable);
+    crawledSubEntries = std::move(snap->entries);
+    crawledSubFrameCache.clear();
+
+    if (!snap->imeReqs.empty()) {
+        uint64_t g = imeGen.load(std::memory_order_acquire);
+        imeWorker.Enqueue(g, std::move(snap->imeReqs));
+    }
+    if (searchBarOpen && searchSubfolders && !searchQuery.empty()) {
+        ApplySearchFilter(false);
+    } else {
+        dirty = true;
+    }
+}
+
+void ViewerApp::DrainSearchCrawlBatch() {
+    // Ensure Phase A SQLite snapshot is applied before any Phase B delta batch!
+    DrainFavoritesIndexSnapshot();
+
+    std::vector<mm::ThumbItem> batch;
+    std::vector<std::wstring> delPaths;
+    {
+        std::lock_guard<std::mutex> lock(crawlMtx);
+        batch.swap(crawlPendingBatch);
+        delPaths.swap(crawlPendingDeletePaths);
+    }
+
+    bool changed = false;
+    if (!delPaths.empty()) {
+        std::unordered_set<std::wstring> delSet;
+        delSet.reserve(delPaths.size() + 8);
+        for (const auto& p : delPaths) delSet.insert(mm::app::NormalizeFolderKey(p));
+        for (size_t i = 0; i < crawledSubItems.size(); i++) {
+            if (crawledSubEntries[i].index == -1) continue;
+            if (delSet.count(mm::app::NormalizeFolderKey(crawledSubItems[i].path)) != 0) {
+                crawledSubEntries[i].index = -1;
+                changed = true;
+            }
+        }
+    }
+
+    if (!batch.empty()) {
+        std::vector<mm::ImeReadingReq> imeReqs;
+        for (auto& it : batch) {
+            int subIdx = (int)crawledSubItems.size();
+            size_t prevDirs = crawledDirTable.dirs.size();
+            int dirIdx = crawledDirTable.Intern(it.relDir);
+            if (dirIdx >= 0 && crawledDirTable.dirs.size() > prevDirs && mm::ContainsKanjiW(it.relDir)) {
+                imeReqs.push_back({ dirIdx, {}, it.relDir, true });
+            }
+            if (mm::ContainsKanjiW(it.name)) {
+                imeReqs.push_back({ -(subIdx + 2), it.name, {}, false });
+            }
+            crawledSubEntries.push_back(mm::MakeCompactSearchEntry(-(subIdx + 2), dirIdx, it.name));
+            it.relDir.clear();
+            crawledSubItems.push_back(std::move(it));
+        }
+        changed = true;
+        if (!imeReqs.empty()) {
+            uint64_t g = imeGen.load(std::memory_order_acquire);
+            imeWorker.Enqueue(g, std::move(imeReqs));
+        }
+    }
+
+    if (changed) {
+        if (searchBarOpen && searchSubfolders && !searchQuery.empty()) {
+            searchRefilterPending = true;
+        } else {
+            dirty = true;
+        }
+    }
+}
+
+void ViewerApp::QueueImeReadingsForBaseItems(uint64_t gen) {
+    imeWorker.SetGeneration(gen);
+    {
+        std::lock_guard<std::mutex> lock(imeResMtx);
+        imeCompletedBatches.clear();
+    }
+    std::vector<mm::ImeReadingReq> reqs;
+    reqs.reserve(allThumbItems.size());
+    for (size_t i = 0; i < allThumbItems.size(); i++) {
+        if (mm::ContainsKanjiW(allThumbItems[i].name) || mm::ContainsKanjiW(allThumbItems[i].relDir)) {
+            reqs.push_back({ (int)i, allThumbItems[i].name, allThumbItems[i].relDir, false });
+        }
+    }
+    if (!reqs.empty()) imeWorker.Enqueue(gen, std::move(reqs));
+}
+
+void ViewerApp::DrainImeReadings() {
+    std::vector<std::pair<uint64_t, std::vector<mm::ImeReadingResult>>> batches;
+    {
+        std::lock_guard<std::mutex> lock(imeResMtx);
+        batches.swap(imeCompletedBatches);
+    }
+    uint64_t curGen = imeGen.load(std::memory_order_acquire);
+    bool updated = false;
+    std::vector<std::pair<std::wstring, std::wstring>> persistPairs;
+    for (auto& [g, list] : batches) {
+        if (g != curGen) continue;
+        for (const auto& r : list) {
+            if (r.isDir) {
+                if (r.code >= 0 && r.code < (int)crawledDirTable.dirs.size() && !r.relDirReading.empty()) {
+                    crawledDirTable.SetReading(r.code, r.relDirReading);
+                    updated = true;
+                }
+                if (r.relDirIsNew && !r.relDirOrig.empty() && !r.relDirReading.empty()) {
+                    persistPairs.emplace_back(r.relDirOrig, r.relDirReading);
+                }
+            } else if (r.code >= 0 && r.code < (int)allSearchEntries.size()) {
+                if (!r.nameReading.empty()) {
+                    mm::SetCompactSearchEntryReading(allSearchEntries[r.code], r.nameReading);
+                    updated = true;
+                }
+                if (!r.relDirReading.empty() && allSearchEntries[r.code].dirIdx >= 0) {
+                    allDirTable.SetReading(allSearchEntries[r.code].dirIdx, r.relDirReading);
+                    updated = true;
+                }
+                if (r.nameIsNew && !r.nameOrig.empty() && !r.nameReading.empty()) {
+                    persistPairs.emplace_back(r.nameOrig, r.nameReading);
+                }
+                if (r.relDirIsNew && !r.relDirOrig.empty() && !r.relDirReading.empty()) {
+                    persistPairs.emplace_back(r.relDirOrig, r.relDirReading);
+                }
+            } else if (r.code <= -2) {
+                size_t ci = (size_t)(-(r.code + 2));
+                if (ci < crawledSubEntries.size() && !r.nameReading.empty()) {
+                    mm::SetCompactSearchEntryReading(crawledSubEntries[ci], r.nameReading);
+                    updated = true;
+                }
+                if (r.nameIsNew && !r.nameOrig.empty() && !r.nameReading.empty()) {
+                    persistPairs.emplace_back(r.nameOrig, r.nameReading);
+                }
+            }
+        }
+    }
+    if (!persistPairs.empty() && thumbStore.IsOpen()) {
+        thumbStore.PutImeReadingsAsync(std::move(persistPairs));
+    }
+    if (updated && searchBarOpen && !searchQuery.empty()) {
+        searchRefilterPending = true;
+    }
+}
+
+void ViewerApp::OnSearchEditTextChanged() {
+    if (!searchEditHwnd) return;
+    int len = GetWindowTextLengthW(searchEditHwnd);
+    std::wstring txt;
+    if (len > 0) {
+        txt.resize((size_t)len);
+        GetWindowTextW(searchEditHwnd, txt.data(), len + 1);
+    }
+    if (txt == searchQuery) return;
+    searchQuery = std::move(txt);
+    ApplySearchFilter(true);
+}
+
+void ViewerApp::EnsureVisibleSearchThumbsLoaded() {
+    if (viewMode == AppViewMode::ImageView || thumbItems.empty()) return;
+    int vs = 0, ve = 0;
+    GetVisibleThumbRange(vs, ve);
+    int winLo = std::max(0, vs - 5);
+    int winHi = std::min((int)thumbItems.size() - 1, ve + 15);
+    if (vs == lastSearchThumbVisStart && ve == lastSearchThumbVisEnd) return;
+    lastSearchThumbVisStart = vs;
+    lastSearchThumbVisEnd = ve;
+
+    bool anyMissing = false;
+    for (int i = winLo; i <= winHi; i++) {
+        if (!thumbCells[i].frame) { anyMissing = true; break; }
+    }
+    if (!anyMissing) return;
+
+    std::vector<bool> skip(thumbCells.size(), true);
+    for (int i = winLo; i <= winHi; i++) {
+        skip[i] = (thumbCells[i].frame != nullptr);
+    }
+    thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve, skip);
+}
+
+void ViewerApp::ApplySearchFilter(bool resetScroll) {
+    if (viewMode == AppViewMode::ImageView) return;
+    searchRefilterPending = false;
+    double t0 = mm::GetMonotonicTimeSec();
+    mm::SearchQuery q = mm::ParseThumbSearchQuery(searchQuery);
+    size_t totalCount = allThumbItems.size();
+    if (q.Empty()) {
+        thumbItems = allThumbItems;
+        thumbCells = allThumbCells;
+        filteredMapToAll.resize(allThumbItems.size());
+        for (size_t i = 0; i < allThumbItems.size(); i++) filteredMapToAll[i] = (int)i;
+    } else {
+        bool useSub = (searchSubfolders && !thumbContainerView && viewMode == AppViewMode::FolderThumbs);
+        if (useSub) totalCount += crawledSubItems.size();
+        auto matched = mm::FilterCompactSearchEntriesDual(
+            q, allSearchEntries, &allDirTable,
+            useSub ? &crawledSubEntries : nullptr,
+            useSub ? &crawledDirTable : nullptr,
+            1500);
+        thumbItems.clear();
+        thumbCells.clear();
+        filteredMapToAll.clear();
+        thumbItems.reserve(matched.size());
+        thumbCells.reserve(matched.size());
+        filteredMapToAll.reserve(matched.size());
+        for (int code : matched) {
+            if (code >= 0 && code < (int)allThumbItems.size()) {
+                thumbItems.push_back(allThumbItems[code]);
+                thumbCells.push_back(allThumbCells[code]);
+                filteredMapToAll.push_back(code);
+            } else if (code <= -2) {
+                size_t ci = (size_t)(-(code + 2));
+                if (ci < crawledSubItems.size()) {
+                    mm::ThumbItem ti = crawledSubItems[ci];
+                    int di = crawledSubEntries[ci].dirIdx;
+                    if (di >= 0 && (size_t)di < crawledDirTable.dirs.size()) {
+                        ti.relDir = crawledDirTable.dirs[di].raw;
+                    }
+                    mm::ThumbCellInput cell;
+                    cell.thumbKey = (thumbViewGen << 32) | 0x80000000ULL | (uint64_t)ci;
+                    cell.label = ti.name;
+                    cell.subLabel = ti.relDir;
+                    cell.badge = ti.badge;
+                    cell.isFolder = (ti.kind == mm::ThumbItemKind::Folder);
+                    cell.isArchive = (ti.kind == mm::ThumbItemKind::Archive);
+                    auto fit = crawledSubFrameCache.find((int)ci);
+                    if (fit != crawledSubFrameCache.end()) cell.frame = fit->second;
+                    thumbItems.push_back(std::move(ti));
+                    thumbCells.push_back(std::move(cell));
+                    filteredMapToAll.push_back(code);
+                }
+            }
+        }
+    }
+    thumbSelected = -1;
+    thumbLastVisited = -1;
+    if (resetScroll) thumbScrollY = 0.0;
+    RecomputeThumbLayout();
+    SyncThumbSelectionFlags();
+
+    // Enqueue ONLY missing thumbnails inside the visible window (never thousands at once!).
+    lastSearchThumbVisStart = -1;
+    lastSearchThumbVisEnd = -1;
+    EnsureVisibleSearchThumbsLoaded();
+    double ms = (mm::GetMonotonicTimeSec() - t0) * 1000.0;
+    if (!q.Empty()) {
+        mm::LogFmt(mm::LogLevel::Info, "SEARCH_FILTER q='%s' hits=%zu total=%zu ms=%.2f",
+                   mm::WideToUtf8(searchQuery).c_str(), thumbItems.size(), totalCount, ms);
+    }
+    UpdateWindowTitle();
+    dirty = true;
 }
 
 // 5. File Actions (Copy Name / Safe Recycle Loose Image)

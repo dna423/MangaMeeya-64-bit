@@ -31,10 +31,11 @@ std::wstring NormalizeKeyPath(std::wstring p) {
 }
 
 std::wstring ParentDirOfNormKey(const std::wstring& normPath) {
-    size_t sl = normPath.find_last_of(L'\\');
+    std::wstring disk = GetOuterDiskFilePath(normPath);
+    size_t sl = disk.find_last_of(L'\\');
     if (sl == std::wstring::npos) return {};
-    if (sl == 2 && normPath[1] == L':') return normPath.substr(0, 3);
-    return normPath.substr(0, sl);
+    if (sl == 2 && disk[1] == L':') return disk.substr(0, 3);
+    return disk.substr(0, sl);
 }
 
 bool IsSameOrAncestorNormFolder(const std::wstring& candFolderNorm, const std::wstring& activeFolderNorm) {
@@ -704,14 +705,21 @@ struct CachePool::Impl {
         if (job.jobGen != CurrentGenFor(job.category)) return;
         uint64_t fsz = 0, mtime = 0;
         if (job.isArchive) {
-            auto meta = GetArchiveIndexImpl(job.containerPath);
-            if (!meta || !meta->ok || meta->entries.empty()) return;
+            std::wstring targetArc = job.containerPath;
+            auto meta = GetArchiveIndexImpl(targetArc);
+            if (!meta || !meta->ok) return;
+            if (meta->entries.empty() && !meta->nestedArchives.empty()) {
+                targetArc = MakeVirtualArchivePath(targetArc, meta->nestedArchives[0].rawFullPath);
+                meta = GetArchiveIndexImpl(targetArc);
+                if (!meta || !meta->ok) return;
+            }
+            if (meta->entries.empty()) return;
             int n = std::min(job.count, (int)meta->entries.size());
             std::lock_guard<std::mutex> lock(mtx);
             if (job.jobGen != CurrentGenFor(job.category)) return;
             for (int i = 0; i < n; i++) {
                 const auto& e = meta->entries[i];
-                uint64_t pid = GetOrAssignPageIdLocked(job.containerPath, meta->key.fileSize, meta->key.lastWriteUtc, true, e.rawIndex);
+                uint64_t pid = GetOrAssignPageIdLocked(targetArc, meta->key.fileSize, meta->key.lastWriteUtc, true, e.rawIndex);
                 bool wantT1 = job.decodeToTier1 && (job.tier1MaxPages < 0 || i < job.tier1MaxPages);
                 if (wantT1 && tier1Map.count(pid) != 0) continue;
                 if (!wantT1 && (tier1Map.count(pid) != 0 || tier2Map.count(pid) != 0)) continue;
@@ -724,7 +732,7 @@ struct CachePool::Impl {
                 pj.req.imageGen = job.jobGen;
                 pj.req.pageIndex = i;
                 pj.req.isArchive = true;
-                pj.req.containerPath = job.containerPath;
+                pj.req.containerPath = targetArc;
                 pj.req.containerSize = meta->key.fileSize;
                 pj.req.containerMtime = meta->key.lastWriteUtc;
                 pj.req.rawIndex = e.rawIndex;
@@ -778,15 +786,23 @@ struct CachePool::Impl {
         if (!isDir && !IsSupportedArchiveExtW(job.containerPath)) return;
 
         if (!isDir) {
-            auto meta = GetArchiveIndexImpl(job.containerPath);
-            if (!meta || !meta->ok || meta->entries.empty()) return;
+            std::wstring targetArc = job.containerPath;
+            auto meta = GetArchiveIndexImpl(targetArc);
+            if (!meta || !meta->ok) return;
+            if (meta->entries.empty() && !meta->nestedArchives.empty()) {
+                size_t pick = job.fromEnd ? (meta->nestedArchives.size() - 1) : 0;
+                targetArc = MakeVirtualArchivePath(targetArc, meta->nestedArchives[pick].rawFullPath);
+                meta = GetArchiveIndexImpl(targetArc);
+                if (!meta || !meta->ok) return;
+            }
+            if (meta->entries.empty()) return;
             int total = (int)meta->entries.size();
             std::lock_guard<std::mutex> lock(mtx);
             if (job.jobGen != imageGen.load(std::memory_order_acquire)) return;
             for (int k = 0; k < job.count && k < total; k++) {
                 int idx = job.fromEnd ? (total - 1 - k) : k;
                 const auto& e = meta->entries[idx];
-                uint64_t pid = GetOrAssignPageIdLocked(job.containerPath, meta->key.fileSize, meta->key.lastWriteUtc, true, e.rawIndex);
+                uint64_t pid = GetOrAssignPageIdLocked(targetArc, meta->key.fileSize, meta->key.lastWriteUtc, true, e.rawIndex);
                 if (tier1Map.count(pid) != 0) continue;
                 Job pj;
                 pj.kind = InternalKind::Page;
@@ -797,7 +813,7 @@ struct CachePool::Impl {
                 pj.req.imageGen = job.jobGen;
                 pj.req.pageIndex = idx;
                 pj.req.isArchive = true;
-                pj.req.containerPath = job.containerPath;
+                pj.req.containerPath = targetArc;
                 pj.req.containerSize = meta->key.fileSize;
                 pj.req.containerMtime = meta->key.lastWriteUtc;
                 pj.req.rawIndex = e.rawIndex;
@@ -1024,8 +1040,15 @@ std::shared_ptr<const ArchiveOpenResult> CachePool::GetArchiveIndex(const std::w
 
 void CachePool::InvalidateContainer(const std::wstring& path) {
     std::wstring norm = NormalizeKeyPath(path);
+    std::wstring childPrefix = norm + L"|";
     std::lock_guard<std::mutex> lock(impl_->mtx);
-    impl_->archiveMetaCache.erase(norm);
+    for (auto it = impl_->archiveMetaCache.begin(); it != impl_->archiveMetaCache.end(); ) {
+        if (it->first == norm || it->first.rfind(childPrefix, 0) == 0) {
+            it = impl_->archiveMetaCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 std::shared_ptr<const DecodedFrame> CachePool::GetDecoded(uint64_t pageId) {

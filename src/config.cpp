@@ -130,7 +130,13 @@ void ClampConfig(AppConfig& c) {
     c.thumbColumn = std::clamp(c.thumbColumn, 1, 20);
     c.thumbWidth = std::clamp(c.thumbWidth, 48, 1024);
     c.thumbHeight = std::clamp(c.thumbHeight, 48, 1024);
-    c.thumbScrollSpeedPct = std::clamp(c.thumbScrollSpeedPct, 2, 100);
+    c.thumbScrollSpeedPct = std::clamp(c.thumbScrollSpeedPct, 1, 100);
+    c.thSmoothScroll = std::clamp(c.thSmoothScroll, 0, 1);
+    c.thSmoothScrollAccel = std::clamp(c.thSmoothScrollAccel, 100.0, 500000.0);
+    c.thMaxSpeedPxPerSec = std::max(0.0, c.thMaxSpeedPxPerSec);
+    c.thScrollUnit = std::clamp(c.thScrollUnit, 0, 2);
+    c.thumbSearchSubfolders = std::clamp(c.thumbSearchSubfolders, 0, 1);
+    c.startInFavorites = std::clamp(c.startInFavorites, 0, 1);
     c.cacheDecodedMB = std::clamp(c.cacheDecodedMB, 64, 16384);
     c.cacheVramMB = std::clamp(c.cacheVramMB, 64, 8192);
     c.cacheCompressedMB = std::clamp(c.cacheCompressedMB, 32, 8192);
@@ -305,6 +311,7 @@ void ResetDefaultKeybinds(AppConfig& cfg) {
     cfg.kbCopyName      = def.kbCopyName;
     cfg.kbDeleteFile    = def.kbDeleteFile;
     cfg.kbRotateCW      = def.kbRotateCW;
+    cfg.kbToggleFavorite = def.kbToggleFavorite;
 }
 
 void ResetDefaultControllerBindings(AppConfig& cfg) {
@@ -337,6 +344,7 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
     if (!ReadFileUtf8(path, text)) return false;
 
     std::string section;
+    bool clearedFavorites = false;
     std::istringstream iss(text);
     std::string line;
     while (std::getline(iss, line)) {
@@ -344,6 +352,10 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
         if (line.empty() || line[0] == ';' || line[0] == '#') continue;
         if (line.front() == '[' && line.back() == ']') {
             section = Trim(line.substr(1, line.size() - 2));
+            if (section == "Favorites" && !clearedFavorites) {
+                cfg.favoritePaths.clear();
+                clearedFavorites = true;
+            }
             continue;
         }
         size_t eq = line.find('=');
@@ -417,6 +429,12 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "thumbHeight" && ParseInt(val, iv)) cfg.thumbHeight = iv;
             else if (key == "thumbNameMode" && ParseInt(val, iv)) cfg.thumbNameMode = iv;
             else if (key == "thumbScrollSpeedPct" && ParseInt(val, iv)) cfg.thumbScrollSpeedPct = iv;
+            else if (key == "thSmoothScroll" && ParseInt(val, iv)) cfg.thSmoothScroll = iv;
+            else if (key == "thSmoothScrollAccel" && ParseDouble(val, dv)) cfg.thSmoothScrollAccel = dv;
+            else if (key == "thMaxSpeedPxPerSec" && ParseDouble(val, dv)) cfg.thMaxSpeedPxPerSec = dv;
+            else if (key == "thScrollUnit" && ParseInt(val, iv)) cfg.thScrollUnit = iv;
+            else if (key == "thumbSearchSubfolders" && ParseInt(val, iv)) cfg.thumbSearchSubfolders = iv;
+            else if (key == "startInFavorites" && ParseInt(val, iv)) cfg.startInFavorites = iv;
         } else if (section == "Cache") {
             if (key == "prepageForward" && ParseInt(val, iv)) cfg.prepageForward = iv;
             else if (key == "prepageBackward" && ParseInt(val, iv)) cfg.prepageBackward = iv;
@@ -455,6 +473,12 @@ bool LoadConfigIni(const std::wstring& path, AppConfig& cfg) {
             else if (key == "copyName") cfg.kbCopyName = kb;
             else if (key == "deleteFile") cfg.kbDeleteFile = kb;
             else if (key == "rotateCW") cfg.kbRotateCW = kb;
+            else if (key == "toggleFavorite") cfg.kbToggleFavorite = kb;
+        } else if (section == "Favorites") {
+            if (key.rfind("item", 0) == 0 && !val.empty()) {
+                std::wstring wp = Utf8ToWide(val);
+                if (!wp.empty()) cfg.favoritePaths.push_back(std::move(wp));
+            }
         } else if (section == "Controller") {
             if (key == "stickMaxSpeed" && ParseDouble(val, dv)) cfg.padStickMaxSpeed = dv;
             else if (key == "stickAccel" && ParseDouble(val, dv)) cfg.padStickAccel = dv;
@@ -550,6 +574,12 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "thumbHeight=%d\r\n"
         "thumbNameMode=%d\r\n"
         "thumbScrollSpeedPct=%d\r\n"
+        "thSmoothScroll=%d\r\n"
+        "thSmoothScrollAccel=%.1f\r\n"
+        "thMaxSpeedPxPerSec=%.1f\r\n"
+        "thScrollUnit=%d\r\n"
+        "thumbSearchSubfolders=%d\r\n"
+        "startInFavorites=%d\r\n"
         "\r\n[Cache]\r\n"
         "prepageForward=%d\r\n"
         "prepageBackward=%d\r\n"
@@ -587,6 +617,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         "copyName=%s\r\n"
         "deleteFile=%s\r\n"
         "rotateCW=%s\r\n"
+        "toggleFavorite=%s\r\n"
         "\r\n[Controller]\r\n"
         "stickMaxSpeed=%.1f\r\n"
         "stickAccel=%.1f\r\n"
@@ -624,6 +655,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         cfg.wtSmoothScroll, cfg.wtSmoothScrollAccel, cfg.wtMaxSpeedPxPerSec,
         cfg.wtScrollUnit, cfg.wtKeyBoardHScrollSpeed, cfg.wtHoldToScrollEnabled, cfg.wtHoldDelayMs,
         cfg.thumbColumn, cfg.thumbWidth, cfg.thumbHeight, cfg.thumbNameMode, cfg.thumbScrollSpeedPct,
+        cfg.thSmoothScroll, cfg.thSmoothScrollAccel, cfg.thMaxSpeedPxPerSec, cfg.thScrollUnit, cfg.thumbSearchSubfolders, cfg.startInFavorites,
         cfg.prepageForward, cfg.prepageBackward, cfg.prepageDebounceMs,
         cfg.cacheDecodedMB, cfg.cacheVramMB, cfg.cacheCompressedMB, cfg.maxDecodeEdge,
         cfg.thumbPreloadPages, cfg.warmParentThumbs, cfg.solidSinglePassMaxMB,
@@ -651,6 +683,7 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         FormatKeybind(cfg.kbCopyName).c_str(),
         FormatKeybind(cfg.kbDeleteFile).c_str(),
         FormatKeybind(cfg.kbRotateCW).c_str(),
+        FormatKeybind(cfg.kbToggleFavorite).c_str(),
         cfg.padStickMaxSpeed, cfg.padStickAccel, cfg.padStickDeadzone, cfg.padStickXMode,
         cfg.padAllowDiagonals,
         cfg.padDpadScrollPct, cfg.padDpadAccel, cfg.padDpadMaxSpeed,
@@ -659,14 +692,20 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         cfg.padBtnStart, cfg.padBtnBack,
         cfg.padDpadUp, cfg.padDpadDown, cfg.padDpadLeft, cfg.padDpadRight);
     if (n <= 0) return false;
+    std::string out(buf, (size_t)n);
+    out += "\r\n[Favorites]\r\n";
+    out += "count=" + std::to_string(cfg.favoritePaths.size()) + "\r\n";
+    for (size_t i = 0; i < cfg.favoritePaths.size(); i++) {
+        out += "item" + std::to_string(i) + "=" + WideToUtf8(cfg.favoritePaths[i]) + "\r\n";
+    }
 
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
-    BOOL ok = WriteFile(h, buf, (DWORD)n, &written, nullptr);
+    BOOL ok = WriteFile(h, out.data(), (DWORD)out.size(), &written, nullptr);
     CloseHandle(h);
-    return ok && written == (DWORD)n;
+    return ok && written == (DWORD)out.size();
 }
 
 bool ImportLegacyMangaMeeyaIni(const std::wstring& legacyPath, AppConfig& cfg, std::string& summaryOut) {

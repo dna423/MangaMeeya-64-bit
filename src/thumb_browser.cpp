@@ -125,20 +125,33 @@ bool ResolveFolderCoverBytes(
             if (ReadFileBytesSmall(imgs[imgKeys[i].rawIndex], outBytes)) return true;
         }
     }
-    // 2. Otherwise first archive cover
+    // 2. Otherwise first archive cover (including nested zip-of-zips!)
     if (!arcKeys.empty()) {
         std::sort(arcKeys.begin(), arcKeys.end(), LessArchiveSortKey);
         for (size_t i = 0; i < std::min<size_t>(arcKeys.size(), 2); i++) {
             if (cancelGen && cancelGen->load() != expectedGen) return false;
-            auto res = archive.OpenAndIndex(arcs[arcKeys[i].rawIndex]);
-            if (res.ok && !res.entries.empty()) {
+            const std::wstring& ap = arcs[arcKeys[i].rawIndex];
+            auto res = archive.OpenAndIndex(ap);
+            if (!res.ok) continue;
+            if (!res.entries.empty()) {
                 ExtractOptions eo;
                 eo.cancelGen = cancelGen;
                 eo.expectedGen = expectedGen;
                 std::string err;
-                if (archive.ExtractSingle(arcs[arcKeys[i].rawIndex], res.entries[0].rawIndex, outBytes, eo, err) &&
-                    !outBytes.empty()) {
+                if (archive.ExtractSingle(ap, res.entries[0].rawIndex, outBytes, eo, err) && !outBytes.empty()) {
                     return true;
+                }
+            } else if (!res.nestedArchives.empty()) {
+                std::wstring innerPath = MakeVirtualArchivePath(ap, res.nestedArchives[0].rawFullPath);
+                auto ires = archive.OpenAndIndex(innerPath);
+                if (ires.ok && !ires.entries.empty()) {
+                    ExtractOptions eo;
+                    eo.cancelGen = cancelGen;
+                    eo.expectedGen = expectedGen;
+                    std::string err;
+                    if (archive.ExtractSingle(innerPath, ires.entries[0].rawIndex, outBytes, eo, err) && !outBytes.empty()) {
+                        return true;
+                    }
                 }
             }
         }
@@ -161,8 +174,9 @@ bool ResolveFolderCoverBytes(
 bool QueryFileMeta(const std::wstring& path, uint64_t& outSize, uint64_t& outMtimeUtc) {
     outSize = 0;
     outMtimeUtc = 0;
+    std::wstring diskPath = GetOuterDiskFilePath(path);
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!GetFileAttributesExW(diskPath.c_str(), GetFileExInfoStandard, &fad)) return false;
     outSize = (uint64_t(fad.nFileSizeHigh) << 32) | uint64_t(fad.nFileSizeLow);
     outMtimeUtc = (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
     return true;
@@ -306,6 +320,291 @@ std::vector<ThumbItem> ListArchivePageThumbItems(
     return out;
 }
 
+std::vector<ThumbItem> ListNestedArchiveThumbItems(
+    const std::wstring& outerArchivePath,
+    const ArchiveOpenResult& openRes,
+    int thumbMaxDim)
+{
+    std::vector<ThumbItem> out;
+    out.reserve(openRes.entries.size() + openRes.nestedArchives.size());
+    uint64_t fsz = openRes.key.fileSize;
+    uint64_t mtime = openRes.key.lastWriteUtc;
+    // Loose images first (covers), then nested archives in natural order.
+    for (size_t i = 0; i < openRes.entries.size(); i++) {
+        const auto& e = openRes.entries[i];
+        ThumbItem it;
+        it.kind = ThumbItemKind::ArchivePage;
+        it.path = outerArchivePath;
+        it.name = e.foldedFile;
+        it.rawIndex = e.rawIndex;
+        it.pageIndex = (int)i;
+        it.fileSize = fsz;
+        it.lastWriteUtc = mtime;
+        it.cacheKey = ComputeThumbCacheKey(outerArchivePath, fsz, mtime, thumbMaxDim, std::to_wstring(e.rawIndex));
+        out.push_back(std::move(it));
+    }
+    for (const auto& na : openRes.nestedArchives) {
+        std::wstring vpath = MakeVirtualArchivePath(outerArchivePath, na.rawFullPath);
+        ThumbItem it;
+        it.kind = ThumbItemKind::Archive;
+        it.path = vpath;
+        it.name = na.foldedFile;
+        it.badge = MakeBadgeForExt(GetExtensionLowerW(na.foldedFile));
+        it.rawIndex = na.rawIndex;
+        it.fileSize = fsz;
+        it.lastWriteUtc = mtime;
+        it.cacheKey = ComputeThumbCacheKey(vpath, fsz, mtime, thumbMaxDim, L"COVER");
+        out.push_back(std::move(it));
+    }
+    return out;
+}
+
+bool MakeThumbItemForPath(const std::wstring& rawPath, int thumbMaxDim, ThumbItem& outItem) {
+    std::wstring path = TrimSlash(rawPath);
+    if (path.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(GetOuterDiskFilePath(path).c_str(), GetFileExInfoStandard, &fad)) return false;
+    bool isDir = !IsVirtualArchivePathW(path) && ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    uint64_t fsz = (uint64_t(fad.nFileSizeHigh) << 32) | uint64_t(fad.nFileSizeLow);
+    uint64_t mtime = (uint64_t(fad.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fad.ftLastWriteTime.dwLowDateTime);
+    size_t sl = path.find_last_of(L"\\/");
+    std::wstring leaf = (sl == std::wstring::npos) ? path : path.substr(sl + 1);
+    std::wstring parent = (sl == std::wstring::npos) ? L"" : ((sl == 2 && path[1] == L':') ? path.substr(0, 3) : path.substr(0, sl));
+
+    outItem = ThumbItem{};
+    outItem.path = path;
+    outItem.name = leaf.empty() ? path : leaf;
+    outItem.relDir = parent;
+    outItem.lastWriteUtc = mtime;
+    if (isDir) {
+        outItem.kind = ThumbItemKind::Folder;
+        outItem.badge = L"DIR";
+        outItem.fileSize = 0;
+        outItem.cacheKey = ComputeThumbCacheKey(path, 0, mtime, thumbMaxDim, L"DIR");
+    } else if (IsSupportedArchiveExtW(path)) {
+        outItem.kind = ThumbItemKind::Archive;
+        outItem.badge = MakeBadgeForExt(GetExtensionLowerW(path));
+        outItem.fileSize = fsz;
+        outItem.cacheKey = ComputeThumbCacheKey(path, fsz, mtime, thumbMaxDim, L"COVER");
+    } else if (ShouldIncludeArchiveEntryW(outItem.name, fsz, false, false)) {
+        outItem.kind = ThumbItemKind::LooseImage;
+        outItem.fileSize = fsz;
+        outItem.cacheKey = ComputeThumbCacheKey(path, fsz, mtime, thumbMaxDim, L"");
+    } else {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+bool IsLooseImageLeafW(std::wstring_view name, uint64_t fsz) {
+    if (fsz == 0 || name.empty()) return false;
+    if (name.size() >= 2 && name[0] == L'.' && name[1] == L'_') return false;
+    return IsKnownImageExtensionW(name);
+}
+
+bool CrawlFolderImpl(
+    const std::wstring& rootFolder,
+    const std::wstring& relPrefix,
+    bool includeDepthZero,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t& emitted,
+    size_t maxEntries,
+    bool includeLooseImages,
+    bool computeCacheKeys,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch)
+{
+    struct DirFrame {
+        std::wstring fullDir;
+        std::wstring relDir;
+        int depth = 0;
+    };
+    std::vector<DirFrame> stack;
+    std::wstring baseRoot = TrimSlash(rootFolder);
+    if (baseRoot.empty()) return false;
+    bool rootOpened = false;
+    bool hitCap = false;
+
+    auto pushSubdirs = [&](const std::wstring& dir, const std::wstring& rel, int depth, std::vector<ThumbItem>& batch) {
+        if (depth > maxDepth) return;
+        std::wstring pat = dir + (dir.back() == L'\\' ? L"" : L"\\") + L"*";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return;
+        if (depth == 0) rootOpened = true;
+        std::vector<DirFrame> subDirs;
+        bool emitHere = includeDepthZero || (depth >= 1);
+        do {
+            if (cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen) break;
+            if (emitted >= maxEntries) { hitCap = true; break; }
+            std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..") continue;
+            bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            uint64_t fsz = (uint64_t(fd.nFileSizeHigh) << 32) | uint64_t(fd.nFileSizeLow);
+            uint64_t mtime = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(fd.ftLastWriteTime.dwLowDateTime);
+            std::wstring fp = dir + (dir.back() == L'\\' ? L"" : L"\\") + name;
+
+            if (isDir) {
+                if (isReparse ||
+                    _wcsicmp(name.c_str(), L"__MACOSX") == 0 ||
+                    _wcsicmp(name.c_str(), L"backups") == 0 ||
+                    name[0] == L'.') continue;
+                std::wstring childRel = rel.empty() ? name : (rel + L"\\" + name);
+                if (emitHere) {
+                    ThumbItem it;
+                    it.kind = ThumbItemKind::Folder;
+                    it.path = fp;
+                    it.name = name;
+                    it.badge = L"DIR";
+                    it.relDir = rel;
+                    it.fileSize = 0;
+                    it.lastWriteUtc = mtime;
+                    if (computeCacheKeys) {
+                        it.cacheKey = ComputeThumbCacheKey(fp, 0, mtime, thumbMaxDim, L"DIR");
+                    }
+                    batch.push_back(std::move(it));
+                    emitted++;
+                }
+                if (depth < maxDepth) {
+                    subDirs.push_back({ std::move(fp), std::move(childRel), depth + 1 });
+                }
+            } else if (emitHere) {
+                if (IsSupportedArchiveExtW(name) && fsz > 0) {
+                    ThumbItem it;
+                    it.kind = ThumbItemKind::Archive;
+                    it.path = fp;
+                    it.name = name;
+                    it.badge = MakeBadgeForExt(GetExtensionLowerW(name));
+                    it.relDir = rel;
+                    it.fileSize = fsz;
+                    it.lastWriteUtc = mtime;
+                    if (computeCacheKeys) {
+                        it.cacheKey = ComputeThumbCacheKey(fp, fsz, mtime, thumbMaxDim, L"COVER");
+                    }
+                    batch.push_back(std::move(it));
+                    emitted++;
+                } else if (includeLooseImages && IsLooseImageLeafW(name, fsz)) {
+                    ThumbItem it;
+                    it.kind = ThumbItemKind::LooseImage;
+                    it.path = fp;
+                    it.name = name;
+                    it.relDir = rel;
+                    it.fileSize = fsz;
+                    it.lastWriteUtc = mtime;
+                    if (computeCacheKeys) {
+                        it.cacheKey = ComputeThumbCacheKey(fp, fsz, mtime, thumbMaxDim, L"");
+                    }
+                    batch.push_back(std::move(it));
+                    emitted++;
+                }
+            }
+            if (batch.size() >= 256 && onBatch) {
+                onBatch(std::move(batch));
+                batch.clear();
+                batch.reserve(256);
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        for (auto it = subDirs.rbegin(); it != subDirs.rend(); ++it) {
+            stack.push_back(std::move(*it));
+        }
+    };
+
+    std::vector<ThumbItem> batch;
+    batch.reserve(256);
+    pushSubdirs(baseRoot, relPrefix, 0, batch);
+    while (!stack.empty() && emitted < maxEntries) {
+        if (cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen) return false;
+        DirFrame cur = std::move(stack.back());
+        stack.pop_back();
+        pushSubdirs(cur.fullDir, cur.relDir, cur.depth, batch);
+    }
+    if (cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen) return false;
+    if (!batch.empty() && onBatch) {
+        onBatch(std::move(batch));
+    }
+    return rootOpened && !hitCap;
+}
+
+} // namespace
+
+std::vector<std::wstring> MakeFavoriteRootPrefixes(const std::vector<std::wstring>& rootFolders) {
+    // Disambiguate duplicate leaf names across drives (e.g. B:\manga vs C:\manga).
+    std::vector<std::wstring> prefixes;
+    prefixes.reserve(rootFolders.size());
+    for (const auto& rf : rootFolders) {
+        std::wstring trimmed = TrimSlash(rf);
+        size_t sl = trimmed.find_last_of(L"\\/");
+        prefixes.push_back((sl == std::wstring::npos || sl + 1 >= trimmed.size()) ? trimmed : trimmed.substr(sl + 1));
+    }
+    for (size_t i = 0; i < prefixes.size(); i++) {
+        bool dup = false;
+        for (size_t j = 0; j < prefixes.size(); j++) {
+            if (i != j && _wcsicmp(prefixes[i].c_str(), prefixes[j].c_str()) == 0) { dup = true; break; }
+        }
+        if (dup) prefixes[i] = TrimSlash(rootFolders[i]);
+    }
+    return prefixes;
+}
+
+bool CrawlSingleRootThumbItemsRecursive(
+    const std::wstring& rootFolder,
+    const std::wstring& relPrefix,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t maxEntries,
+    bool includeLooseImages,
+    bool computeCacheKeys,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch)
+{
+    size_t emitted = 0;
+    return CrawlFolderImpl(rootFolder, relPrefix, true, thumbMaxDim, cancelGen, expectedGen,
+                           maxDepth, emitted, maxEntries, includeLooseImages, computeCacheKeys, onBatch);
+}
+
+void CrawlFolderThumbItemsRecursive(
+    const std::wstring& rootFolder,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t maxEntries,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch,
+    bool includeLooseImages,
+    bool computeCacheKeys)
+{
+    size_t emitted = 0;
+    CrawlFolderImpl(rootFolder, L"", false, thumbMaxDim, cancelGen, expectedGen,
+                    maxDepth, emitted, maxEntries, includeLooseImages, computeCacheKeys, onBatch);
+}
+
+void CrawlMultiRootThumbItemsRecursive(
+    const std::vector<std::wstring>& rootFolders,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t maxEntries,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch,
+    bool includeLooseImages,
+    bool computeCacheKeys)
+{
+    auto prefixes = MakeFavoriteRootPrefixes(rootFolders);
+    size_t emitted = 0;
+    for (size_t i = 0; i < rootFolders.size() && emitted < maxEntries; i++) {
+        if (cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen) return;
+        CrawlFolderImpl(rootFolders[i], prefixes[i], true, thumbMaxDim, cancelGen, expectedGen,
+                        maxDepth, emitted, maxEntries, includeLooseImages, computeCacheKeys, onBatch);
+    }
+}
+
 bool LoadOrGenerateThumbForItem(
     const ThumbItem& item,
     ArchiveEngine& archive,
@@ -321,9 +620,19 @@ bool LoadOrGenerateThumbForItem(
     outCacheHit = false;
     if (cancelGen && cancelGen->load() != expectedGen) return false;
 
+    std::string cacheKey = item.cacheKey;
+    if (cacheKey.empty() && store.IsOpen()) {
+        int maxDim = std::max(maxW, maxH);
+        std::wstring tag = (item.kind == ThumbItemKind::Folder) ? L"DIR"
+                         : (item.kind == ThumbItemKind::Archive) ? L"COVER"
+                         : (item.kind == ThumbItemKind::ArchivePage) ? std::to_wstring(item.rawIndex)
+                         : L"";
+        cacheKey = ComputeThumbCacheKey(item.path, item.fileSize, item.lastWriteUtc, maxDim, tag);
+    }
+
     // 1. SQLite cache check FIRST (zero archive open or disk decode on warm hit!)
-    if (store.IsOpen() && !item.cacheKey.empty()) {
-        if (store.Lookup(item.cacheKey, outFrame) && outFrame) {
+    if (store.IsOpen() && !cacheKey.empty()) {
+        if (store.Lookup(cacheKey, outFrame) && outFrame) {
             outCacheHit = true;
             return true;
         }
@@ -336,12 +645,29 @@ bool LoadOrGenerateThumbForItem(
         got = ReadFileBytesSmall(item.path, bytes);
     } else if (item.kind == ThumbItemKind::Archive) {
         auto res = archive.OpenAndIndex(item.path);
-        if (res.ok && !res.entries.empty()) {
-            ExtractOptions eo;
-            eo.cancelGen = cancelGen;
-            eo.expectedGen = expectedGen;
-            std::string err;
-            got = archive.ExtractSingle(item.path, res.entries[0].rawIndex, bytes, eo, err);
+        if (res.ok) {
+            std::wstring extPath = item.path;
+            uint32_t extIdx = 0;
+            bool haveTarget = false;
+            if (!res.entries.empty()) {
+                extIdx = res.entries[0].rawIndex;
+                haveTarget = true;
+            } else if (!res.nestedArchives.empty()) {
+                std::wstring innerPath = MakeVirtualArchivePath(item.path, res.nestedArchives[0].rawFullPath);
+                auto ires = archive.OpenAndIndex(innerPath);
+                if (ires.ok && !ires.entries.empty()) {
+                    extPath = std::move(innerPath);
+                    extIdx = ires.entries[0].rawIndex;
+                    haveTarget = true;
+                }
+            }
+            if (haveTarget) {
+                ExtractOptions eo;
+                eo.cancelGen = cancelGen;
+                eo.expectedGen = expectedGen;
+                std::string err;
+                got = archive.ExtractSingle(extPath, extIdx, bytes, eo, err);
+            }
         }
     } else if (item.kind == ThumbItemKind::ArchivePage) {
         ExtractOptions eo;
@@ -356,8 +682,8 @@ bool LoadOrGenerateThumbForItem(
     if (!got || bytes.empty() || (cancelGen && cancelGen->load() != expectedGen)) return false;
     if (!DecodeAndDownsample(bytes, maxW, maxH, outFrame)) return false;
 
-    if (store.IsOpen() && !item.cacheKey.empty() && outFrame) {
-        store.PutAsync(item.cacheKey, *outFrame);
+    if (store.IsOpen() && !cacheKey.empty() && outFrame) {
+        store.PutAsync(cacheKey, *outFrame);
     }
     return true;
 }

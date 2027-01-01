@@ -17,7 +17,7 @@
 
 namespace mm {
 
-// 1. Helpers: Archive Extensions & File Identity
+// 1. Helpers: Archive Extensions, Virtual Nested Paths & File Identity
 bool IsSupportedArchiveExtW(std::wstring_view path) {
     std::wstring ext = GetExtensionLowerW(path);
     static const std::wstring_view kExts[] = {
@@ -27,6 +27,52 @@ bool IsSupportedArchiveExtW(std::wstring_view path) {
         if (ext == e) return true;
     }
     return false;
+}
+
+bool IsVirtualArchivePathW(std::wstring_view path) {
+    return path.find(L'|') != std::wstring_view::npos;
+}
+
+std::wstring MakeVirtualArchivePath(std::wstring_view outerPath, std::wstring_view innerEntryPath) {
+    std::wstring inner = NormalizeSeparatorsW(innerEntryPath);
+    while (!inner.empty() && inner.front() == L'\\') inner.erase(inner.begin());
+    std::wstring out(outerPath);
+    out.push_back(L'|');
+    out += inner;
+    return out;
+}
+
+std::vector<std::wstring> SplitVirtualArchiveChain(std::wstring_view path) {
+    std::vector<std::wstring> parts;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t bar = path.find(L'|', start);
+        if (bar == std::wstring_view::npos) {
+            if (start < path.size()) parts.emplace_back(path.substr(start));
+            break;
+        }
+        if (bar > start) parts.emplace_back(path.substr(start, bar - start));
+        start = bar + 1;
+    }
+    return parts;
+}
+
+std::wstring GetVirtualOuterPath(std::wstring_view path) {
+    size_t bar = path.rfind(L'|');
+    if (bar == std::wstring_view::npos) return std::wstring(path);
+    return std::wstring(path.substr(0, bar));
+}
+
+std::wstring GetVirtualInnerName(std::wstring_view path) {
+    size_t bar = path.rfind(L'|');
+    std::wstring_view tail = (bar == std::wstring_view::npos) ? path : path.substr(bar + 1);
+    size_t sl = tail.find_last_of(L"\\/");
+    return std::wstring((sl == std::wstring_view::npos) ? tail : tail.substr(sl + 1));
+}
+
+std::wstring GetOuterDiskFilePath(std::wstring_view path) {
+    size_t bar = path.find(L'|');
+    return std::wstring((bar == std::wstring_view::npos) ? path : path.substr(0, bar));
 }
 
 namespace {
@@ -79,7 +125,8 @@ std::wstring MapComicAliasExt(std::wstring_view extNoDot) {
 }
 
 bool GetFileKey(const std::wstring& path, ArchiveKey& outKey) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+    std::wstring diskPath = GetOuterDiskFilePath(path);
+    HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -91,12 +138,48 @@ bool GetFileKey(const std::wstring& path, ArchiveKey& outKey) {
     CloseHandle(h);
     if (!ok) return false;
 
-    outKey.canonicalPath = (fn > 0 && fn < (DWORD)(sizeof(canon) / sizeof(wchar_t)))
+    std::wstring baseCanon = (fn > 0 && fn < (DWORD)(sizeof(canon) / sizeof(wchar_t)))
         ? std::wstring(canon, fn)
-        : path;
+        : diskPath;
+    if (IsVirtualArchivePathW(path)) {
+        auto chain = SplitVirtualArchiveChain(path);
+        for (size_t i = 1; i < chain.size(); i++) {
+            baseCanon.push_back(L'|');
+            std::wstring seg = NormalizeSeparatorsW(chain[i]);
+            while (!seg.empty() && seg.front() == L'\\') seg.erase(seg.begin());
+            for (wchar_t& c : seg) {
+                if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+            }
+            baseCanon += seg;
+        }
+    }
+    outKey.canonicalPath = std::move(baseCanon);
     outKey.fileSize = (uint64_t(info.nFileSizeHigh) << 32) | uint64_t(info.nFileSizeLow);
     outKey.lastWriteUtc = (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(info.ftLastWriteTime.dwLowDateTime);
     return true;
+}
+
+std::wstring NormalizeInnerEntryKey(std::wstring_view entryPath) {
+    std::wstring norm = NormalizeSeparatorsW(entryPath);
+    while (!norm.empty() && norm.front() == L'\\') norm.erase(norm.begin());
+    for (wchar_t& c : norm) {
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    }
+    return norm;
+}
+
+uint64_t GetArcU64Prop(IInArchive* arc, PROPID pid, uint64_t defVal = 0) {
+    PropVariantGuard pv;
+    if (FAILED(arc->GetArchiveProperty(pid, &pv))) return defVal;
+    switch (pv.pv.vt) {
+        case VT_UI8: return pv.pv.uhVal.QuadPart;
+        case VT_UI4: return pv.pv.ulVal;
+        case VT_UI2: return pv.pv.uiVal;
+        case VT_UI1: return pv.pv.bVal;
+        case VT_I8:  return (pv.pv.hVal.QuadPart >= 0) ? (uint64_t)pv.pv.hVal.QuadPart : defVal;
+        case VT_I4:  return (pv.pv.lVal >= 0) ? (uint64_t)pv.pv.lVal : defVal;
+        default:     return defVal;
+    }
 }
 
 bool ReadFileHead(const std::wstring& path, std::vector<uint8_t>& head, size_t maxBytes) {
@@ -223,6 +306,147 @@ private:
     LONG ref_ = 1;
     HANDLE h_ = INVALID_HANDLE_VALUE;
     uint64_t size_ = 0;
+};
+
+// Zero-copy bounded sub-range stream for Store-method nested ZIP entries (via kpidOffset).
+class RangeInStream final : public IInStream, public IStreamGetSize {
+public:
+    RangeInStream(HANDLE h, uint64_t baseOffset, uint64_t length)
+        : h_(h), base_(baseOffset), len_(length) {}
+    ~RangeInStream() {
+        if (h_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(h_);
+            h_ = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    Z7_COM7F_IMF2(ULONG, AddRef()) override final { return (ULONG)InterlockedIncrement(&ref_); }
+    Z7_COM7F_IMF2(ULONG, Release()) override final {
+        LONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    Z7_COM7F_IMF(QueryInterface(REFIID iid, void** out)) override final {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_ISequentialInStream || iid == IID_IInStream) {
+            *out = static_cast<IInStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (iid == IID_IStreamGetSize) {
+            *out = static_cast<IStreamGetSize*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    Z7_COM7F_IMF(Read(void* data, UInt32 size, UInt32* processedSize)) override final {
+        if (processedSize) *processedSize = 0;
+        if (size == 0 || pos_ >= len_) return S_OK;
+        UInt32 avail = (UInt32)std::min<uint64_t>(size, len_ - pos_);
+        LARGE_INTEGER off{};
+        off.QuadPart = (LONGLONG)(base_ + pos_);
+        if (!SetFilePointerEx(h_, off, nullptr, FILE_BEGIN)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        DWORD got = 0;
+        if (!ReadFile(h_, data, avail, &got, nullptr)) {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        pos_ += got;
+        if (processedSize) *processedSize = got;
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64* newPosition)) override final {
+        Int64 target = 0;
+        if (seekOrigin == 0) target = offset;
+        else if (seekOrigin == 1) target = (Int64)pos_ + offset;
+        else if (seekOrigin == 2) target = (Int64)len_ + offset;
+        else return STG_E_INVALIDFUNCTION;
+        if (target < 0) return HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK);
+        pos_ = (uint64_t)target;
+        if (newPosition) *newPosition = pos_;
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(GetSize(UInt64* size)) override final {
+        if (!size) return E_POINTER;
+        *size = len_;
+        return S_OK;
+    }
+
+private:
+    LONG ref_ = 1;
+    HANDLE h_ = INVALID_HANDLE_VALUE;
+    uint64_t base_ = 0;
+    uint64_t len_ = 0;
+    uint64_t pos_ = 0;
+};
+
+// Shared in-memory stream fallback for compressed/solid/encrypted-free nested archives.
+class MemInStream final : public IInStream, public IStreamGetSize {
+public:
+    explicit MemInStream(std::shared_ptr<const std::vector<uint8_t>> data)
+        : data_(std::move(data)) {}
+
+    Z7_COM7F_IMF2(ULONG, AddRef()) override final { return (ULONG)InterlockedIncrement(&ref_); }
+    Z7_COM7F_IMF2(ULONG, Release()) override final {
+        LONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    Z7_COM7F_IMF(QueryInterface(REFIID iid, void** out)) override final {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_ISequentialInStream || iid == IID_IInStream) {
+            *out = static_cast<IInStream*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (iid == IID_IStreamGetSize) {
+            *out = static_cast<IStreamGetSize*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    Z7_COM7F_IMF(Read(void* data, UInt32 size, UInt32* processedSize)) override final {
+        if (processedSize) *processedSize = 0;
+        if (!data_ || size == 0 || pos_ >= data_->size()) return S_OK;
+        size_t avail = std::min<size_t>(size, data_->size() - pos_);
+        std::memcpy(data, data_->data() + pos_, avail);
+        pos_ += avail;
+        if (processedSize) *processedSize = (UInt32)avail;
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(Seek(Int64 offset, UInt32 seekOrigin, UInt64* newPosition)) override final {
+        Int64 len = data_ ? (Int64)data_->size() : 0;
+        Int64 target = 0;
+        if (seekOrigin == 0) target = offset;
+        else if (seekOrigin == 1) target = (Int64)pos_ + offset;
+        else if (seekOrigin == 2) target = len + offset;
+        else return STG_E_INVALIDFUNCTION;
+        if (target < 0) return HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK);
+        pos_ = (size_t)target;
+        if (newPosition) *newPosition = (uint64_t)pos_;
+        return S_OK;
+    }
+
+    Z7_COM7F_IMF(GetSize(UInt64* size)) override final {
+        if (!size) return E_POINTER;
+        *size = data_ ? (uint64_t)data_->size() : 0;
+        return S_OK;
+    }
+
+private:
+    LONG ref_ = 1;
+    std::shared_ptr<const std::vector<uint8_t>> data_;
+    size_t pos_ = 0;
 };
 
 class MemOutStream final : public ISequentialOutStream {
@@ -379,7 +603,7 @@ public:
 private:
     LONG ref_ = 1;
     const std::vector<uint32_t>& wanted_;
-    const EntryExtractedFn& onEntry_;
+    EntryExtractedFn onEntry_;
     const ExtractOptions& opts_;
     uint32_t curIndex_ = 0;
     bool curActive_ = false;
@@ -402,6 +626,12 @@ struct ArchiveSlot {
     ArchiveKey key;
     bool isSolid = false;
     bool evicting = false;
+    bool isRangeStream = false;
+    bool isMultiVol = false;
+    uint64_t streamBaseOffset = 0;
+    uint64_t streamLen = 0;
+    uint64_t arcOffset = 0;
+    std::shared_ptr<const std::vector<uint8_t>> sharedMemBuf;
     std::string formatName;
     std::vector<PooledHandle> handles;
     size_t activeCheckouts = 0;
@@ -411,6 +641,7 @@ struct ArchiveSlot {
 constexpr size_t kMaxIdleArchiveSlots = 24;
 
 std::wstring NormalizeArcPathForFolderMatch(std::wstring p) {
+    p = GetOuterDiskFilePath(p);
     if (p.rfind(L"\\\\?\\", 0) == 0) p.erase(0, 4);
     for (wchar_t& c : p) {
         if (c == L'/') c = L'\\';
@@ -562,50 +793,288 @@ struct ArchiveEngine::Impl {
         return sigMatches;
     }
 
-    IInArchive* OpenFreshArchive(const std::wstring& path, std::wstring& outFmtName, bool& outSolid, std::string& errOut) {
-        std::vector<uint8_t> head;
-        ReadFileHead(path, head, 512);
-        auto cands = RankFormatCandidates(path, head);
+    struct OpenedArcMeta {
+        IInArchive* arc = nullptr;
+        std::wstring fmtName;
+        bool isSolid = false;
+        bool isRangeStream = false;
+        bool isMultiVol = false;
+        uint64_t streamBaseOffset = 0;
+        uint64_t streamLen = 0;
+        uint64_t arcOffset = 0;
+        std::shared_ptr<const std::vector<uint8_t>> sharedMemBuf;
+    };
+
+    bool ReadDiskRange(const std::wstring& diskPath, uint64_t offset, void* outBuf, DWORD want, DWORD& outGot) const {
+        outGot = 0;
+        HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER lp{};
+        lp.QuadPart = (LONGLONG)offset;
+        bool ok = SetFilePointerEx(h, lp, nullptr, FILE_BEGIN) &&
+                  ReadFile(h, outBuf, want, &outGot, nullptr);
+        CloseHandle(h);
+        return ok;
+    }
+
+    bool TryOpenFromStream(
+        const std::wstring& nameHint,
+        const std::vector<uint8_t>& head,
+        std::function<IInStream*()> makeStream,
+        OpenedArcMeta& outMeta,
+        std::string& errOut)
+    {
+        auto cands = RankFormatCandidates(nameHint, head);
         if (cands.empty()) {
             errOut = "No matching 7z.dll archive format handler";
-            return nullptr;
+            return false;
         }
-
         for (size_t fi : cands) {
             const auto& fh = formats[fi];
-            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h == INVALID_HANDLE_VALUE) {
-                errOut = "Failed to open archive file";
-                return nullptr;
-            }
             IInArchive* arc = nullptr;
             HRESULT hr = createObj(&fh.clsid, &IID_IInArchive, (void**)&arc);
-            if (FAILED(hr) || !arc) {
-                CloseHandle(h);
-                continue;
+            if (FAILED(hr) || !arc) continue;
+            IInStream* stream = makeStream();
+            if (!stream) {
+                arc->Release();
+                errOut = "Failed to open archive stream";
+                return false;
             }
-            auto* stream = new Win32InStream(h);
             const UInt64 maxCheck = 1024 * 1024;
             hr = arc->Open(stream, &maxCheck, nullptr);
             stream->Release();
             if (SUCCEEDED(hr)) {
-                outFmtName = fh.name;
-                outSolid = GetArcBoolProp(arc, kpidSolid, false);
-                return arc;
+                outMeta.arc = arc;
+                outMeta.fmtName = fh.name;
+                outMeta.isSolid = GetArcBoolProp(arc, kpidSolid, false);
+                outMeta.arcOffset = GetArcU64Prop(arc, kpidOffset, 0);
+                outMeta.isMultiVol = GetArcBoolProp(arc, kpidIsVolume, false) ||
+                                     (GetArcU64Prop(arc, kpidNumVolumes, 1) > 1);
+                return true;
             }
             arc->Close();
             arc->Release();
         }
         errOut = "7z.dll failed to open archive with all candidate handlers";
-        return nullptr;
+        return false;
+    }
+
+    bool OpenFreshArchive(
+        const std::wstring& path,
+        const std::shared_ptr<const std::vector<uint8_t>>& cachedMemBuf,
+        uint64_t cachedRangeBase,
+        uint64_t cachedRangeLen,
+        bool cachedIsRange,
+        OpenedArcMeta& outMeta,
+        std::string& errOut)
+    {
+        outMeta = OpenedArcMeta{};
+        std::wstring diskPath = GetOuterDiskFilePath(path);
+        if (!IsVirtualArchivePathW(path)) {
+            std::vector<uint8_t> head;
+            ReadFileHead(diskPath, head, 512);
+            LARGE_INTEGER fsz{};
+            {
+                HANDLE hSz = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (hSz != INVALID_HANDLE_VALUE) { GetFileSizeEx(hSz, &fsz); CloseHandle(hSz); }
+            }
+            bool ok = TryOpenFromStream(diskPath, head, [&]() -> IInStream* {
+                HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                return (h == INVALID_HANDLE_VALUE) ? nullptr : new Win32InStream(h);
+            }, outMeta, errOut);
+            if (ok) {
+                outMeta.isRangeStream = true;
+                outMeta.streamBaseOffset = 0;
+                outMeta.streamLen = (uint64_t)std::max<LONGLONG>(0, fsz.QuadPart);
+            }
+            return ok;
+        }
+
+        // Virtual nested archive (outer.zip|inner.zip[|...])
+        auto chain = SplitVirtualArchiveChain(path);
+        if (chain.size() < 2 || (int)(chain.size() - 1) > kMaxNestedArchiveDepth) {
+            errOut = "Nested archive depth limit exceeded";
+            return false;
+        }
+        std::wstring childName = chain.back();
+
+        // Fast reuse if slot already verified RangeInStream or extracted MemInStream!
+        if (cachedIsRange && cachedRangeLen > 0) {
+            std::vector<uint8_t> head(512, 0);
+            DWORD got = 0;
+            if (ReadDiskRange(diskPath, cachedRangeBase, head.data(), (DWORD)std::min<uint64_t>(512, cachedRangeLen), got)) {
+                head.resize(got);
+                bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
+                    HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    return (h == INVALID_HANDLE_VALUE) ? nullptr : new RangeInStream(h, cachedRangeBase, cachedRangeLen);
+                }, outMeta, errOut);
+                if (ok) {
+                    outMeta.isRangeStream = true;
+                    outMeta.streamBaseOffset = cachedRangeBase;
+                    outMeta.streamLen = cachedRangeLen;
+                    return true;
+                }
+            }
+        }
+        if (cachedMemBuf && !cachedMemBuf->empty()) {
+            size_t hlen = std::min<size_t>(512, cachedMemBuf->size());
+            std::vector<uint8_t> head(cachedMemBuf->begin(), cachedMemBuf->begin() + hlen);
+            bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
+                return new MemInStream(cachedMemBuf);
+            }, outMeta, errOut);
+            if (ok) {
+                outMeta.sharedMemBuf = cachedMemBuf;
+                return true;
+            }
+        }
+
+        // Resolve child entry in parent archive.
+        std::wstring parentPath = GetVirtualOuterPath(path);
+        Lease parentLease = AcquireHandle(parentPath, errOut);
+        if (!parentLease.arc) return false;
+
+        UInt32 numItems = 0;
+        HRESULT hr = parentLease.arc->GetNumberOfItems(&numItems);
+        if (FAILED(hr)) {
+            ReleaseHandle(parentLease);
+            errOut = "Parent GetNumberOfItems failed";
+            return false;
+        }
+        std::wstring wantNorm = NormalizeInnerEntryKey(childName);
+        bool found = false;
+        UInt32 childRawIdx = 0;
+        uint64_t childSize = 0, childPack = 0, childLocalOff = 0;
+        std::wstring childMethod;
+        bool childEnc = false;
+        for (UInt32 i = 0; i < numItems; i++) {
+            if (GetBoolProp(parentLease.arc, i, kpidIsDir, false)) continue;
+            std::wstring rawP = GetStringProp(parentLease.arc, i, kpidPath);
+            if (NormalizeInnerEntryKey(rawP) == wantNorm) {
+                found = true;
+                childRawIdx = i;
+                childSize = GetU64Prop(parentLease.arc, i, kpidSize, 0);
+                childPack = GetU64Prop(parentLease.arc, i, kpidPackSize, 0);
+                childLocalOff = GetU64Prop(parentLease.arc, i, kpidOffset, 0);
+                childMethod = GetStringProp(parentLease.arc, i, kpidMethod);
+                childEnc = GetBoolProp(parentLease.arc, i, kpidEncrypted, false);
+                break;
+            }
+        }
+
+        bool tryRange = (parentLease.isRangeStream &&
+                         !parentLease.isMultiVol &&
+                         _stricmp(parentLease.formatName.c_str(), "zip") == 0 &&
+                         found && !childEnc &&
+                         _wcsicmp(childMethod.c_str(), L"Store") == 0 &&
+                         childSize > 0 && childPack == childSize);
+        uint64_t parentBase = parentLease.streamBaseOffset;
+        uint64_t parentArcOff = parentLease.arcOffset;
+        uint64_t outerDiskSz = parentLease.key.fileSize;
+
+        // Zero-copy kpidOffset fast path for Store-method inner entries inside ZIP containers!
+        if (found && tryRange) {
+            uint64_t lfhPos = parentBase + parentArcOff + childLocalOff;
+            uint8_t lfh[30]{};
+            DWORD got = 0;
+            if (lfhPos + 30 <= outerDiskSz && ReadDiskRange(diskPath, lfhPos, lfh, 30, got) && got == 30) {
+                uint32_t sig = 0;
+                uint16_t fnLen = 0, exLen = 0;
+                std::memcpy(&sig, lfh, 4);
+                std::memcpy(&fnLen, lfh + 26, 2);
+                std::memcpy(&exLen, lfh + 28, 2);
+                uint64_t dataOff = lfhPos + 30ULL + (uint64_t)fnLen + (uint64_t)exLen;
+                if (sig == 0x04034B50u && dataOff <= outerDiskSz && childPack <= outerDiskSz - dataOff) {
+                    std::vector<uint8_t> head(512, 0);
+                    DWORD hGot = 0;
+                    if (ReadDiskRange(diskPath, dataOff, head.data(), (DWORD)std::min<uint64_t>(512, childPack), hGot)) {
+                        head.resize(hGot);
+                        ReleaseHandle(parentLease);
+                        bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
+                            HANDLE h = CreateFileW(diskPath.c_str(), GENERIC_READ,
+                                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                            return (h == INVALID_HANDLE_VALUE) ? nullptr : new RangeInStream(h, dataOff, childPack);
+                        }, outMeta, errOut);
+                        if (ok) {
+                            outMeta.isRangeStream = true;
+                            outMeta.streamBaseOffset = dataOff;
+                            outMeta.streamLen = childPack;
+                            LogFmt(LogLevel::Info, "Nested kpidOffset RangeInStream opened '%s' base=%llu len=%llu",
+                                   WideToUtf8(path).c_str(), (unsigned long long)dataOff, (unsigned long long)childPack);
+                            return true;
+                        }
+                        // Fall through to MemInStream extraction on unexpected handler error.
+                        parentLease = AcquireHandle(parentPath, errOut);
+                        if (!parentLease.arc) return false;
+                    }
+                }
+            }
+        }
+
+        if (!found) {
+            ReleaseHandle(parentLease);
+            errOut = "Nested archive entry not found in parent";
+            return false;
+        }
+        if (childEnc) {
+            ReleaseHandle(parentLease);
+            errOut = "Encrypted nested archive not supported";
+            return false;
+        }
+
+        // Universal fallback: extract compressed/solid/non-zip child entry once into shared RAM buffer.
+        ExtractOptions eo;
+        std::vector<uint32_t> one = { childRawIdx };
+        auto buf = std::make_shared<std::vector<uint8_t>>();
+        bool gotChild = false;
+        auto* cb = new BatchExtractCallback(one, [&](uint32_t, std::vector<uint8_t>&& b) {
+            *buf = std::move(b);
+            gotChild = true;
+        }, eo);
+        HRESULT ehr = parentLease.arc->Extract(one.data(), 1, 0, cb);
+        size_t okCnt = cb->OkCount();
+        size_t errCnt = cb->ErrorCount();
+        int lastOp = cb->LastOpRes();
+        cb->Release();
+        ReleaseHandle(parentLease);
+        if (FAILED(ehr) || !gotChild || buf->empty()) {
+            errOut = "Failed to extract nested archive into memory (hr=" +
+                     std::to_string((long)ehr) + " ok=" + std::to_string(okCnt) +
+                     " err=" + std::to_string(errCnt) + " op=" + std::to_string(lastOp) +
+                     " got=" + std::to_string(gotChild ? 1 : 0) +
+                     " bytes=" + std::to_string(buf->size()) + ")";
+            return false;
+        }
+        size_t hlen = std::min<size_t>(512, buf->size());
+        std::vector<uint8_t> head(buf->begin(), buf->begin() + hlen);
+        bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
+            return new MemInStream(buf);
+        }, outMeta, errOut);
+        if (ok) {
+            outMeta.sharedMemBuf = std::move(buf);
+            LogFmt(LogLevel::Info, "Nested MemInStream fallback opened '%s' bytes=%zu",
+                   WideToUtf8(path).c_str(), outMeta.sharedMemBuf->size());
+        }
+        return ok;
     }
 
     struct Lease {
         ArchiveKey key;
         IInArchive* arc = nullptr;
         bool isSolid = false;
+        bool isRangeStream = false;
+        bool isMultiVol = false;
+        uint64_t streamBaseOffset = 0;
+        uint64_t streamLen = 0;
+        uint64_t arcOffset = 0;
         std::string formatName;
         size_t handleIdx = 0;
     };
@@ -634,6 +1103,12 @@ struct ArchiveEngine::Impl {
                     if (h.arc) { h.arc->Close(); h.arc->Release(); }
                 }
                 slot.handles.clear();
+                slot.sharedMemBuf.reset();
+                slot.isRangeStream = false;
+                slot.streamBaseOffset = 0;
+                slot.streamLen = 0;
+                slot.arcOffset = 0;
+                slot.isMultiVol = false;
             }
             slot.key = lease.key;
 
@@ -645,6 +1120,11 @@ struct ArchiveEngine::Impl {
                     slot.lastUsedSeq = nextUseSeq++;
                     lease.arc = slot.handles[i].arc;
                     lease.isSolid = slot.isSolid;
+                    lease.isRangeStream = slot.isRangeStream;
+                    lease.isMultiVol = slot.isMultiVol;
+                    lease.streamBaseOffset = slot.streamBaseOffset;
+                    lease.streamLen = slot.streamLen;
+                    lease.arcOffset = slot.arcOffset;
                     lease.formatName = slot.formatName;
                     lease.handleIdx = i;
                     return lease;
@@ -657,38 +1137,52 @@ struct ArchiveEngine::Impl {
                 continue;
             }
 
+            auto cachedMem = slot.sharedMemBuf;
+            bool cachedIsRange = slot.isRangeStream;
+            uint64_t cachedBase = slot.streamBaseOffset;
+            uint64_t cachedLen = slot.streamLen;
+
             // Open a new handle outside the lock.
             lock.unlock();
-            std::wstring fmtW;
-            bool solid = false;
-            IInArchive* fresh = OpenFreshArchive(path, fmtW, solid, errOut);
+            OpenedArcMeta meta;
+            bool opened = OpenFreshArchive(path, cachedMem, cachedBase, cachedLen, cachedIsRange, meta, errOut);
             lock.lock();
-            if (!fresh) return lease;
+            if (!opened || !meta.arc) return lease;
 
             auto& slot2 = pool[lease.key.canonicalPath];
-            if (slot2.evicting || (solid && !slot2.handles.empty())) {
-                // Rare race: close extra solid handle and retry.
+            if (slot2.evicting || (meta.isSolid && !slot2.handles.empty())) {
                 lock.unlock();
-                fresh->Close();
-                fresh->Release();
+                meta.arc->Close();
+                meta.arc->Release();
                 lock.lock();
                 continue;
             }
             slot2.key = lease.key;
-            slot2.isSolid = solid;
-            slot2.formatName = WideToUtf8(fmtW);
+            slot2.isSolid = meta.isSolid;
+            slot2.isRangeStream = meta.isRangeStream;
+            slot2.isMultiVol = meta.isMultiVol;
+            slot2.streamBaseOffset = meta.streamBaseOffset;
+            slot2.streamLen = meta.streamLen;
+            slot2.arcOffset = meta.arcOffset;
+            if (meta.sharedMemBuf && !slot2.sharedMemBuf) slot2.sharedMemBuf = meta.sharedMemBuf;
+            slot2.formatName = WideToUtf8(meta.fmtName);
             PooledHandle ph;
-            ph.arc = fresh;
+            ph.arc = meta.arc;
             ph.inUse = true;
-            ph.isSolid = solid;
-            ph.formatName = fmtW;
+            ph.isSolid = meta.isSolid;
+            ph.formatName = meta.fmtName;
             size_t idx = slot2.handles.size();
             slot2.handles.push_back(std::move(ph));
             slot2.activeCheckouts++;
             slot2.lastUsedSeq = nextUseSeq++;
 
-            lease.arc = fresh;
-            lease.isSolid = solid;
+            lease.arc = meta.arc;
+            lease.isSolid = meta.isSolid;
+            lease.isRangeStream = slot2.isRangeStream;
+            lease.isMultiVol = slot2.isMultiVol;
+            lease.streamBaseOffset = slot2.streamBaseOffset;
+            lease.streamLen = slot2.streamLen;
+            lease.arcOffset = slot2.arcOffset;
             lease.formatName = slot2.formatName;
             lease.handleIdx = idx;
             return lease;
@@ -771,21 +1265,31 @@ struct ArchiveEngine::Impl {
     void EvictArchive(const std::wstring& path) {
         ArchiveKey key;
         std::wstring canon = GetFileKey(path, key) ? key.canonicalPath : path;
+        std::wstring childPrefix = canon + L"|";
         std::vector<IInArchive*> toClose;
         {
             std::unique_lock<std::mutex> lock(mutex);
-            auto it = pool.find(canon);
-            if (it == pool.end()) return;
-            it->second.evicting = true;
-            while (it->second.activeCheckouts > 0) {
+            while (true) {
+                bool waited = false;
+                for (auto it = pool.begin(); it != pool.end(); ) {
+                    if (it->first == canon || it->first.rfind(childPrefix, 0) == 0) {
+                        it->second.evicting = true;
+                        if (it->second.activeCheckouts > 0) {
+                            waited = true;
+                            ++it;
+                            continue;
+                        }
+                        for (auto& h : it->second.handles) {
+                            if (h.arc) toClose.push_back(h.arc);
+                        }
+                        it = pool.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (!waited) break;
                 cv.wait(lock);
-                it = pool.find(canon);
-                if (it == pool.end()) return;
             }
-            for (auto& h : it->second.handles) {
-                if (h.arc) toClose.push_back(h.arc);
-            }
-            pool.erase(it);
             cv.notify_all();
         }
         for (auto* a : toClose) {
@@ -876,36 +1380,63 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
         ArchiveSortKey sortKey;
     };
     std::vector<SortItem> items;
+    std::vector<SortItem> nestedItems;
     items.reserve(numItems);
 
     for (UInt32 i = 0; i < numItems; i++) {
         bool isDir = GetBoolProp(lease.arc, i, kpidIsDir, false);
         uint64_t uSize = GetU64Prop(lease.arc, i, kpidSize, 0);
         std::wstring rawPath = GetStringProp(lease.arc, i, kpidPath);
-        if (!ShouldIncludeArchiveEntryW(rawPath, uSize, isDir, allowExtensionless)) {
-            continue;
+        if (ShouldIncludeArchiveEntryW(rawPath, uSize, isDir, allowExtensionless)) {
+            std::wstring dir, file;
+            SplitArchiveDirAndFile(rawPath, dir, file);
+            std::wstring fDir = FoldJapaneseDakutenNFC(dir);
+            std::wstring fFile = FoldJapaneseDakutenNFC(file);
+
+            ArchiveEntry ae;
+            ae.rawIndex = i;
+            ae.rawFullPath = std::move(rawPath);
+            ae.foldedDir = fDir;
+            ae.foldedFile = fFile;
+            ae.uncompressedSize = uSize;
+            ae.packedSize = GetU64Prop(lease.arc, i, kpidPackSize, 0);
+            ae.localHeaderOffset = GetU64Prop(lease.arc, i, kpidOffset, 0);
+            ae.method = GetStringProp(lease.arc, i, kpidMethod);
+            ae.encrypted = GetBoolProp(lease.arc, i, kpidEncrypted, false);
+            ae.isNestedArchive = false;
+            ae.isSolid = GetBoolProp(lease.arc, i, kpidSolid, lease.isSolid);
+            if (ae.isSolid) res.isSolidArchive = true;
+
+            ArchiveSortKey sk;
+            sk.dirSegs = SplitPathSegmentsW(fDir);
+            sk.fileName = std::move(fFile);
+            sk.rawIndex = i;
+            items.push_back({ std::move(ae), std::move(sk) });
+        } else if (!isDir && uSize > 0 && !HasHiddenOrJunkSegmentW(rawPath) && IsSupportedArchiveExtW(rawPath)) {
+            std::wstring dir, file;
+            SplitArchiveDirAndFile(rawPath, dir, file);
+            std::wstring fDir = FoldJapaneseDakutenNFC(dir);
+            std::wstring fFile = FoldJapaneseDakutenNFC(file);
+
+            ArchiveEntry ae;
+            ae.rawIndex = i;
+            ae.rawFullPath = std::move(rawPath);
+            ae.foldedDir = fDir;
+            ae.foldedFile = fFile;
+            ae.uncompressedSize = uSize;
+            ae.packedSize = GetU64Prop(lease.arc, i, kpidPackSize, 0);
+            ae.localHeaderOffset = GetU64Prop(lease.arc, i, kpidOffset, 0);
+            ae.method = GetStringProp(lease.arc, i, kpidMethod);
+            ae.encrypted = GetBoolProp(lease.arc, i, kpidEncrypted, false);
+            ae.isNestedArchive = true;
+            ae.isSolid = GetBoolProp(lease.arc, i, kpidSolid, lease.isSolid);
+
+            ArchiveSortKey sk;
+            sk.dirSegs = SplitPathSegmentsW(fDir);
+            sk.fileName = std::move(fFile);
+            sk.rawIndex = i;
+            nestedItems.push_back({ std::move(ae), std::move(sk) });
         }
-
-        std::wstring dir, file;
-        SplitArchiveDirAndFile(rawPath, dir, file);
-        std::wstring fDir = FoldJapaneseDakutenNFC(dir);
-        std::wstring fFile = FoldJapaneseDakutenNFC(file);
-
-        ArchiveEntry ae;
-        ae.rawIndex = i;
-        ae.rawFullPath = std::move(rawPath);
-        ae.foldedDir = fDir;
-        ae.foldedFile = fFile;
-        ae.uncompressedSize = uSize;
-        ae.packedSize = GetU64Prop(lease.arc, i, kpidPackSize, 0);
-        ae.isSolid = GetBoolProp(lease.arc, i, kpidSolid, lease.isSolid);
-        if (ae.isSolid) res.isSolidArchive = true;
-
-        ArchiveSortKey sk;
-        sk.dirSegs = SplitPathSegmentsW(fDir);
-        sk.fileName = std::move(fFile);
-        sk.rawIndex = i;
-        items.push_back({ std::move(ae), std::move(sk) });
     }
 
     impl_->ReleaseHandle(lease);
@@ -913,10 +1444,17 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
     std::sort(items.begin(), items.end(), [](const SortItem& a, const SortItem& b) {
         return LessArchiveSortKey(a.sortKey, b.sortKey);
     });
+    std::sort(nestedItems.begin(), nestedItems.end(), [](const SortItem& a, const SortItem& b) {
+        return LessArchiveSortKey(a.sortKey, b.sortKey);
+    });
 
     res.entries.reserve(items.size());
     for (auto& it : items) {
         res.entries.push_back(std::move(it.entry));
+    }
+    res.nestedArchives.reserve(nestedItems.size());
+    for (auto& it : nestedItems) {
+        res.nestedArchives.push_back(std::move(it.entry));
     }
     res.ok = true;
     return res;

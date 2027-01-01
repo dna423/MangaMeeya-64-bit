@@ -110,6 +110,14 @@ void ViewerApp::SaveWindowPlacementToConfig() {
     cfg.winH = std::max(240, (int)(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top));
     cfg.winMaximized = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
     cfg.startFullscreen = fullscreen ? 1 : 0;
+    if ((viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) || enteredFromFavorites) {
+        cfg.startInFavorites = 1;
+    } else {
+        std::wstring activePath = (viewMode == AppViewMode::ImageView || viewMode == AppViewMode::ArchiveThumbs)
+            ? doc.sourcePath
+            : thumbFolderPath;
+        cfg.startInFavorites = (!activePath.empty() && IsPathInsideFavorites(activePath)) ? 1 : 0;
+    }
 }
 
 // 2. Menus, Dialogs & Command Dispatch
@@ -160,6 +168,9 @@ HMENU ViewerApp::BuildMainMenu() {
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)mFile, L"&File");
 
     HMENU mView = CreatePopupMenu();
+    AppendMenuW(mView, MF_STRING, IDM_FAVORITES_VIEW, L"Favorites");
+    AppendMenuW(mView, MF_STRING, IDM_TOGGLE_FAVORITE, L"Add / Remove Favorite\tX");
+    AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mView, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
     AppendMenuW(mView, MF_STRING, IDM_ARCHIVE_THUMBS, L"Archive Thumbnails\tF5");
     AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
@@ -209,6 +220,7 @@ void ViewerApp::SyncMenuChecks() {
     chk(IDM_TOGGLE_LINEAR, cfg.linearLightLanczos != 0);
     chk(IDM_TOGGLE_OSD, cfg.showOsd != 0);
     chk(IDM_TOGGLE_FULLSCREEN, fullscreen);
+    chk(IDM_FAVORITES_VIEW, viewMode == AppViewMode::FolderThumbs && thumbFavoritesView);
 }
 
 void ViewerApp::ShowCurrentImageProperties() {
@@ -254,6 +266,11 @@ void ViewerApp::ShowCurrentImageProperties() {
 
 void ViewerApp::ShowContextMenu(POINT screenPt) {
     HMENU m = CreatePopupMenu();
+    bool isFav = !doc.sourcePath.empty() && IsFavoritePath(doc.sourcePath);
+    AppendMenuW(m, MF_STRING, IDM_TOGGLE_FAVORITE, isFav ? L"Remove from Favorites\tX" : L"Add to Favorites\tX");
+    AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) ? MF_CHECKED : 0),
+                IDM_FAVORITES_VIEW, L"View Favorites");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_FOLDER_THUMBS, L"Folder Thumbnails\tBackspace");
     AppendMenuW(m, MF_STRING, IDM_ARCHIVE_THUMBS, L"Archive Thumbnails\tF5");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -283,13 +300,70 @@ void ViewerApp::ShowContextMenu(POINT screenPt) {
     ResetCursorIdleTimer();
 }
 
+void ViewerApp::ShowThumbContextMenu(POINT screenPt) {
+    HMENU m = CreatePopupMenu();
+    std::wstring targetPath;
+    bool hasItem = (thumbSelected >= 0 && thumbSelected < (int)thumbItems.size());
+    bool isLoose = false;
+    if (hasItem) {
+        targetPath = thumbItems[thumbSelected].path;
+        isLoose = (thumbItems[thumbSelected].kind == mm::ThumbItemKind::LooseImage);
+    } else if (viewMode == AppViewMode::FolderThumbs && !thumbFavoritesView && !thumbContainerView) {
+        targetPath = thumbFolderPath;
+    } else if (viewMode == AppViewMode::ArchiveThumbs) {
+        targetPath = doc.sourcePath;
+    }
+    if (hasItem) {
+        AppendMenuW(m, MF_STRING, IDM_OPEN_FOLDER_DLG + 5000, L"Open");
+    }
+    if (!targetPath.empty() && !isLoose) {
+        bool isFav = IsFavoritePath(targetPath);
+        AppendMenuW(m, MF_STRING, IDM_TOGGLE_FAVORITE,
+                    isFav ? L"Remove from Favorites\tX" : L"Add to Favorites\tX");
+    }
+    AppendMenuW(m, MF_STRING | ((viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) ? MF_CHECKED : 0),
+                IDM_FAVORITES_VIEW, L"View Favorites");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_COPY_NAME, L"Copy Name\tCtrl+C");
+    AppendMenuW(m, MF_STRING, IDM_COPY_PATH, L"Copy Full Path");
+    AppendMenuW(m, MF_STRING, IDM_ARCHIVE_THUMBS, L"Refresh\tF5");
+    if (isLoose) {
+        AppendMenuW(m, MF_STRING, IDM_DELETE_RECYCLE, L"Recycle Image\tDel");
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_SETTINGS_DLG, L"Settings...");
+    SetCursorHidden(false);
+    UINT cmd = (UINT)TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenPt.x, screenPt.y, 0, hwnd, nullptr);
+    DestroyMenu(m);
+    ResetCursorIdleTimer();
+    if (cmd == IDM_OPEN_FOLDER_DLG + 5000) {
+        OpenSelectedThumbItem();
+    } else if (cmd != 0) {
+        HandleCommand(cmd);
+    }
+}
+
 void ViewerApp::HandleCommand(UINT id) {
     switch (id) {
+        case IDM_FAVORITES_VIEW:
+            if (viewMode == AppViewMode::FolderThumbs && thumbFavoritesView) {
+                if (!doc.sourcePath.empty()) OpenPath(doc.sourcePath, false);
+                else if (!cfg.favoritePaths.empty()) EnterFolderThumbs(cfg.favoritePaths[0], L"");
+            } else {
+                EnterFavoritesThumbs();
+            }
+            SyncMenuChecks();
+            break;
+        case IDM_TOGGLE_FAVORITE:
+            ToggleFavoriteCurrent();
+            break;
         case IDM_FOLDER_THUMBS: HandleBackspace(); break;
         case IDM_ARCHIVE_THUMBS: HandleF5(); break;
         case IDM_OPEN_FOLDER_DLG: {
             std::wstring fld;
             if (mm::PickFolderDialog(hwnd, fld)) {
+                enteredFromFavorites = false;
+                favoriteReturnRootNorm.clear();
                 if (mm::FolderHasDirectImages(fld)) {
                     if (OpenPath(fld, false)) SchedulePrefetch();
                 } else {
@@ -661,7 +735,10 @@ LRESULT HandleDropFiles(ViewerApp& app, WPARAM wp) {
     HDROP hd = (HDROP)wp;
     wchar_t buf[MAX_PATH * 4]{};
     if (DragQueryFileW(hd, 0, buf, (UINT)(sizeof(buf) / sizeof(wchar_t))) > 0) {
-        if (app.OpenPath(buf)) app.SchedulePrefetch();
+        app.enteredFromFavorites = false;
+        app.favoriteReturnRootNorm.clear();
+        if (IsDirectoryW(buf)) app.EnterFolderThumbs(buf, L"");
+        else if (app.OpenPath(buf)) app.SchedulePrefetch();
     }
     DragFinish(hd);
     return 0;
@@ -675,6 +752,8 @@ LRESULT HandleCopyData(ViewerApp& app, HWND hwnd, LPARAM lp) {
         while (!payload.empty() && payload.back() == L'\0') payload.pop_back();
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
+        app.enteredFromFavorites = false;
+        app.favoriteReturnRootNorm.clear();
         if (payload.size() >= 2 && payload[1] == L'|') {
             wchar_t mode = payload[0];
             std::wstring path = payload.substr(2);
@@ -736,8 +815,22 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
         int mx = GET_X_LPARAM(lp);
         int my = GET_Y_LPARAM(lp);
+        if (app.searchBarOpen && (float)my < mm::kThumbSearchBarHeightPx) {
+            auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW());
+            if ((float)mx >= sr.clearX && (float)mx <= sr.clearX + sr.clearW &&
+                (float)my >= sr.clearY && (float)my <= sr.clearY + sr.clearH) {
+                app.ClearSearchQuery();
+            } else if ((float)mx >= sr.subX && (float)mx <= sr.subX + sr.subW &&
+                       (float)my >= sr.subY && (float)my <= sr.subY + sr.subH) {
+                app.ToggleSearchSubfolders();
+            } else if (app.searchEditHwnd) {
+                SetFocus(app.searchEditHwnd);
+            }
+            return 0;
+        }
+        float sbTop = app.searchBarOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
         auto sb = mm::ComputeThumbScrollbarRects(
-            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY);
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY, sbTop);
         if (sb.visible && (float)mx >= sb.barX) {
             app.thumbScroller.Cancel();
             double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
@@ -900,8 +993,26 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
         app.scrubVisible = false;
         app.scrubHovering = false;
+        if (app.searchBarOpen) {
+            auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW());
+            bool inBar = (float)my < sr.barH;
+            bool hc = inBar && (float)mx >= sr.clearX && (float)mx <= sr.clearX + sr.clearW &&
+                      (float)my >= sr.clearY && (float)my <= sr.clearY + sr.clearH;
+            bool hs = inBar && (float)mx >= sr.subX && (float)mx <= sr.subX + sr.subW &&
+                      (float)my >= sr.subY && (float)my <= sr.subY + sr.subH;
+            if (hc != app.searchClearHover || hs != app.searchSubHover) {
+                app.searchClearHover = hc;
+                app.searchSubHover = hs;
+                app.dirty = true;
+            }
+            if (inBar) {
+                if (app.thumbScrollBarHover) { app.thumbScrollBarHover = false; app.dirty = true; }
+                return 0;
+            }
+        }
+        float sbTop = app.searchBarOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
         auto sb = mm::ComputeThumbScrollbarRects(
-            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY);
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumbLayout.totalH, app.thumbScrollY, sbTop);
         if (app.thumbScrollBarDrag && sb.visible) {
             app.thumbScroller.Cancel();
             double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
@@ -1040,17 +1151,27 @@ LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp) {
                 if (app.viewMode == AppViewMode::ImageView && !app.doc.pages.empty()) {
                     mm::Log(mm::LogLevel::Info, "Gesture DOWN -> current archive/folder image thumbs (F5)");
                     app.EnterArchiveThumbs();
-                } else if (app.viewMode == AppViewMode::ArchiveThumbs) {
-                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> toggle back to image view (F5)");
-                    app.HandleF5();
                 } else {
-                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> back out to parent folder thumbs");
+                    // Both ArchiveThumbs (.zip grid) and FolderThumbs back out cleanly one level!
+                    mm::Log(mm::LogLevel::Info, "Gesture DOWN -> back out one level (Backspace)");
                     app.HandleBackspace();
                 }
             }
         } else if (app.viewMode == AppViewMode::ImageView) {
             // Short right-click -> previous page (matches MangaMeeya; context menu is XButton1/2)
             app.StepPage(-1, true);
+        } else {
+            // Short right-click in Thumbnail View -> select hovered card and show context menu (Favorite / Open / etc.)
+            int hit = mm::HitTestThumbGrid(app.thumbLayout, (float)cur.x, (float)cur.y, app.thumbScrollY);
+            if (hit >= 0 && hit != app.thumbSelected) {
+                app.thumbSelected = hit;
+                app.SyncThumbSelectionFlags();
+                app.UpdateWindowTitle();
+                app.dirty = true;
+            }
+            POINT sp = cur;
+            ClientToScreen(app.hwnd, &sp);
+            app.ShowThumbContextMenu(sp);
         }
     }
     return 0;
@@ -1069,7 +1190,9 @@ LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
     if (app.viewMode != AppViewMode::ImageView) {
         double maxY = std::max(0.0, (double)app.thumbLayout.totalH - (double)app.renderer.ViewportH());
         double curTY = app.thumbScrollY + app.thumbScroller.RemainingY();
-        double step = std::max(60.0, (double)app.renderer.ViewportH() * ((double)app.cfg.thumbScrollSpeedPct / 100.0));
+        double vh = (double)std::max(1, app.renderer.ViewportH());
+        double step = std::max(20.0, mm::ResolveScrollStepPx(
+            app.cfg.thScrollUnit, vh, (double)app.thumbLayout.totalH, (double)app.cfg.thumbScrollSpeedPct));
         double reqDY = -notches * step;
         double nextTY = std::clamp(curTY + reqDY, 0.0, maxY);
         double applyDY = (reqDY > 0.0) ? std::max(0.0, nextTY - curTY)
@@ -1122,9 +1245,11 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     if (mm::MatchesKeybind(c.kbImageProps, vk, ctrlDown, shiftDown, altDown)) { app.ShowCurrentImageProperties(); return 0; }
     if (mm::MatchesKeybind(c.kbDrillUp, vk, ctrlDown, shiftDown, altDown)) { app.HandleBackspace(); return 0; }
     if (mm::MatchesKeybind(c.kbToggleThumbs, vk, ctrlDown, shiftDown, altDown)) { app.HandleF5(); return 0; }
+    if (mm::MatchesKeybind(c.kbToggleFavorite, vk, ctrlDown, shiftDown, altDown)) { app.ToggleFavoriteCurrent(); return 0; }
     if (mm::MatchesKeybind(c.kbFullscreen, vk, ctrlDown, shiftDown, altDown) || wp == VK_F11) { app.ToggleFullscreen(); return 0; }
     if (wp == VK_ESCAPE) {
-        if (app.fullscreen) app.ToggleFullscreen();
+        if (app.searchBarOpen) app.CloseSearchBar(true);
+        else if (app.fullscreen) app.ToggleFullscreen();
         else if (app.viewMode == AppViewMode::ArchiveThumbs) {
             app.ReturnToImageView(app.thumbSelected >= 0 ? app.thumbSelected : std::max(0, app.thumbLastVisited));
         }
@@ -1132,7 +1257,11 @@ LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp) {
     }
 
     if (app.viewMode != AppViewMode::ImageView) {
-        if (app.viewMode == AppViewMode::FolderThumbs && shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)) {
+        if (ctrlDown && !shiftDown && !altDown && vk == 'F') {
+            app.OpenSearchBar();
+            return 0;
+        }
+        if (app.viewMode == AppViewMode::FolderThumbs && !app.thumbContainerView && shiftDown && (wp == VK_LEFT || wp == VK_RIGHT)) {
             int delta = (wp == VK_RIGHT) ? 1 : -1;
             app.HopSiblingFolderInThumbs(delta);
             return 0;

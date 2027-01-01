@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace mm {
 
@@ -128,7 +129,14 @@ struct AppConfig {
     int thumbWidth = 380;
     int thumbHeight = 380;
     int thumbNameMode = 2;
-    int thumbScrollSpeedPct = 12;         // Wheel step % viewport (half of legacy 25%) + scales thumb scroller speed
+    int thumbScrollSpeedPct = 12;         // Thumbnail wheel step (% viewport / unit)
+    int thSmoothScroll = 1;               // Independent Thumbnails smooth scroll profile
+    double thSmoothScrollAccel = 15000.0;
+    double thMaxSpeedPxPerSec = 15000.0;
+    int thScrollUnit = 0;                 // 0 = % viewport, 1 = % grid height, 2 = literal px
+    int thumbSearchSubfolders = 1;        // 1 = Ctrl+F search crawls subfolders recursively by default
+    int startInFavorites = 0;             // 1 = Re-open into Favorites view when launched with no CLI target
+    std::vector<std::wstring> favoritePaths; // Cross-drive favorited folders and archives
 
     // Pre-Cache & Memory Budgets
     int prepageForward = 3;
@@ -168,8 +176,9 @@ struct AppConfig {
     uint32_t kbScaleFitWin   = MakeKeybind('3');              // 3
     uint32_t kbImageProps    = MakeKeybind('I');              // I
     uint32_t kbCopyName      = MakeKeybind('C', true);        // Ctrl+C
-    uint32_t kbDeleteFile    = MakeKeybind(0x2E);             // Delete
-    uint32_t kbRotateCW      = MakeKeybind('R');              // R (non-webtoon only)
+    uint32_t kbDeleteFile     = MakeKeybind(0x2E);            // Delete
+    uint32_t kbRotateCW       = MakeKeybind('R');             // R (non-webtoon only)
+    uint32_t kbToggleFavorite = MakeKeybind('X');             // X (add/remove favorite folder or archive)
 };
 
 // 2. Keybind Helpers

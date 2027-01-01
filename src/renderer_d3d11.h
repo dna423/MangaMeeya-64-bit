@@ -70,6 +70,7 @@ struct D2DAbiStatus {
 struct ThumbCellInput {
     uint64_t thumbKey = 0;                         // Unique per (viewGen, itemIndex, version)
     std::wstring label;
+    std::wstring subLabel;                         // Relative subfolder path shown during Ctrl+F search
     std::wstring badge;                            // e.g. L"ZIP", L"7Z", L"RAR", L"DIR"
     bool isFolder = false;
     bool isArchive = false;
@@ -95,6 +96,26 @@ struct ThumbGridLayout {
 };
 
 constexpr float kThumbScrollbarWidthPx = 16.0f;
+constexpr float kThumbSearchBarHeightPx = 38.0f;
+
+struct ThumbSearchBarState {
+    bool visible = false;
+    bool subfolders = true;
+    bool hoverClear = false;
+    bool hoverSubfolders = false;
+    std::wstring countText;
+    std::wstring emptyMessage;
+};
+
+struct ThumbSearchBarRects {
+    float barX = 0, barY = 0, barW = 0, barH = 0;
+    float inputX = 0, inputY = 0, inputW = 0, inputH = 0;
+    float clearX = 0, clearY = 0, clearW = 0, clearH = 0;
+    float countX = 0, countY = 0, countW = 0, countH = 0;
+    float subX = 0, subY = 0, subW = 0, subH = 0;
+};
+
+ThumbSearchBarRects ComputeThumbSearchBarRects(int viewW);
 
 struct ThumbScrollbarRects {
     bool visible = false;
@@ -103,7 +124,7 @@ struct ThumbScrollbarRects {
     float thumbX = 0, thumbY = 0, thumbW = 0, thumbH = 0;
 };
 
-ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY);
+ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY, float topOffset = 0.0f);
 
 // 2. D3D11 Renderer (DXGI FLIP_DISCARD + Tiled >=16px Real Halo + Cached Lanczos-3 + D2D OSD/Grid)
 class RendererD3D11 {
@@ -215,6 +236,7 @@ public:
     bool GetLastDiagBackBufferRgb(uint32_t& outCenterRgb, uint32_t& outCornerRgb) const;
     void SetScrubBarState(const ScrubBarState& state);
     void SetThumbScrollbarState(bool hovering, bool dragging);
+    void SetThumbSearchBarState(const ThumbSearchBarState& state);
     void SetImageScrollbarState(bool visible, float totalH, double scrollY, bool hovering, bool dragging);
 
 private:

@@ -20,6 +20,7 @@ void HandleWindowResize(ViewerApp& app, int width, int height) {
     if (app.viewMode != AppViewMode::ImageView) {
         app.RecomputeThumbLayout();
         app.EnsureThumbSelectedVisible();
+        app.LayoutSearchEditControl();
     } else if (app.webtoonMode) {
         app.RecomputeWebtoonLayout(true);
     } else {
@@ -77,17 +78,14 @@ void ViewerApp::ApplyScrollConfig() {
     }
     scroller.SetParams(p);
 
-    // Separate thumbnail scroll profile (silky damped glide; default thumbScrollSpeedPct=12 = half of old 25%/turbo speed)
+    // Independent Thumbnails smooth scroll profile (editable under Smooth Scroll -> Thumbnails)
     mm::ScrollPhysicsParams tp;
     tp.curveMode = mm::ScrollCurveMode::SmoothDamped;
     tp.dampTauSec = 0.088;
-    tp.smoothScroll = (cfg.smoothScroll != 0);
+    tp.smoothScroll = (cfg.thSmoothScroll != 0);
     tp.initialSpeedPxPerSec = 0.0;
-    double speedScale = std::clamp((double)cfg.thumbScrollSpeedPct / 24.0, 0.1, 4.0);
-    tp.accelPxPerSec2 = std::max(2000.0, cfg.smoothScrollAccel * speedScale);
-    tp.maxSpeedPxPerSec = (cfg.maxSpeedPxPerSec > 0.0)
-        ? std::max(800.0, cfg.maxSpeedPxPerSec * speedScale)
-        : (15000.0 * speedScale);
+    tp.accelPxPerSec2 = cfg.thSmoothScrollAccel;
+    tp.maxSpeedPxPerSec = cfg.thMaxSpeedPxPerSec;
     thumbScroller.SetParams(tp);
 
     // Separate controller D-Pad scroll profile (independent from keyboard/mouse!)
@@ -586,9 +584,10 @@ void ViewerApp::UpdateWindowTitle() {
     wchar_t buf[512]{};
     if (viewMode == AppViewMode::FolderThumbs) {
         int disp = (thumbSelected >= 0) ? (thumbSelected + 1) : (thumbLastVisited >= 0 ? (thumbLastVisited + 1) : 0);
+        std::wstring label = thumbFavoritesView ? L"Favorites" : mm::app::GetLeafNameW(thumbFolderPath);
         std::swprintf(buf, 512, L"[Thumbs %d/%zu] %s  -  MangaMeeyaX64",
                       thumbItems.empty() ? 0 : disp, thumbItems.size(),
-                      mm::app::GetLeafNameW(thumbFolderPath).c_str());
+                      label.c_str());
     } else if (viewMode == AppViewMode::ArchiveThumbs) {
         int disp = (thumbSelected >= 0) ? (thumbSelected + 1) : (thumbLastVisited >= 0 ? (thumbLastVisited + 1) : 0);
         std::swprintf(buf, 512, L"[Pages %d/%zu] %s  -  MangaMeeyaX64",
@@ -643,6 +642,14 @@ void ViewerApp::FrameTick() {
     DrainCompletedSizes();
     DrainCompletedDecodes();
     DrainCompletedThumbs();
+    if (viewMode != AppViewMode::ImageView && searchBarOpen) {
+        if (searchRefilterPending && now >= searchNextRefilterSec) {
+            ApplySearchFilter(false);
+            searchNextRefilterSec = now + 0.12;
+        } else if (!searchQuery.empty()) {
+            EnsureVisibleSearchThumbsLoaded();
+        }
+    }
 
     UpdateGamepad(now, frameDt);
 
@@ -746,6 +753,25 @@ void ViewerApp::FrameTick() {
         double profRenderT0 = profMeasureUpload ? mm::GetMonotonicTimeSec() : 0.0;
         if (viewMode != AppViewMode::ImageView) {
             renderer.SetThumbScrollbarState(thumbScrollBarHover, thumbScrollBarDrag);
+            mm::ThumbSearchBarState sbs;
+            if (searchBarOpen) {
+                sbs.visible = true;
+                sbs.subfolders = searchSubfolders;
+                sbs.hoverClear = searchClearHover;
+                sbs.hoverSubfolders = searchSubHover;
+                size_t totalBase = allThumbItems.size() + (searchSubfolders ? crawledSubItems.size() : 0);
+                wchar_t cbuf[96]{};
+                if (searchSubfolders && crawlStarted && !crawlComplete) {
+                    swprintf_s(cbuf, L"%zu / %zu...", thumbItems.size(), totalBase);
+                } else {
+                    swprintf_s(cbuf, L"%zu / %zu", thumbItems.size(), totalBase);
+                }
+                sbs.countText = cbuf;
+                if (thumbItems.empty() && !searchQuery.empty()) {
+                    sbs.emptyMessage = L"No matches for \"" + searchQuery + L"\" \u2014 press Esc to clear.";
+                }
+            }
+            renderer.SetThumbSearchBarState(sbs);
             renderer.RenderThumbnailGrid(thumbCells, thumbLayout, thumbScrollY, rs, osd, devLost);
         } else if (webtoonMode) {
             bool anyCurrent = false;

@@ -17,6 +17,10 @@ struct ArchiveEntry {
     std::wstring foldedFile;               // Normalized + dakuten-folded filename
     uint64_t uncompressedSize = 0;
     uint64_t packedSize = 0;
+    uint64_t localHeaderOffset = 0;        // kpidOffset from ZipHandler (for zero-copy RangeInStream)
+    std::wstring method;                   // e.g. L"Store", L"Deflate"
+    bool encrypted = false;
+    bool isNestedArchive = false;
     bool isSolid = false;
 };
 
@@ -34,7 +38,8 @@ struct ArchiveOpenResult {
     bool ok = false;
     bool isSolidArchive = false;
     std::string formatName;
-    std::vector<ArchiveEntry> entries;     // Filtered & naturally sorted; [0] = cover
+    std::vector<ArchiveEntry> entries;        // Filtered & naturally sorted images; [0] = cover
+    std::vector<ArchiveEntry> nestedArchives; // Inner archives (zip/cbz/7z/rar/...) sorted naturally
     std::string error;
     ArchiveKey key;
 };
@@ -92,7 +97,14 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// 4. Helper for detecting archive files by extension
+// 4. Helper for detecting archive files by extension & virtual nested archive paths (outer.zip|inner.zip)
+constexpr int kMaxNestedArchiveDepth = 3;
 bool IsSupportedArchiveExtW(std::wstring_view path);
+bool IsVirtualArchivePathW(std::wstring_view path);
+std::wstring MakeVirtualArchivePath(std::wstring_view outerPath, std::wstring_view innerEntryPath);
+std::vector<std::wstring> SplitVirtualArchiveChain(std::wstring_view path);
+std::wstring GetVirtualOuterPath(std::wstring_view path);
+std::wstring GetVirtualInnerName(std::wstring_view path);
+std::wstring GetOuterDiskFilePath(std::wstring_view path);
 
 } // namespace mm

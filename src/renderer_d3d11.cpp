@@ -233,10 +233,13 @@ struct RendererD3D11::Impl {
     ComPtr<ID2D1SolidColorBrush> d2dScrubFillBrush;
     ComPtr<ID2D1SolidColorBrush> d2dScrubHoverBrush;
     ComPtr<ID2D1SolidColorBrush> d2dScrubDividerBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dSearchBgBrush;
+    ComPtr<ID2D1SolidColorBrush> d2dSearchInputBgBrush;
     ComPtr<IDWriteTextFormat> scrubFormat;
     ScrubBarState scrubState;
     bool thumbSbHover = false;
     bool thumbSbDrag = false;
+    ThumbSearchBarState thumbSearchState;
     bool imgSbVisible = false;
     float imgSbTotalH = 0.0f;
     double imgSbScrollY = 0.0;
@@ -293,6 +296,8 @@ struct RendererD3D11::Impl {
         d2dScrubFillBrush.Reset();
         d2dScrubHoverBrush.Reset();
         d2dScrubDividerBrush.Reset();
+        d2dSearchBgBrush.Reset();
+        d2dSearchInputBgBrush.Reset();
         d2dRt.Reset();
         backBufferRtv.Reset();
     }
@@ -414,6 +419,8 @@ struct RendererD3D11::Impl {
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.24f, 0.26f, 0.30f, 0.92f), &d2dScrubTrackBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.00f), &d2dScrubFillBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.55f, 0.85f, 0.99f, 0.65f), &d2dScrubHoverBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.09f, 0.12f, 1.00f), &d2dSearchBgBrush);
+                    d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.14f, 0.16f, 0.20f, 1.00f), &d2dSearchInputBgBrush);
                     d2dRt->CreateSolidColorBrush(D2D1::ColorF(0.06f, 0.07f, 0.09f, 0.95f), &d2dScrubDividerBrush);
                     QueryPerformanceCounter(&q4);
 
@@ -1147,9 +1154,9 @@ struct RendererD3D11::Impl {
         }
     }
 
-    void DrawThumbScrollbarInline(float totalH, double scrollY, bool hover, bool drag) {
+    void DrawThumbScrollbarInline(float totalH, double scrollY, bool hover, bool drag, float topOffset = 0.0f) {
         if (!d2dRt || !d2dScrubBgBrush || !d2dScrubTrackBrush || !d2dMutedBrush || !d2dFgBrush) return;
-        auto sb = ComputeThumbScrollbarRects(vpW, vpH, totalH, scrollY);
+        auto sb = ComputeThumbScrollbarRects(vpW, vpH, totalH, scrollY, topOffset);
         if (!sb.visible) return;
 
         // Track background + subtle 1px left divider (dark theme matching #000000 grid)
@@ -1162,7 +1169,7 @@ struct RendererD3D11::Impl {
         // Top & bottom chevron indicators
         float cx = sb.barX + sb.barW * 0.5f;
         float topCy = sb.barY + 9.0f;
-        float botCy = sb.barH - 9.0f;
+        float botCy = sb.barY + sb.barH - 9.0f;
         auto* capBrush = (hover || drag) ? d2dFgBrush.Get() : d2dMutedBrush.Get();
         d2dRt->DrawLine(D2D1::Point2F(cx - 3.5f, topCy + 2.0f), D2D1::Point2F(cx, topCy - 2.0f), capBrush, 1.6f);
         d2dRt->DrawLine(D2D1::Point2F(cx, topCy - 2.0f), D2D1::Point2F(cx + 3.5f, topCy + 2.0f), capBrush, 1.6f);
@@ -1175,6 +1182,65 @@ struct RendererD3D11::Impl {
             D2D1::RectF(sb.thumbX, sb.thumbY, sb.thumbX + sb.thumbW, sb.thumbY + sb.thumbH), rad, rad);
         auto* thumbBrush = (hover || drag) ? d2dFgBrush.Get() : d2dMutedBrush.Get();
         d2dRt->FillRoundedRectangle(thRc, thumbBrush);
+    }
+
+    void DrawThumbSearchBarInline() {
+        if (!thumbSearchState.visible || !d2dRt || !d2dScrubTrackBrush || !d2dFgBrush) return;
+        auto* barBg = d2dSearchBgBrush ? d2dSearchBgBrush.Get() : d2dScrubBgBrush.Get();
+        auto* inpBg = d2dSearchInputBgBrush ? d2dSearchInputBgBrush.Get() : d2dCardBrush.Get();
+        if (!barBg) return;
+        auto r = ComputeThumbSearchBarRects(vpW);
+        // 100% opaque dark bar covering any scrolled thumbnail content behind top 38px.
+        D2D1_RECT_F barRc = D2D1::RectF(r.barX, r.barY, r.barX + r.barW, r.barY + r.barH);
+        d2dRt->FillRectangle(barRc, barBg);
+        d2dRt->DrawLine(D2D1::Point2F(0.0f, r.barH - 0.5f),
+                        D2D1::Point2F(r.barW, r.barH - 0.5f),
+                        d2dScrubTrackBrush.Get(), 1.0f);
+
+        // Input box outline wrapping the dark Win32 child EDIT + [x] button (matches RGB(36,41,51))
+        D2D1_ROUNDED_RECT inpRc = D2D1::RoundedRect(
+            D2D1::RectF(r.inputX - 6.0f, r.inputY - 2.0f, r.clearX + r.clearW + 2.0f, r.inputY + r.inputH + 2.0f),
+            4.0f, 4.0f);
+        if (inpBg) d2dRt->FillRoundedRectangle(inpRc, inpBg);
+        d2dRt->DrawRoundedRectangle(inpRc, d2dScrubTrackBrush.Get(), 1.0f);
+
+        // [x] Clear button
+        if (r.clearW > 0.0f) {
+            D2D1_RECT_F clrRc = D2D1::RectF(r.clearX, r.clearY, r.clearX + r.clearW, r.clearY + r.clearH);
+            if (thumbSearchState.hoverClear && d2dScrubTrackBrush) {
+                d2dRt->FillRoundedRectangle(D2D1::RoundedRect(clrRc, 3.0f, 3.0f), d2dScrubTrackBrush.Get());
+            }
+            if (scrubFormat) {
+                const wchar_t* xStr = L"\u00D7";
+                d2dRt->DrawText(xStr, 1, scrubFormat.Get(), clrRc,
+                                thumbSearchState.hoverClear ? d2dFgBrush.Get() : d2dMutedBrush.Get(),
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+
+        // Match count text
+        if (scrubFormat && d2dMutedBrush && !thumbSearchState.countText.empty()) {
+            D2D1_RECT_F cntRc = D2D1::RectF(r.countX, r.countY, r.countX + r.countW, r.countY + r.countH);
+            d2dRt->DrawText(thumbSearchState.countText.c_str(), (UINT32)thumbSearchState.countText.size(),
+                            scrubFormat.Get(), cntRc, d2dMutedBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        // Subfolders toggle pill
+        if (r.subW > 0.0f) {
+            D2D1_ROUNDED_RECT subRc = D2D1::RoundedRect(
+                D2D1::RectF(r.subX, r.subY, r.subX + r.subW, r.subY + r.subH), 4.0f, 4.0f);
+            auto* bg = thumbSearchState.subfolders
+                ? (d2dSelBrush ? d2dSelBrush.Get() : d2dScrubFillBrush.Get())
+                : (thumbSearchState.hoverSubfolders ? d2dScrubTrackBrush.Get() : d2dCardBrush.Get());
+            if (bg) d2dRt->FillRoundedRectangle(subRc, bg);
+            d2dRt->DrawRoundedRectangle(subRc, thumbSearchState.subfolders ? d2dFgBrush.Get() : d2dScrubTrackBrush.Get(), 1.0f);
+            if (scrubFormat) {
+                const wchar_t* lbl = thumbSearchState.subfolders ? L"Subfolders: ON" : L"Subfolders: OFF";
+                d2dRt->DrawText(lbl, (UINT32)wcslen(lbl), scrubFormat.Get(),
+                                D2D1::RectF(r.subX, r.subY, r.subX + r.subW, r.subY + r.subH),
+                                d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
     }
 
     void DrawOsd(const std::wstring& text, int fontPx = 18) {
@@ -1325,6 +1391,10 @@ void RendererD3D11::SetThumbScrollbarState(bool hovering, bool dragging) {
     }
 }
 
+void RendererD3D11::SetThumbSearchBarState(const ThumbSearchBarState& state) {
+    if (impl_) impl_->thumbSearchState = state;
+}
+
 void RendererD3D11::SetImageScrollbarState(bool visible, float totalH, double scrollY, bool hovering, bool dragging) {
     if (impl_) {
         impl_->imgSbVisible = visible;
@@ -1335,23 +1405,55 @@ void RendererD3D11::SetImageScrollbarState(bool visible, float totalH, double sc
     }
 }
 
-ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY) {
+ThumbSearchBarRects ComputeThumbSearchBarRects(int viewW) {
+    ThumbSearchBarRects r{};
+    r.barX = 0.0f;
+    r.barY = 0.0f;
+    r.barW = (float)std::max(1, viewW);
+    r.barH = kThumbSearchBarHeightPx;
+
+    float pad = 10.0f;
+    r.subW = 116.0f;
+    r.subH = 26.0f;
+    r.subY = (r.barH - r.subH) * 0.5f;
+    r.subX = std::max(pad, r.barW - pad - r.subW);
+
+    r.countW = 92.0f;
+    r.countH = 26.0f;
+    r.countY = r.subY;
+    r.countX = std::max(pad, r.subX - 8.0f - r.countW);
+
+    r.clearW = 24.0f;
+    r.clearH = 22.0f;
+    r.clearY = (r.barH - r.clearH) * 0.5f;
+    r.clearX = std::max(pad + 60.0f, r.countX - 12.0f - r.clearW);
+
+    r.inputX = pad + 6.0f;
+    r.inputY = (r.barH - 22.0f) * 0.5f;
+    r.inputH = 22.0f;
+    r.inputW = std::max(40.0f, r.clearX - r.inputX - 4.0f);
+    return r;
+}
+
+ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY, float topOffset) {
     ThumbScrollbarRects out{};
-    if (viewW < 64 || viewH < 64 || totalH <= (float)viewH + 1.0f) return out;
+    float clampedTop = std::clamp(topOffset, 0.0f, (float)std::max(0, viewH));
+    float visH = (float)viewH - clampedTop;
+    if (viewW < 64 || visH < 64.0f || totalH <= (float)viewH + 1.0f) return out;
     out.visible = true;
     out.barW = kThumbScrollbarWidthPx;
     out.barX = (float)viewW - out.barW;
-    out.barY = 0.0f;
-    out.barH = (float)viewH;
+    out.barY = clampedTop;
+    out.barH = visH;
 
     constexpr float kCapH = 18.0f;
     out.trackX = out.barX;
-    out.trackY = kCapH;
+    out.trackY = out.barY + kCapH;
     out.trackW = out.barW;
     out.trackH = std::max(20.0f, out.barH - kCapH * 2.0f);
 
     double maxScroll = std::max(1.0, (double)totalH - (double)viewH);
-    double visFrac = std::clamp((double)viewH / (double)totalH, 0.0, 1.0);
+    double visFrac = std::clamp((double)visH / std::max(1.0, (double)totalH - (double)clampedTop), 0.0, 1.0);
     out.thumbW = 8.0f;
     out.thumbX = out.barX + (out.barW - out.thumbW) * 0.5f;
     out.thumbH = std::clamp((float)((double)out.trackH * visFrac), 36.0f, out.trackH);
@@ -1723,6 +1825,17 @@ bool RendererD3D11::RenderThumbnailGrid(
                                        impl_->d2dFgBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
 
+            // Relative subfolder pill on recursive Ctrl+F search matches
+            if (!it.subLabel.empty() && impl_->badgeFormat && impl_->d2dBgBrush && impl_->d2dMutedBrush) {
+                float tagH = 18.0f;
+                D2D1_RECT_F tagRc = D2D1::RectF(imgRect.left + 4.0f, imgRect.top + 4.0f,
+                                                imgRect.right - 4.0f, std::min(imgRect.bottom, imgRect.top + 4.0f + tagH));
+                impl_->d2dRt->FillRoundedRectangle(D2D1::RoundedRect(tagRc, 3.0f, 3.0f), impl_->d2dBgBrush.Get());
+                D2D1_RECT_F txtRc = D2D1::RectF(tagRc.left + 4.0f, tagRc.top, tagRc.right - 4.0f, tagRc.bottom);
+                impl_->d2dRt->DrawText(it.subLabel.c_str(), (UINT32)it.subLabel.size(), impl_->badgeFormat.Get(),
+                                       txtRc, impl_->d2dMutedBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
             // Outline ONLY on hovered/selected (blue) or backed-out lastVisited (white) item!
             if (it.selected && impl_->d2dSelBrush) {
                 impl_->d2dRt->DrawRectangle(cardRect, impl_->d2dSelBrush.Get(), 3.0f);
@@ -1731,7 +1844,19 @@ bool RendererD3D11::RenderThumbnailGrid(
             }
         }
 
-        impl_->DrawThumbScrollbarInline(layout.totalH, scrollY, impl_->thumbSbHover, impl_->thumbSbDrag);
+        if (impl_->thumbSearchState.visible && items.empty() && !impl_->thumbSearchState.emptyMessage.empty() &&
+            impl_->thumbFormat && impl_->d2dMutedBrush) {
+            D2D1_RECT_F empRc = D2D1::RectF(24.0f, kThumbSearchBarHeightPx + 40.0f,
+                                            (float)impl_->vpW - 24.0f, (float)impl_->vpH - 24.0f);
+            impl_->d2dRt->DrawText(impl_->thumbSearchState.emptyMessage.c_str(),
+                                   (UINT32)impl_->thumbSearchState.emptyMessage.size(),
+                                   impl_->thumbFormat.Get(), empRc,
+                                   impl_->d2dMutedBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        float sbTop = impl_->thumbSearchState.visible ? kThumbSearchBarHeightPx : 0.0f;
+        impl_->DrawThumbScrollbarInline(layout.totalH, scrollY, impl_->thumbSbHover, impl_->thumbSbDrag, sbTop);
+        impl_->DrawThumbSearchBarInline();
         if (!osdText.empty()) {
             impl_->DrawOsdInline(osdText, settings.osdFontSize);
         }

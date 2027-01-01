@@ -108,6 +108,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES:        return mm::app::HandleDropFiles(*app, wp);
         case WM_APP_PAGE_DECODED: app->DrainCompletedDecodes(); return 0;
         case WM_APP_THUMB_DECODED:app->DrainCompletedThumbs(); return 0;
+        case WM_APP_SEARCH_BATCH:
+            if ((uint64_t)wp == app->crawlGen.load(std::memory_order_acquire)) {
+                if (lp == 2) {
+                    app->DrainFavoritesIndexSnapshot();
+                } else {
+                    app->DrainSearchCrawlBatch();
+                    if (lp == 1) {
+                        app->crawlComplete = true;
+                        app->dirty = true;
+                    }
+                }
+            }
+            return 0;
+        case WM_APP_SEARCH_READINGS:
+            app->DrainImeReadings();
+            return 0;
+        case WM_CTLCOLOREDIT:
+            if (app->searchEditHwnd && (HWND)lp == app->searchEditHwnd && app->searchEditBrush) {
+                HDC hdc = (HDC)wp;
+                SetTextColor(hdc, RGB(242, 245, 250));
+                SetBkColor(hdc, RGB(36, 41, 51));
+                return (LRESULT)app->searchEditBrush;
+            }
+            break;
         case WM_KILLFOCUS:        return mm::app::HandleKillFocus(*app);
         case WM_CAPTURECHANGED:
             app->scrubDragging = false;
@@ -133,7 +157,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_ACTIVATE:         return mm::app::HandleWindowActivate(*app, wp);
         case WM_SETCURSOR:        return mm::app::HandleSetCursor(*app, hwnd, wp, lp);
-        case WM_COMMAND:          app->HandleCommand(LOWORD(wp)); return 0;
+        case WM_COMMAND:
+            if (LOWORD(wp) == IDC_THUMB_SEARCH_EDIT && HIWORD(wp) == EN_CHANGE) {
+                app->OnSearchEditTextChanged();
+                return 0;
+            }
+            app->HandleCommand(LOWORD(wp));
+            return 0;
         case WM_COPYDATA:         return mm::app::HandleCopyData(*app, hwnd, lp);
         case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN:      return mm::app::HandleLButtonDown(*app, hwnd, lp);
@@ -158,6 +188,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            app->CancelRecursiveSearchCrawl();
+            if (app->searchEditHwnd) {
+                DestroyWindow(app->searchEditHwnd);
+                app->searchEditHwnd = nullptr;
+            }
+            if (app->searchEditFont) {
+                DeleteObject(app->searchEditFont);
+                app->searchEditFont = nullptr;
+            }
+            if (app->searchEditBrush) {
+                DeleteObject(app->searchEditBrush);
+                app->searchEditBrush = nullptr;
+            }
             PostQuitMessage(0);
             return 0;
     }
@@ -282,6 +325,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         return ok ? 0 : 1;
     }
 
+    // Right-clicking/opening/passing a folder always opens Thumbnail View (also sent as 'T|' over WM_COPYDATA).
+    if (shellAction == 0 && !openTarget.empty() && mm::app::IsDirectoryW(openTarget)) {
+        openInThumbs = true;
+    }
+
     // Single-instance check (disabled only when allowMultiInstance=1 or during automated smoke tests)
     HANDLE singleInstMutex = nullptr;
     if (!app.smokeTest && app.cfg.allowMultiInstance == 0) {
@@ -370,7 +418,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     app.SyncMenuChecks();
     HWND hwnd = CreateWindowExW(
         0, wc.lpszClassName, L"MangaMeeyaX64",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         winX, winY, winW, winH,
         nullptr, app.mainMenu, hInst, nullptr);
     if (!hwnd) {
@@ -420,6 +468,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
             app.thumbCompleted.push_back({ gen, index, std::move(frame), hit });
         }
         if (app.hwnd) PostMessageW(app.hwnd, WM_APP_THUMB_DECODED, 0, 0);
+    });
+    // Automatically detect Windows Japanese IME (IFELanguage) in background on launch (0 ms startup impact).
+    app.imeWorker.Start([&app](uint64_t gen, std::vector<mm::ImeReadingResult>&& results) {
+        {
+            std::lock_guard<std::mutex> lock(app.imeResMtx);
+            app.imeCompletedBatches.emplace_back(gen, std::move(results));
+        }
+        if (app.hwnd) PostMessageW(app.hwnd, WM_APP_SEARCH_READINGS, 0, 0);
     });
     if (app.profileStartup) profMark("workers_start");
 
@@ -481,6 +537,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     UpdateWindow(hwnd);
     if (app.profileStartup) profMark("show_and_update_window");
 
+    bool openedFavoritesOnStart = false;
     if (!openTarget.empty() && !handledPreload) {
         if (openInThumbs) {
             app.EnterFolderThumbs(openTarget, L"");
@@ -488,10 +545,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
             app.SchedulePrefetch();
         }
         if (app.profileStartup) profMark("open_path_and_prefetch");
+    } else if (openTarget.empty() && !app.smokeTest && app.cfg.startInFavorites != 0) {
+        app.EnterFavoritesThumbs();
+        openedFavoritesOnStart = true;
     }
 
     // Lazily open SQLite thumbs.db on a background thread now that Frame 1 is up
-    if (!openInThumbs) {
+    if (!openInThumbs && !openedFavoritesOnStart) {
         app.ScheduleLazyThumbStoreOpen();
     }
 
@@ -523,6 +583,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     if (preloadThread.joinable()) preloadThread.join();
     app.JoinLazyThumbStoreOpen();
+    app.imeWorker.Stop();
     app.thumbPool.Stop();
     app.StopWorkers();
     app.thumbStore.Close();

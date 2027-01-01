@@ -9,6 +9,7 @@
 #include "rotation_store.h"
 #include "scroll_physics.h"
 #include "thumb_browser.h"
+#include "thumb_search.h"
 #include "thumb_store.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -68,10 +69,15 @@ enum MenuCmd : UINT {
     IDM_SIDEBAR_NONE = 1037,
     IDM_SIDEBAR_AUTOHIDE = 1038,
     IDM_SIDEBAR_SHOW = 1039,
+    IDM_FAVORITES_VIEW = 1040,
+    IDM_TOGGLE_FAVORITE = 1041,
 };
 
 constexpr UINT WM_APP_PAGE_DECODED = WM_APP + 10;
 constexpr UINT WM_APP_THUMB_DECODED = WM_APP + 11;
+constexpr UINT WM_APP_SEARCH_BATCH = WM_APP + 12;
+constexpr UINT WM_APP_SEARCH_READINGS = WM_APP + 13;
+constexpr UINT IDC_THUMB_SEARCH_EDIT = 4001;
 constexpr ULONG_PTR kCopyDataOpenTag = 0x4D4D5836UL; // "MMX6"
 constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\MangaMeeyaX64_SingleInstance";
 constexpr double kFullscreenCursorHideSec = 5.0;
@@ -92,6 +98,8 @@ struct ViewerDoc {
     std::wstring sourcePath;
     std::wstring parentDir;
     std::wstring displayTitle;
+    bool hasNestedArchives = false;
+    std::wstring outerContainerPath; // Non-empty when viewing outer.zip|inner.zip
     uint64_t arcFileSize = 0;
     uint64_t arcMtimeUtc = 0;
     std::wstring prevSiblingPath;
@@ -128,6 +136,8 @@ struct EarlyPreloadState {
     bool ok = false;
     bool isDirFallbackToThumbs = false;
     bool isArchive = false;
+    bool hasNestedArchives = false;
+    std::wstring outerContainerPath;
     std::wstring containerPath;
     std::wstring parentDir;
     std::vector<std::wstring> filePaths;
@@ -178,8 +188,60 @@ public:
     AppViewMode viewMode = AppViewMode::ImageView;
     std::wstring activeCacheFolder;
     std::wstring thumbFolderPath;
+    bool thumbContainerView = false; // True when FolderThumbs displays contents of an outer archive (e.g. test.zip)
+    bool thumbFavoritesView = false; // True when FolderThumbs displays the cross-drive Favorites collection
+    bool enteredFromFavorites = false;
+    std::wstring favoriteReturnRootNorm;
     std::vector<mm::ThumbItem> thumbItems;
     std::vector<mm::ThumbCellInput> thumbCells;
+    // Ctrl+F thumbnail search snapshot & recursive background crawl cache (freezes preload trims while active!)
+    bool searchBarOpen = false;
+    bool searchSubfolders = true;
+    bool searchClearHover = false;
+    bool searchSubHover = false;
+    HWND searchEditHwnd = nullptr;
+    HFONT searchEditFont = nullptr;
+    HBRUSH searchEditBrush = nullptr;
+    WNDPROC origSearchEditProc = nullptr;
+    std::wstring searchQuery;
+    std::vector<mm::ThumbItem> allThumbItems;
+    std::vector<mm::ThumbCellInput> allThumbCells;
+    mm::DirSearchTable allDirTable;
+    std::vector<mm::CompactSearchEntry> allSearchEntries;
+    std::vector<int> filteredMapToAll;   // For displayed index i -> index in allThumbItems (or <= -2 if from crawl)
+    std::wstring crawlRootFolder;
+    std::atomic<uint64_t> crawlGen{0};
+    bool crawlStarted = false;
+    bool crawlComplete = false;
+    std::thread crawlThread;
+    std::mutex crawlMtx;
+    std::vector<mm::ThumbItem> crawlPendingBatch;
+    std::vector<std::wstring> crawlPendingDeletePaths;
+    std::vector<mm::ThumbItem> crawledSubItems;
+    mm::DirSearchTable crawledDirTable;
+    std::vector<mm::CompactSearchEntry> crawledSubEntries;
+    std::unordered_map<int, std::shared_ptr<mm::DecodedFrame>> crawledSubFrameCache;
+    struct FavIndexSnapshot {
+        uint64_t gen = 0;
+        std::vector<mm::ThumbItem> items;
+        mm::DirSearchTable dirTable;
+        std::vector<mm::CompactSearchEntry> entries;
+        std::vector<mm::ImeReadingReq> imeReqs;
+    };
+    std::mutex favSnapMtx;
+    std::condition_variable favSnapCv;
+    std::unique_ptr<FavIndexSnapshot> pendingFavSnapshot;
+    std::atomic<bool> favIndexReady{false};
+    std::atomic<bool> imeCacheSeeded{false};
+    uint64_t searchThumbKeyBase = 0;
+    bool searchRefilterPending = false;
+    double searchNextRefilterSec = 0.0;
+    int lastSearchThumbVisStart = -1;
+    int lastSearchThumbVisEnd = -1;
+    mm::JpImeReadingWorker imeWorker;
+    std::atomic<uint64_t> imeGen{0};
+    std::mutex imeResMtx;
+    std::vector<std::pair<uint64_t, std::vector<mm::ImeReadingResult>>> imeCompletedBatches;
     mm::ThumbGridLayout thumbLayout;
     uint64_t thumbViewGen = 0;
     int thumbSelected = -1;
@@ -306,9 +368,9 @@ public:
     void StopWorkers();
 
     // 3b. Navigation, Archives, Rotation & Thumbnail Browser (src/app_navigation.cpp)
-    bool OpenPath(const std::wstring& rawPath, bool startAtLastPage = false, bool allowNestedFallback = true);
+    bool OpenPath(const std::wstring& rawPath, bool startAtLastPage = false, bool allowNestedFallback = true, bool enterNestedOnReverse = true);
     bool OpenFromPreload(const EarlyPreloadState& pre);
-    bool OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs = false);
+    bool OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs = false, bool enterNestedFromOuter = false);
     void RotateCurrentPageCW();
     void StepPage(int delta, bool allowContinuous = true);
     void ScheduleThumbArchivePreloads();
@@ -321,7 +383,13 @@ public:
     void SaveCurrentThumbScroll();
     void SwitchActiveCacheFolder(const std::wstring& folderPath);
     void EnterFolderThumbs(const std::wstring& folderPath, const std::wstring& selectChildPath);
+    void EnterContainerThumbs(const std::wstring& outerArchivePath, const std::wstring& selectChildPath);
+    void EnterFavoritesThumbs(const std::wstring& selectPath = L"");
     void EnterArchiveThumbs();
+    bool IsFavoritePath(const std::wstring& path) const;
+    bool IsPathInsideFavorites(const std::wstring& path) const;
+    void ToggleFavoritePath(const std::wstring& path);
+    void ToggleFavoriteCurrent();
     void ReturnToImageView(int pageIdx);
     void OpenSelectedThumbItem();
     void HandleBackspace();
@@ -329,6 +397,23 @@ public:
     bool HopParentLevelFolderInThumbs(int delta);
     void HandleF5();
     void DrainCompletedThumbs();
+    bool IsSearchActive() const;
+    void OpenSearchBar();
+    void CloseSearchBar(bool restoreFocus = true);
+    void ClearSearchQuery();
+    void ToggleSearchSubfolders();
+    void ApplySearchFilter(bool resetScroll = true);
+    void EnsureVisibleSearchThumbsLoaded();
+    void LayoutSearchEditControl();
+    void SeedImeCacheFromStore();
+    void StartRecursiveSearchCrawl();
+    void StartFavoritesIndexLoadAndReconcile();
+    void CancelRecursiveSearchCrawl();
+    void DrainFavoritesIndexSnapshot();
+    void DrainSearchCrawlBatch();
+    void DrainImeReadings();
+    void QueueImeReadingsForBaseItems(uint64_t gen);
+    void OnSearchEditTextChanged();
     void CopyCurrentName(bool fullPath = false);
     void DeleteCurrentTarget();
 
@@ -371,6 +456,7 @@ public:
     void SyncMenuChecks();
     void ShowCurrentImageProperties();
     void ShowContextMenu(POINT screenPt);
+    void ShowThumbContextMenu(POINT screenPt);
     void HandleCommand(UINT id);
     void ExecutePadAction(int action, bool isRepeat = false);
     void UpdateGamepad(double now, double frameDt);

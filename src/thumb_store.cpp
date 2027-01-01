@@ -47,12 +47,31 @@ std::wstring GetParentDir(const std::wstring& p) {
 }
 
 std::string LowerUtf8ForKey(std::wstring_view w) {
+    while (w.size() > 3 && (w.back() == L'\\' || w.back() == L'/')) w.remove_suffix(1);
     std::wstring lower(w);
     for (wchar_t& c : lower) {
         if (c == L'/') c = L'\\';
         else if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
     }
     return WideToUtf8(lower);
+}
+
+struct Sha256ProviderHolder {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    Sha256ProviderHolder() {
+        BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    }
+    ~Sha256ProviderHolder() {
+        if (hAlg) {
+            BCryptCloseAlgorithmProvider(hAlg, 0);
+            hAlg = nullptr;
+        }
+    }
+};
+
+BCRYPT_ALG_HANDLE GetSharedSha256Alg() {
+    static Sha256ProviderHolder s_holder;
+    return s_holder.hAlg;
 }
 
 std::string BytesToHex(const uint8_t* data, size_t len) {
@@ -146,19 +165,17 @@ std::wstring GetDefaultThumbDbPath(const std::wstring& exeDir, bool portable) {
 
 std::string ComputeSha256Hex(const uint8_t* data, size_t len) {
     if (!data || len == 0) return {};
+    BCRYPT_ALG_HANDLE hAlg = GetSharedSha256Alg();
+    if (!hAlg) return {};
     uint8_t digest[32]{};
-    BCRYPT_ALG_HANDLE hAlg = nullptr;
     BCRYPT_HASH_HANDLE hHash = nullptr;
     bool ok = false;
-    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0) {
-        if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) >= 0) {
-            if (BCryptHashData(hHash, (PUCHAR)data, (ULONG)std::min<size_t>(len, (size_t)ULONG_MAX), 0) >= 0 &&
-                BCryptFinishHash(hHash, digest, sizeof(digest), 0) >= 0) {
-                ok = true;
-            }
-            BCryptDestroyHash(hHash);
+    if (BCryptCreateHash(hAlg, &hHash, nullptr, 0, nullptr, 0, 0) >= 0) {
+        if (BCryptHashData(hHash, (PUCHAR)data, (ULONG)std::min<size_t>(len, (size_t)ULONG_MAX), 0) >= 0 &&
+            BCryptFinishHash(hHash, digest, sizeof(digest), 0) >= 0) {
+            ok = true;
         }
-        BCryptCloseAlgorithmProvider(hAlg, 0);
+        BCryptDestroyHash(hHash);
     }
     return ok ? BytesToHex(digest, sizeof(digest)) : std::string{};
 }
@@ -270,12 +287,14 @@ struct ThumbStore::Impl {
     sqlite3* readDb = nullptr;
     sqlite3_stmt* readStmt = nullptr;
     std::mutex readMtx;
+    std::mutex writeDbMtx;
 
     // Async writer thread state
     std::mutex wMtx;
     std::condition_variable wCv;
     std::condition_variable flushDoneCv;
     std::deque<PendingPut> putQueue;
+    std::deque<std::pair<std::string, std::string>> imePutQueue;
     std::unordered_set<std::string> pendingTouches;
     uint64_t flushSeqRequested = 0;
     uint64_t flushSeqCompleted = 0;
@@ -336,46 +355,59 @@ struct ThumbStore::Impl {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         sqlite3_stmt* upsertStmt = nullptr;
         sqlite3_stmt* touchStmt = nullptr;
-        sqlite3_prepare_v2(
-            writeDb,
-            "INSERT OR REPLACE INTO thumbs(cache_key, width, height, format, blob, byte_size, last_accessed) "
-            "VALUES(?1, ?2, ?3, 'webp', ?4, ?5, ?6);",
-            -1, &upsertStmt, nullptr);
-        sqlite3_prepare_v2(
-            writeDb,
-            "UPDATE thumbs SET last_accessed = ?2 WHERE cache_key = ?1;",
-            -1, &touchStmt, nullptr);
+        sqlite3_stmt* imeUpsertStmt = nullptr;
+        {
+            std::lock_guard<std::mutex> dbLock(writeDbMtx);
+            sqlite3_prepare_v2(
+                writeDb,
+                "INSERT OR REPLACE INTO thumbs(cache_key, width, height, format, blob, byte_size, last_accessed) "
+                "VALUES(?1, ?2, ?3, 'webp', ?4, ?5, ?6);",
+                -1, &upsertStmt, nullptr);
+            sqlite3_prepare_v2(
+                writeDb,
+                "UPDATE thumbs SET last_accessed = ?2 WHERE cache_key = ?1;",
+                -1, &touchStmt, nullptr);
+            sqlite3_prepare_v2(
+                writeDb,
+                "INSERT OR REPLACE INTO ime_readings(text, reading) VALUES(?1, ?2);",
+                -1, &imeUpsertStmt, nullptr);
+        }
 
         uint64_t writesSinceEvict = 0;
         while (true) {
             std::deque<PendingPut> batchPuts;
+            std::deque<std::pair<std::string, std::string>> batchIme;
             std::unordered_set<std::string> batchTouches;
             uint64_t targetFlushSeq = 0;
             bool shouldStop = false;
 
             {
                 std::unique_lock<std::mutex> lock(wMtx);
-                if (putQueue.empty() && pendingTouches.empty() && !stopWriter.load() &&
+                if (putQueue.empty() && imePutQueue.empty() && pendingTouches.empty() && !stopWriter.load() &&
                     flushSeqRequested == flushSeqCompleted) {
                     wCv.wait(lock, [&]() {
-                        return stopWriter.load() || !putQueue.empty() || !pendingTouches.empty() ||
+                        return stopWriter.load() || !putQueue.empty() || !imePutQueue.empty() ||
+                               !pendingTouches.empty() || flushSeqRequested > flushSeqCompleted;
+                    });
+                }
+                if (!stopWriter.load() && putQueue.size() < 32 && imePutQueue.size() < 64 &&
+                    flushSeqRequested == flushSeqCompleted) {
+                    // Brief coalesce window (~80ms) so bursts commit in one WAL transaction!
+                    wCv.wait_for(lock, std::chrono::milliseconds(80), [&]() {
+                        return stopWriter.load() || putQueue.size() >= 32 || imePutQueue.size() >= 64 ||
                                flushSeqRequested > flushSeqCompleted;
                     });
                 }
-                if (!stopWriter.load() && putQueue.size() < 32 && flushSeqRequested == flushSeqCompleted) {
-                    // Brief coalesce window (~80ms) so bursts commit in one WAL transaction!
-                    wCv.wait_for(lock, std::chrono::milliseconds(80), [&]() {
-                        return stopWriter.load() || putQueue.size() >= 32 || flushSeqRequested > flushSeqCompleted;
-                    });
-                }
                 batchPuts.swap(putQueue);
+                batchIme.swap(imePutQueue);
                 batchTouches.swap(pendingTouches);
                 targetFlushSeq = flushSeqRequested;
                 shouldStop = stopWriter.load();
             }
 
-            if (!batchPuts.empty() || !batchTouches.empty()) {
+            if (!batchPuts.empty() || !batchIme.empty() || !batchTouches.empty()) {
                 int64_t nowTs = NowUnixSec();
+                std::lock_guard<std::mutex> dbLock(writeDbMtx);
                 if (ExecSql(writeDb, "BEGIN IMMEDIATE;")) {
                     if (upsertStmt) {
                         for (const auto& p : batchPuts) {
@@ -387,6 +419,14 @@ struct ThumbStore::Impl {
                             sqlite3_bind_int64(upsertStmt, 5, (sqlite3_int64)p.webpBlob.size());
                             sqlite3_bind_int64(upsertStmt, 6, (sqlite3_int64)(p.ts > 0 ? p.ts : nowTs));
                             sqlite3_step(upsertStmt);
+                        }
+                    }
+                    if (imeUpsertStmt) {
+                        for (const auto& kv : batchIme) {
+                            sqlite3_reset(imeUpsertStmt);
+                            sqlite3_bind_text(imeUpsertStmt, 1, kv.first.c_str(), (int)kv.first.size(), SQLITE_TRANSIENT);
+                            sqlite3_bind_text(imeUpsertStmt, 2, kv.second.c_str(), (int)kv.second.size(), SQLITE_TRANSIENT);
+                            sqlite3_step(imeUpsertStmt);
                         }
                     }
                     if (touchStmt) {
@@ -419,12 +459,14 @@ struct ThumbStore::Impl {
             if (shouldStop) {
                 // Drain check
                 std::lock_guard<std::mutex> lock(wMtx);
-                if (putQueue.empty() && pendingTouches.empty()) break;
+                if (putQueue.empty() && imePutQueue.empty() && pendingTouches.empty()) break;
             }
         }
 
+        std::lock_guard<std::mutex> dbLock(writeDbMtx);
         if (upsertStmt) sqlite3_finalize(upsertStmt);
         if (touchStmt) sqlite3_finalize(touchStmt);
+        if (imeUpsertStmt) sqlite3_finalize(imeUpsertStmt);
     }
 };
 
@@ -463,7 +505,21 @@ bool ThumbStore::Open(const std::wstring& dbPath, uint64_t maxStoreBytes) {
         "  byte_size     INTEGER NOT NULL,"
         "  last_accessed INTEGER NOT NULL"
         ");"
-        "CREATE INDEX IF NOT EXISTS idx_thumbs_lru ON thumbs(last_accessed);";
+        "CREATE INDEX IF NOT EXISTS idx_thumbs_lru ON thumbs(last_accessed);"
+        "CREATE TABLE IF NOT EXISTS favorites_index ("
+        "  root_key  TEXT NOT NULL,"
+        "  path      TEXT PRIMARY KEY,"
+        "  name      TEXT NOT NULL,"
+        "  rel_dir   TEXT NOT NULL,"
+        "  kind      INTEGER NOT NULL,"
+        "  file_size INTEGER NOT NULL,"
+        "  mtime_utc INTEGER NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_fav_root ON favorites_index(root_key);"
+        "CREATE TABLE IF NOT EXISTS ime_readings ("
+        "  text    TEXT PRIMARY KEY,"
+        "  reading TEXT NOT NULL"
+        ");";
     if (!ExecSql(impl_->writeDb, kSchema)) {
         sqlite3_close(impl_->writeDb);
         impl_->writeDb = nullptr;
@@ -586,6 +642,196 @@ void ThumbStore::PutAsync(const std::string& cacheKey, const DecodedFrame& thumb
         std::lock_guard<std::mutex> lock(impl_->wMtx);
         impl_->putQueue.push_back(std::move(put));
         impl_->putsQueued.fetch_add(1);
+    }
+    impl_->wCv.notify_one();
+}
+
+std::vector<FavIndexRow> ThumbStore::LoadFavoritesIndex(const std::vector<std::wstring>& rootPaths) {
+    std::vector<FavIndexRow> out;
+    if (!impl_->readDb || rootPaths.empty()) return out;
+
+    std::lock_guard<std::mutex> lock(impl_->readMtx);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(
+            impl_->readDb,
+            "SELECT root_key, path, name, rel_dir, kind, file_size, mtime_utc "
+            "FROM favorites_index WHERE root_key = ?1;",
+            -1, &st, nullptr) != SQLITE_OK) {
+        return out;
+    }
+
+    std::unordered_set<std::string> seenRoots;
+    std::unordered_set<std::string> seenPaths;
+    out.reserve(4096);
+    for (const auto& rp : rootPaths) {
+        std::string rk = LowerUtf8ForKey(rp);
+        if (rk.empty() || !seenRoots.insert(rk).second) continue;
+        sqlite3_reset(st);
+        sqlite3_bind_text(st, 1, rk.c_str(), (int)rk.size(), SQLITE_TRANSIENT);
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char* rkt = (const char*)sqlite3_column_text(st, 0);
+            int rkl = sqlite3_column_bytes(st, 0);
+            const char* pt = (const char*)sqlite3_column_text(st, 1);
+            int pl = sqlite3_column_bytes(st, 1);
+            const char* nt = (const char*)sqlite3_column_text(st, 2);
+            int nl = sqlite3_column_bytes(st, 2);
+            const char* dt = (const char*)sqlite3_column_text(st, 3);
+            int dl = sqlite3_column_bytes(st, 3);
+            if (!pt || pl <= 0 || !nt || nl <= 0) continue;
+
+            std::wstring wp = Utf8ToWide(std::string_view(pt, (size_t)pl));
+            std::string pathKey = LowerUtf8ForKey(wp);
+            if (!seenPaths.insert(std::move(pathKey)).second) continue;
+
+            FavIndexRow row;
+            row.rootKey = rkt ? Utf8ToWide(std::string_view(rkt, (size_t)rkl)) : std::wstring{};
+            row.path = std::move(wp);
+            row.name = Utf8ToWide(std::string_view(nt, (size_t)nl));
+            row.relDir = (dt && dl > 0) ? Utf8ToWide(std::string_view(dt, (size_t)dl)) : std::wstring{};
+            row.kind = sqlite3_column_int(st, 4);
+            row.fileSize = (uint64_t)std::max<int64_t>(0, sqlite3_column_int64(st, 5));
+            row.lastWriteUtc = (uint64_t)std::max<int64_t>(0, sqlite3_column_int64(st, 6));
+            out.push_back(std::move(row));
+        }
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+bool ThumbStore::ApplyFavoritesIndexDelta(
+    const std::vector<FavIndexRow>& upserts,
+    const std::vector<std::wstring>& deletePaths,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen)
+{
+    if (!impl_->writeDb) return false;
+    if (upserts.empty() && deletePaths.empty()) return true;
+
+    constexpr size_t kChunk = 4096;
+    sqlite3_stmt* upStmt = nullptr;
+    sqlite3_stmt* delStmt = nullptr;
+
+    auto cancelled = [&]() {
+        return cancelGen && cancelGen->load(std::memory_order_acquire) != expectedGen;
+    };
+
+    bool ok = true;
+    for (size_t i = 0; i < deletePaths.size() && ok; i += kChunk) {
+        if (cancelled()) { ok = false; break; }
+        size_t end = std::min(deletePaths.size(), i + kChunk);
+        std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+        if (!delStmt) {
+            if (sqlite3_prepare_v2(impl_->writeDb, "DELETE FROM favorites_index WHERE path = ?1;",
+                                   -1, &delStmt, nullptr) != SQLITE_OK) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ExecSql(impl_->writeDb, "BEGIN IMMEDIATE;")) { ok = false; break; }
+        for (size_t j = i; j < end; j++) {
+            std::string u = WideToUtf8(deletePaths[j]);
+            sqlite3_reset(delStmt);
+            sqlite3_bind_text(delStmt, 1, u.c_str(), (int)u.size(), SQLITE_TRANSIENT);
+            sqlite3_step(delStmt);
+        }
+        if (!ExecSql(impl_->writeDb, "COMMIT;")) {
+            ExecSql(impl_->writeDb, "ROLLBACK;");
+            ok = false;
+        }
+    }
+
+    for (size_t i = 0; i < upserts.size() && ok; i += kChunk) {
+        if (cancelled()) { ok = false; break; }
+        size_t end = std::min(upserts.size(), i + kChunk);
+        std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+        if (!upStmt) {
+            if (sqlite3_prepare_v2(
+                    impl_->writeDb,
+                    "INSERT OR REPLACE INTO favorites_index(root_key, path, name, rel_dir, kind, file_size, mtime_utc) "
+                    "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                    -1, &upStmt, nullptr) != SQLITE_OK) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ExecSql(impl_->writeDb, "BEGIN IMMEDIATE;")) { ok = false; break; }
+        for (size_t j = i; j < end; j++) {
+            const auto& r = upserts[j];
+            std::string rk = LowerUtf8ForKey(r.rootKey);
+            std::string p = WideToUtf8(r.path);
+            std::string nm = WideToUtf8(r.name);
+            std::string rd = WideToUtf8(r.relDir);
+            sqlite3_reset(upStmt);
+            sqlite3_bind_text(upStmt, 1, rk.c_str(), (int)rk.size(), SQLITE_TRANSIENT);
+            sqlite3_bind_text(upStmt, 2, p.c_str(), (int)p.size(), SQLITE_TRANSIENT);
+            sqlite3_bind_text(upStmt, 3, nm.c_str(), (int)nm.size(), SQLITE_TRANSIENT);
+            sqlite3_bind_text(upStmt, 4, rd.c_str(), (int)rd.size(), SQLITE_TRANSIENT);
+            sqlite3_bind_int(upStmt, 5, r.kind);
+            sqlite3_bind_int64(upStmt, 6, (sqlite3_int64)r.fileSize);
+            sqlite3_bind_int64(upStmt, 7, (sqlite3_int64)r.lastWriteUtc);
+            sqlite3_step(upStmt);
+        }
+        if (!ExecSql(impl_->writeDb, "COMMIT;")) {
+            ExecSql(impl_->writeDb, "ROLLBACK;");
+            ok = false;
+        }
+    }
+
+    if (upStmt || delStmt) {
+        std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+        if (upStmt) sqlite3_finalize(upStmt);
+        if (delStmt) sqlite3_finalize(delStmt);
+    }
+    return ok;
+}
+
+bool ThumbStore::DeleteFavoritesRoot(const std::wstring& rootPath) {
+    if (!impl_->writeDb || rootPath.empty()) return false;
+    std::string rk = LowerUtf8ForKey(rootPath);
+    std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(impl_->writeDb, "DELETE FROM favorites_index WHERE root_key = ?1;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(st, 1, rk.c_str(), (int)rk.size(), SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE;
+}
+
+std::vector<std::pair<std::wstring, std::wstring>> ThumbStore::LoadAllImeReadings() {
+    std::vector<std::pair<std::wstring, std::wstring>> out;
+    if (!impl_->readDb) return out;
+    std::lock_guard<std::mutex> lock(impl_->readMtx);
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(impl_->readDb, "SELECT text, reading FROM ime_readings;",
+                           -1, &st, nullptr) != SQLITE_OK) {
+        return out;
+    }
+    out.reserve(1024);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char* kt = (const char*)sqlite3_column_text(st, 0);
+        int kl = sqlite3_column_bytes(st, 0);
+        const char* vt = (const char*)sqlite3_column_text(st, 1);
+        int vl = sqlite3_column_bytes(st, 1);
+        if (!kt || kl <= 0 || !vt || vl <= 0) continue;
+        out.emplace_back(
+            Utf8ToWide(std::string_view(kt, (size_t)kl)),
+            Utf8ToWide(std::string_view(vt, (size_t)vl)));
+    }
+    sqlite3_finalize(st);
+    return out;
+}
+
+void ThumbStore::PutImeReadingsAsync(std::vector<std::pair<std::wstring, std::wstring>>&& pairs) {
+    if (!impl_->writeDb || pairs.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(impl_->wMtx);
+        for (auto& kv : pairs) {
+            if (kv.first.empty() || kv.second.empty()) continue;
+            impl_->imePutQueue.emplace_back(WideToUtf8(kv.first), WideToUtf8(kv.second));
+        }
     }
     impl_->wCv.notify_one();
 }

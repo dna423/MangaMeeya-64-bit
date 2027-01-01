@@ -21,6 +21,7 @@ struct ThumbItem {
     std::wstring path;
     std::wstring name;
     std::wstring badge;
+    std::wstring relDir;           // Relative subfolder path during recursive Ctrl+F search
     uint32_t rawIndex = 0;
     int pageIndex = -1;
     uint64_t fileSize = 0;
@@ -37,6 +38,55 @@ std::vector<ThumbItem> ListArchivePageThumbItems(
     const std::vector<ArchiveEntry>& arcEntries,
     const std::vector<std::wstring>& looseFiles,
     int thumbMaxDim);
+
+// Lists loose images + nested archives inside an outer archive (for Backspace chapter grid).
+std::vector<ThumbItem> ListNestedArchiveThumbItems(
+    const std::wstring& outerArchivePath,
+    const ArchiveOpenResult& openRes,
+    int thumbMaxDim);
+
+// Builds a single ThumbItem for a favorited folder, archive, or loose image path.
+bool MakeThumbItemForPath(const std::wstring& path, int thumbMaxDim, ThumbItem& outItem);
+
+// Non-blocking recursive metadata crawler (skips junk dirs & reparse points; zero archive opens).
+// Returns true if rootFolder was accessible and fully crawled without cancellation.
+bool CrawlSingleRootThumbItemsRecursive(
+    const std::wstring& rootFolder,
+    const std::wstring& relPrefix,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t maxEntries,
+    bool includeLooseImages,
+    bool computeCacheKeys,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch);
+
+void CrawlFolderThumbItemsRecursive(
+    const std::wstring& rootFolder,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t maxEntries,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch,
+    bool includeLooseImages = true,
+    bool computeCacheKeys = false);
+
+// Multi-root recursive crawler for cross-drive Favorites Ctrl+F search (includes depth-0 contents inside each root).
+void CrawlMultiRootThumbItemsRecursive(
+    const std::vector<std::wstring>& rootFolders,
+    int thumbMaxDim,
+    std::atomic<uint64_t>* cancelGen,
+    uint64_t expectedGen,
+    int maxDepth,
+    size_t maxEntries,
+    const std::function<void(std::vector<ThumbItem>&&)>& onBatch,
+    bool includeLooseImages = true,
+    bool computeCacheKeys = false);
+
+// Computes disambiguated display prefixes for a list of favorite root folders.
+std::vector<std::wstring> MakeFavoriteRootPrefixes(const std::vector<std::wstring>& rootFolders);
 
 // Helper: checks if a directory contains at least one direct loose image file.
 bool FolderHasDirectImages(const std::wstring& folderPath);
