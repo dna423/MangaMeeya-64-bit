@@ -580,6 +580,7 @@ bool ThumbStore::Lookup(const std::string& cacheKey, std::shared_ptr<DecodedFram
     int w = 0, h = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->readMtx);
+        if (!impl_->readStmt) return false;
         sqlite3_reset(impl_->readStmt);
         sqlite3_bind_text(impl_->readStmt, 1, cacheKey.c_str(), (int)cacheKey.size(), SQLITE_TRANSIENT);
         int rc = sqlite3_step(impl_->readStmt);
@@ -654,6 +655,7 @@ std::vector<FavIndexRow> ThumbStore::LoadFavoritesIndex(const std::vector<std::w
     if (!IsOpen() || !impl_->readDb || rootPaths.empty()) return out;
 
     std::lock_guard<std::mutex> lock(impl_->readMtx);
+    if (!impl_->readDb) return out;
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(
             impl_->readDb,
@@ -723,6 +725,7 @@ bool ThumbStore::ApplyFavoritesIndexDelta(
         if (cancelled()) { ok = false; break; }
         size_t end = std::min(deletePaths.size(), i + kChunk);
         std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+        if (!impl_->writeDb) { ok = false; break; }
         if (!delStmt) {
             if (sqlite3_prepare_v2(impl_->writeDb, "DELETE FROM favorites_index WHERE path = ?1;",
                                    -1, &delStmt, nullptr) != SQLITE_OK) {
@@ -747,6 +750,7 @@ bool ThumbStore::ApplyFavoritesIndexDelta(
         if (cancelled()) { ok = false; break; }
         size_t end = std::min(upserts.size(), i + kChunk);
         std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+        if (!impl_->writeDb) { ok = false; break; }
         if (!upStmt) {
             if (sqlite3_prepare_v2(
                     impl_->writeDb,
@@ -792,6 +796,7 @@ bool ThumbStore::DeleteFavoritesRoot(const std::wstring& rootPath) {
     if (!IsOpen() || !impl_->writeDb || rootPath.empty()) return false;
     std::string rk = LowerUtf8ForKey(rootPath);
     std::lock_guard<std::mutex> dbLock(impl_->writeDbMtx);
+    if (!impl_->writeDb) return false;
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(impl_->writeDb, "DELETE FROM favorites_index WHERE root_key = ?1;",
                            -1, &st, nullptr) != SQLITE_OK) {
@@ -807,6 +812,7 @@ std::vector<std::pair<std::wstring, std::wstring>> ThumbStore::LoadAllImeReading
     std::vector<std::pair<std::wstring, std::wstring>> out;
     if (!IsOpen() || !impl_->readDb) return out;
     std::lock_guard<std::mutex> lock(impl_->readMtx);
+    if (!impl_->readDb) return out;
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(impl_->readDb, "SELECT text, reading FROM ime_readings;",
                            -1, &st, nullptr) != SQLITE_OK) {

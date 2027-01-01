@@ -452,7 +452,10 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
             return true;
         }
     } else if (targetIsArc) {
-        EnsureArchiveInitialized();
+        if (!EnsureArchiveInitialized()) {
+            FlashOsd(L"7z.dll not found \u2014 cannot open archives", 2.5);
+            return false;
+        }
         opT1 = mm::GetMonotonicTimeSec();
         auto res = cachePool.GetArchiveIndex(path);
         opT2 = mm::GetMonotonicTimeSec();
@@ -639,7 +642,7 @@ bool ViewerApp::OpenPath(const std::wstring& rawPath, bool startAtLastPage, bool
                              doc.arcEntries[currentPage].encrypted);
 
     if (initialCacheHit && doc.pages[currentPage].frame) {
-        held.valid = false;
+        ClearHeldFrame();
         const auto& p = doc.pages[currentPage];
         if (!webtoonMode && cfg.autoWebtoonRatio > 0.1f && p.srcW > 0 &&
             ((float)p.srcH / (float)p.srcW) >= cfg.autoWebtoonRatio) {
@@ -764,7 +767,7 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
     webtoonMode = webtoonManualMode;
     webtoonAutoTriggered = false;
     webtoonPageLockedToStep = false;
-    held.valid = false;
+    ClearHeldFrame();
     pendingPreloadSiblings.reset();
     pendingPreloadDocGen = 0;
     ResetAllAnimTracks();
@@ -939,7 +942,7 @@ void ViewerApp::RotateCurrentPage(int delta) {
     if (!pg.contentHash.empty()) {
         saved = rotationStore.Set(pg.contentHash, pg.rotation);
     }
-    held.valid = false;
+    ClearHeldFrame();
     CancelAllScrolls();
     AnchorPageScroll();
     ClampScroll();
@@ -997,7 +1000,7 @@ void ViewerApp::StepPage(int delta, bool allowContinuous) {
     if (!webtoonMode) SavePanLockPosition();
     currentPage = target;
     if (doc.pages[currentPage].frame) {
-        held.valid = false;
+        ClearHeldFrame();
     }
     CancelAllScrolls();
     if (webtoonMode && currentPage < (int)doc.webtoonLayout.size()) {
@@ -1072,7 +1075,7 @@ void ViewerApp::DeleteCurrentTarget() {
 
     std::wstring leaf = GetLeafNameW(target);
     cachePool.InvalidateContainer(target);
-    held.valid = false;
+    ClearHeldFrame();
 
     std::string err;
     if (!mm::MovePathsToRecycleBin(hwnd, { target }, err)) {

@@ -70,7 +70,7 @@ void ViewerApp::ToggleFullscreen() {
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
         GetMonitorInfoW(hm, &mi);
-        SetWindowLongW(hwnd, GWL_STYLE, ui.savedStyle & ~WS_OVERLAPPEDWINDOW);
+        SetWindowLongW(hwnd, GWL_STYLE, ui.savedStyle & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE));
         if (ui.mainMenu) SetMenu(hwnd, nullptr);
         ui.fsMenuShown = false;
         SetWindowPos(hwnd, HWND_TOP,
@@ -89,6 +89,8 @@ void ViewerApp::ToggleFullscreen() {
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         ui.fullscreen = false;
+        ui.dpi = mm::GetWindowDpiSafe(hwnd);
+        renderer.SetDpiScale((float)ui.dpi / 96.0f);
         SetCursorHidden(false);
     }
     SyncMenuChecks();
@@ -238,11 +240,13 @@ void ViewerApp::ShowCurrentImageProperties() {
     const auto& pg = doc.pages[currentPage];
     mm::ImagePropsInfo info;
     if (doc.isArchive) {
+        if (currentPage < 0 || currentPage >= (int)doc.arcEntries.size()) return;
         info.fileName = doc.arcEntries[currentPage].foldedFile;
         info.fullPath = doc.sourcePath + L" :: " + doc.arcEntries[currentPage].rawFullPath;
         info.fileSizeBytes = doc.arcEntries[currentPage].uncompressedSize;
         info.lastWriteUtc = doc.arcMtimeUtc;
     } else {
+        if (currentPage < 0 || currentPage >= (int)doc.filePaths.size()) return;
         info.fileName = mm::app::GetLeafNameW(doc.filePaths[currentPage]);
         info.fullPath = doc.filePaths[currentPage];
         if (currentPage < (int)doc.fileMetas.size()) {
@@ -858,8 +862,9 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
         int mx = GET_X_LPARAM(lp);
         int my = GET_Y_LPARAM(lp);
-        if (app.search.barOpen && (float)my < mm::kThumbSearchBarHeightPx) {
-            auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW());
+        float dScale = app.renderer.DpiScale();
+        if (app.search.barOpen && (float)my < mm::kThumbSearchBarHeightPx * dScale) {
+            auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW(), dScale);
             if ((float)mx >= sr.clearX && (float)mx <= sr.clearX + sr.clearW &&
                 (float)my >= sr.clearY && (float)my <= sr.clearY + sr.clearH) {
                 app.ClearSearchQuery();
@@ -871,9 +876,9 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
             }
             return 0;
         }
-        float sbTop = app.search.barOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
+        float sbTop = app.search.barOpen ? (mm::kThumbSearchBarHeightPx * dScale) : 0.0f;
         auto sb = mm::ComputeThumbScrollbarRects(
-            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumb.layout.totalH, app.thumb.scrollY, sbTop);
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumb.layout.totalH, app.thumb.scrollY, sbTop, dScale);
         if (sb.visible && (float)mx >= sb.barX) {
             app.thumb.scroller.Cancel();
             double maxY = std::max(0.0, (double)app.thumb.layout.totalH - (double)app.renderer.ViewportH());
@@ -920,7 +925,7 @@ LRESULT HandleLButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp) {
         double maxX = 0.0, maxY = 0.0;
         app.GetScrollBounds(maxX, maxY);
         float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
-        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
+        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY, 0.0f, app.renderer.DpiScale());
         if (sb.visible && (float)mx >= sb.barX) {
             app.CancelAllScrolls();
             app.webtoonPageLockedToStep = false;
@@ -1036,8 +1041,9 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
     if (app.viewMode != AppViewMode::ImageView) {
         app.overlay.scrubVisible = false;
         app.overlay.scrubHovering = false;
+        float dScale = app.renderer.DpiScale();
         if (app.search.barOpen) {
-            auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW());
+            auto sr = mm::ComputeThumbSearchBarRects(app.renderer.ViewportW(), dScale);
             bool inBar = (float)my < sr.barH;
             bool hc = inBar && (float)mx >= sr.clearX && (float)mx <= sr.clearX + sr.clearW &&
                       (float)my >= sr.clearY && (float)my <= sr.clearY + sr.clearH;
@@ -1053,9 +1059,9 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
                 return 0;
             }
         }
-        float sbTop = app.search.barOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
+        float sbTop = app.search.barOpen ? (mm::kThumbSearchBarHeightPx * dScale) : 0.0f;
         auto sb = mm::ComputeThumbScrollbarRects(
-            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumb.layout.totalH, app.thumb.scrollY, sbTop);
+            app.renderer.ViewportW(), app.renderer.ViewportH(), app.thumb.layout.totalH, app.thumb.scrollY, sbTop, dScale);
         if (app.thumb.scrollBarDrag && sb.visible) {
             app.thumb.scroller.Cancel();
             double maxY = std::max(0.0, (double)app.thumb.layout.totalH - (double)app.renderer.ViewportH());
@@ -1100,7 +1106,7 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         double maxX = 0.0, maxY = 0.0;
         app.GetScrollBounds(maxX, maxY);
         float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
-        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
+        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY, 0.0f, app.renderer.DpiScale());
         if (sb.visible) {
             app.scroller.Cancel();
             app.pad.scroller.Cancel();
@@ -1122,7 +1128,7 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp) {
         double maxX = 0.0, maxY = 0.0;
         app.GetScrollBounds(maxX, maxY);
         float totalH = (float)(maxY + (double)std::max(1, app.renderer.ViewportH()));
-        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY);
+        auto sb = mm::ComputeThumbScrollbarRects(app.renderer.ViewportW(), app.renderer.ViewportH(), totalH, app.scrollY, 0.0f, app.renderer.DpiScale());
         bool wantReveal = sb.visible && !(app.cfg.scrubBarEdge == 3 && app.overlay.scrubVisible) &&
                           ((app.cfg.imageSidebarMode == 2) ||
                            (app.cfg.imageSidebarMode == 1 && mx >= app.renderer.ViewportW() - 48));
@@ -1227,7 +1233,17 @@ LRESULT HandleXButtonUp(ViewerApp& app, HWND hwnd, LPARAM lp) {
     return TRUE;
 }
 
-LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp) {
+LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp, LPARAM lp) {
+    if (app.hwnd) {
+        POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(app.hwnd, &pt);
+        // Ignore wheel events over the non-client title bar or auto-revealed fullscreen menu bar.
+        if (pt.y < 0) return 0;
+        if (app.viewMode != AppViewMode::ImageView && app.search.barOpen &&
+            (float)pt.y < mm::kThumbSearchBarHeightPx * app.renderer.DpiScale()) {
+            return 0;
+        }
+    }
     int wheelDelta = GET_WHEEL_DELTA_WPARAM(wp);
     double notches = (double)wheelDelta / 120.0;
     if (app.viewMode != AppViewMode::ImageView) {

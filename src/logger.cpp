@@ -44,7 +44,7 @@ void OpenLogFileLocked() {
     g_logHandle = CreateFileW(
         ToWin32LongPath(g_logPath).c_str(),
         FILE_APPEND_DATA,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
@@ -104,7 +104,7 @@ void Log(LogLevel level, std::string_view msg) {
             g_logHandle = CreateFileW(
                 logLong.c_str(),
                 GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 nullptr,
                 CREATE_ALWAYS,
                 FILE_ATTRIBUTE_NORMAL,

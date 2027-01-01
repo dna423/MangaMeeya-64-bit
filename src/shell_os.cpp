@@ -441,4 +441,28 @@ std::wstring FormatFileTimeUtcLocalW(uint64_t filetimeUtc) {
     return buf;
 }
 
+unsigned int GetWindowDpiSafe(void* hwnd) {
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn s_fn = []() -> GetDpiForWindowFn {
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        return u32 ? reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(u32, "GetDpiForWindow")) : nullptr;
+    }();
+    if (s_fn && hwnd) {
+        UINT d = s_fn((HWND)hwnd);
+        if (d > 0) return d;
+    }
+    HDC hdc = GetDC(nullptr);
+    if (hdc) {
+        int d = GetDeviceCaps(hdc, LOGPIXELSY);
+        ReleaseDC(nullptr, hdc);
+        if (d > 0) return (unsigned int)d;
+    }
+    return 96u;
+}
+
+int ScalePxForDpi(int px, unsigned int dpi) {
+    if (dpi == 0 || dpi == 96u) return px;
+    return MulDiv(px, (int)dpi, 96);
+}
+
 } // namespace mm

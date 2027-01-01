@@ -940,13 +940,12 @@ struct ArchiveEngine::Impl {
 
         // Resolve child entry in parent archive.
         std::wstring parentPath = GetVirtualOuterPath(path);
-        Lease parentLease = AcquireHandle(parentPath, errOut);
-        if (!parentLease.arc) return false;
+        LeaseGuard parentGuard(this, AcquireHandle(parentPath, errOut));
+        if (!parentGuard) return false;
 
         UInt32 numItems = 0;
-        HRESULT hr = parentLease.arc->GetNumberOfItems(&numItems);
+        HRESULT hr = parentGuard->arc->GetNumberOfItems(&numItems);
         if (FAILED(hr)) {
-            ReleaseHandle(parentLease);
             errOut = "Parent GetNumberOfItems failed";
             return false;
         }
@@ -957,29 +956,29 @@ struct ArchiveEngine::Impl {
         std::wstring childMethod;
         bool childEnc = false;
         for (UInt32 i = 0; i < numItems; i++) {
-            if (GetBoolProp(parentLease.arc, i, kpidIsDir, false)) continue;
-            std::wstring rawP = GetStringProp(parentLease.arc, i, kpidPath);
+            if (GetBoolProp(parentGuard->arc, i, kpidIsDir, false)) continue;
+            std::wstring rawP = GetStringProp(parentGuard->arc, i, kpidPath);
             if (NormalizeInnerEntryKey(rawP) == wantNorm) {
                 found = true;
                 childRawIdx = i;
-                childSize = GetU64Prop(parentLease.arc, i, kpidSize, 0);
-                childPack = GetU64Prop(parentLease.arc, i, kpidPackSize, 0);
-                childLocalOff = GetU64Prop(parentLease.arc, i, kpidOffset, 0);
-                childMethod = GetStringProp(parentLease.arc, i, kpidMethod);
-                childEnc = GetBoolProp(parentLease.arc, i, kpidEncrypted, false);
+                childSize = GetU64Prop(parentGuard->arc, i, kpidSize, 0);
+                childPack = GetU64Prop(parentGuard->arc, i, kpidPackSize, 0);
+                childLocalOff = GetU64Prop(parentGuard->arc, i, kpidOffset, 0);
+                childMethod = GetStringProp(parentGuard->arc, i, kpidMethod);
+                childEnc = GetBoolProp(parentGuard->arc, i, kpidEncrypted, false);
                 break;
             }
         }
 
-        bool tryRange = (parentLease.isRangeStream &&
-                         !parentLease.isMultiVol &&
-                         _stricmp(parentLease.formatName.c_str(), "zip") == 0 &&
+        bool tryRange = (parentGuard->isRangeStream &&
+                         !parentGuard->isMultiVol &&
+                         _stricmp(parentGuard->formatName.c_str(), "zip") == 0 &&
                          found && !childEnc &&
                          _wcsicmp(childMethod.c_str(), L"Store") == 0 &&
                          childSize > 0 && childPack == childSize);
-        uint64_t parentBase = parentLease.streamBaseOffset;
-        uint64_t parentArcOff = parentLease.arcOffset;
-        uint64_t outerDiskSz = parentLease.key.fileSize;
+        uint64_t parentBase = parentGuard->streamBaseOffset;
+        uint64_t parentArcOff = parentGuard->arcOffset;
+        uint64_t outerDiskSz = parentGuard->key.fileSize;
 
         // Zero-copy kpidOffset fast path for Store-method inner entries inside ZIP containers!
         if (found && tryRange) {
@@ -998,7 +997,7 @@ struct ArchiveEngine::Impl {
                     DWORD hGot = 0;
                     if (ReadDiskRange(diskPath, dataOff, head.data(), (DWORD)std::min<uint64_t>(512, childPack), hGot)) {
                         head.resize(hGot);
-                        ReleaseHandle(parentLease);
+                        parentGuard.Release();
                         bool ok = TryOpenFromStream(childName, head, [&]() -> IInStream* {
                             HANDLE h = CreateFileW(ToWin32LongPath(diskPath).c_str(), GENERIC_READ,
                                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -1014,20 +1013,18 @@ struct ArchiveEngine::Impl {
                             return true;
                         }
                         // Fall through to MemInStream extraction on unexpected handler error.
-                        parentLease = AcquireHandle(parentPath, errOut);
-                        if (!parentLease.arc) return false;
+                        parentGuard.Reset(AcquireHandle(parentPath, errOut));
+                        if (!parentGuard) return false;
                     }
                 }
             }
         }
 
         if (!found) {
-            ReleaseHandle(parentLease);
             errOut = "Nested archive entry not found in parent";
             return false;
         }
         if (childEnc) {
-            ReleaseHandle(parentLease);
             errOut = "Encrypted nested archive not supported";
             return false;
         }
@@ -1042,12 +1039,12 @@ struct ArchiveEngine::Impl {
             *buf = std::move(b);
             gotChild = true;
         }, eo);
-        HRESULT ehr = parentLease.arc->Extract(one.data(), 1, 0, cb);
+        HRESULT ehr = parentGuard->arc->Extract(one.data(), 1, 0, cb);
         size_t okCnt = cb->OkCount();
         size_t errCnt = cb->ErrorCount();
         int lastOp = cb->LastOpRes();
         cb->Release();
-        ReleaseHandle(parentLease);
+        parentGuard.Release();
         if (FAILED(ehr) || !gotChild || buf->empty()) {
             errOut = "Failed to extract nested archive into memory (hr=" +
                      std::to_string((long)ehr) + " ok=" + std::to_string(okCnt) +
@@ -1080,6 +1077,43 @@ struct ArchiveEngine::Impl {
         uint64_t arcOffset = 0;
         std::string formatName;
         size_t handleIdx = 0;
+    };
+
+    struct LeaseGuard {
+        Impl* owner = nullptr;
+        Lease lease;
+        LeaseGuard() = default;
+        LeaseGuard(Impl* o, Lease l) : owner(o), lease(std::move(l)) {}
+        ~LeaseGuard() { Release(); }
+        LeaseGuard(const LeaseGuard&) = delete;
+        LeaseGuard& operator=(const LeaseGuard&) = delete;
+        LeaseGuard(LeaseGuard&& o) noexcept : owner(o.owner), lease(std::move(o.lease)) {
+            o.owner = nullptr;
+            o.lease.arc = nullptr;
+        }
+        LeaseGuard& operator=(LeaseGuard&& o) noexcept {
+            if (this != &o) {
+                Release();
+                owner = o.owner;
+                lease = std::move(o.lease);
+                o.owner = nullptr;
+                o.lease.arc = nullptr;
+            }
+            return *this;
+        }
+        void Release() {
+            if (owner && lease.arc) {
+                owner->ReleaseHandle(lease);
+                lease.arc = nullptr;
+            }
+        }
+        void Reset(Lease next) {
+            Release();
+            lease = std::move(next);
+        }
+        explicit operator bool() const { return lease.arc != nullptr; }
+        Lease* operator->() { return &lease; }
+        const Lease* operator->() const { return &lease; }
     };
 
     Lease AcquireHandle(const std::wstring& path, std::string& errOut) {
@@ -1364,18 +1398,17 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
         return res;
     }
 
-    auto lease = impl_->AcquireHandle(archivePath, res.error);
-    if (!lease.arc) return res;
+    ArchiveEngine::Impl::LeaseGuard lease(impl_.get(), impl_->AcquireHandle(archivePath, res.error));
+    if (!lease) return res;
 
-    res.key = lease.key;
-    res.formatName = lease.formatName;
-    res.isSolidArchive = lease.isSolid;
+    res.key = lease->key;
+    res.formatName = lease->formatName;
+    res.isSolidArchive = lease->isSolid;
 
     UInt32 numItems = 0;
-    HRESULT hr = lease.arc->GetNumberOfItems(&numItems);
+    HRESULT hr = lease->arc->GetNumberOfItems(&numItems);
     if (FAILED(hr)) {
         res.error = "GetNumberOfItems failed";
-        impl_->ReleaseHandle(lease);
         return res;
     }
 
@@ -1388,9 +1421,9 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
     items.reserve(numItems);
 
     for (UInt32 i = 0; i < numItems; i++) {
-        bool isDir = GetBoolProp(lease.arc, i, kpidIsDir, false);
-        uint64_t uSize = GetU64Prop(lease.arc, i, kpidSize, 0);
-        std::wstring rawPath = GetStringProp(lease.arc, i, kpidPath);
+        bool isDir = GetBoolProp(lease->arc, i, kpidIsDir, false);
+        uint64_t uSize = GetU64Prop(lease->arc, i, kpidSize, 0);
+        std::wstring rawPath = GetStringProp(lease->arc, i, kpidPath);
         if (ShouldIncludeArchiveEntryW(rawPath, uSize, isDir, allowExtensionless)) {
             std::wstring dir, file;
             SplitArchiveDirAndFile(rawPath, dir, file);
@@ -1403,12 +1436,12 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
             ae.foldedDir = fDir;
             ae.foldedFile = fFile;
             ae.uncompressedSize = uSize;
-            ae.packedSize = GetU64Prop(lease.arc, i, kpidPackSize, 0);
-            ae.localHeaderOffset = GetU64Prop(lease.arc, i, kpidOffset, 0);
-            ae.method = GetStringProp(lease.arc, i, kpidMethod);
-            ae.encrypted = GetBoolProp(lease.arc, i, kpidEncrypted, false);
+            ae.packedSize = GetU64Prop(lease->arc, i, kpidPackSize, 0);
+            ae.localHeaderOffset = GetU64Prop(lease->arc, i, kpidOffset, 0);
+            ae.method = GetStringProp(lease->arc, i, kpidMethod);
+            ae.encrypted = GetBoolProp(lease->arc, i, kpidEncrypted, false);
             ae.isNestedArchive = false;
-            ae.isSolid = GetBoolProp(lease.arc, i, kpidSolid, lease.isSolid);
+            ae.isSolid = GetBoolProp(lease->arc, i, kpidSolid, lease->isSolid);
             if (ae.isSolid) res.isSolidArchive = true;
 
             ArchiveSortKey sk;
@@ -1428,12 +1461,12 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
             ae.foldedDir = fDir;
             ae.foldedFile = fFile;
             ae.uncompressedSize = uSize;
-            ae.packedSize = GetU64Prop(lease.arc, i, kpidPackSize, 0);
-            ae.localHeaderOffset = GetU64Prop(lease.arc, i, kpidOffset, 0);
-            ae.method = GetStringProp(lease.arc, i, kpidMethod);
-            ae.encrypted = GetBoolProp(lease.arc, i, kpidEncrypted, false);
+            ae.packedSize = GetU64Prop(lease->arc, i, kpidPackSize, 0);
+            ae.localHeaderOffset = GetU64Prop(lease->arc, i, kpidOffset, 0);
+            ae.method = GetStringProp(lease->arc, i, kpidMethod);
+            ae.encrypted = GetBoolProp(lease->arc, i, kpidEncrypted, false);
             ae.isNestedArchive = true;
-            ae.isSolid = GetBoolProp(lease.arc, i, kpidSolid, lease.isSolid);
+            ae.isSolid = GetBoolProp(lease->arc, i, kpidSolid, lease->isSolid);
 
             ArchiveSortKey sk;
             sk.dirSegs = SplitPathSegmentsW(fDir);
@@ -1443,7 +1476,7 @@ ArchiveOpenResult ArchiveEngine::OpenAndIndex(const std::wstring& archivePath, b
         }
     }
 
-    impl_->ReleaseHandle(lease);
+    lease.Release();
 
     std::sort(items.begin(), items.end(), [](const SortItem& a, const SortItem& b) {
         return LessArchiveSortKey(a.sortKey, b.sortKey);
@@ -1498,18 +1531,18 @@ bool ArchiveEngine::ExtractBatch(
     std::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
 
-    auto lease = impl_->AcquireHandle(archivePath, errOut);
-    if (!lease.arc) return false;
+    ArchiveEngine::Impl::LeaseGuard lease(impl_.get(), impl_->AcquireHandle(archivePath, errOut));
+    if (!lease) return false;
 
     auto* cb = new BatchExtractCallback(sorted, onEntry, opts);
-    HRESULT hr = lease.arc->Extract(sorted.data(), (UInt32)sorted.size(), 0, cb);
+    HRESULT hr = lease->arc->Extract(sorted.data(), (UInt32)sorted.size(), 0, cb);
 
     bool aborted = cb->WasAborted() || hr == E_ABORT;
     size_t okCount = cb->OkCount();
     size_t errCount = cb->ErrorCount();
     int lastOpRes = cb->LastOpRes();
     cb->Release();
-    impl_->ReleaseHandle(lease);
+    lease.Release();
 
     if (aborted) {
         errOut = "aborted";

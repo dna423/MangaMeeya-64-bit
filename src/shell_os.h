@@ -34,8 +34,10 @@ bool PickOpenIniFile(void* hwndOwner, std::wstring& outPath, const wchar_t* titl
 bool PickSaveIniFile(void* hwndOwner, std::wstring& outPath, const std::wstring& defaultName = L"config.ini");
 bool PickFolderDialog(void* hwndOwner, std::wstring& outFolder, const wchar_t* title = L"Open Folder");
 
-// 5. Formatting Helpers
+// 5. Formatting & DPI Helpers
 std::wstring FormatBytesWithCommasW(uint64_t bytes);
 std::wstring FormatFileTimeUtcLocalW(uint64_t filetimeUtc);
+unsigned int GetWindowDpiSafe(void* hwnd);
+int ScalePxForDpi(int px, unsigned int dpi);
 
 } // namespace mm

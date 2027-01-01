@@ -79,6 +79,7 @@ bool ReadFileBytesPool(const std::wstring& path, std::vector<uint8_t>& out, size
 
 std::vector<std::wstring> ListFolderImagesSorted(const std::wstring& folder) {
     std::wstring base = folder;
+    if (base.empty()) return {};
     while (base.size() > 3 && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
     std::wstring pat = base + (base.back() == L'\\' ? L"" : L"\\") + L"*";
 

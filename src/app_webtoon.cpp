@@ -16,7 +16,14 @@ namespace mm::app {
 
 // 1. Resize Bridge
 void HandleWindowResize(ViewerApp& app, int width, int height) {
-    app.renderer.Resize(width, height);
+    bool devLost = false;
+    if (!app.renderer.Resize(width, height, devLost)) {
+        std::string err;
+        if (!app.renderer.RecreateDevice(err)) {
+            mm::LogFmt(mm::LogLevel::Error, "Resize failed (devLost=%d) and RecreateDevice failed: %s",
+                       devLost ? 1 : 0, err.c_str());
+        }
+    }
     if (app.viewMode != AppViewMode::ImageView) {
         app.RecomputeThumbLayout();
         app.EnsureThumbSelectedVisible();
@@ -32,22 +39,64 @@ void HandleWindowResize(ViewerApp& app, int width, int height) {
 } // namespace mm::app
 
 // 2. Scroll Physics, Prefetch & Held-Frame Helpers
+void ViewerApp::ClearHeldFrame() {
+    held.valid = false;
+    held.webtoonMode = false;
+    held.page = mm::PageInput{};
+    held.webtoonPages.clear();
+    held.webtoonLayout.clear();
+    held.webtoonTargetW = 0;
+}
+
 void ViewerApp::SnapshotHeldFrame() {
     if (viewMode != AppViewMode::ImageView || doc.pages.empty()) return;
     if (webtoonMode) {
+        if (doc.webtoonLayout.empty()) return;
+        double viewTop = scrollY;
+        double viewBot = scrollY + (double)std::max(1, renderer.ViewportH());
+        int firstVis = -1, lastVis = -1;
+        for (size_t i = 0; i < doc.webtoonLayout.size(); i++) {
+            const auto& it = doc.webtoonLayout[i];
+            if ((double)(it.yTop + it.scaledH) >= viewTop && (double)it.yTop <= viewBot) {
+                if (firstVis < 0) firstVis = (int)i;
+                lastVis = (int)i;
+            }
+        }
+        if (firstVis < 0) {
+            firstVis = std::clamp(currentPage, 0, (int)doc.webtoonLayout.size() - 1);
+            lastVis = firstVis;
+        }
+        int lo = std::max(0, firstVis - 1);
+        int hi = std::min((int)doc.webtoonLayout.size() - 1, lastVis + 1);
         bool anyDecoded = false;
-        for (const auto& p : doc.pages) {
-            if (p.frame) { anyDecoded = true; break; }
+        for (int i = lo; i <= hi; i++) {
+            int pIdx = doc.webtoonLayout[i].pageIndex;
+            if (pIdx >= 0 && pIdx < (int)doc.pages.size() && doc.pages[pIdx].frame) {
+                anyDecoded = true;
+                break;
+            }
         }
         if (!anyDecoded) return;
         held.valid = true;
         held.webtoonMode = true;
-        held.webtoonPages = doc.pages;
-        held.webtoonLayout = doc.webtoonLayout;
+        held.page = mm::PageInput{};
+        held.webtoonPages.clear();
+        held.webtoonLayout.clear();
+        int count = hi - lo + 1;
+        held.webtoonPages.reserve((size_t)count);
+        held.webtoonLayout.reserve((size_t)count);
+        for (int i = lo; i <= hi; i++) {
+            auto item = doc.webtoonLayout[i];
+            int pIdx = item.pageIndex;
+            if (pIdx < 0 || pIdx >= (int)doc.pages.size()) continue;
+            int remapped = (int)held.webtoonPages.size();
+            held.webtoonPages.push_back(doc.pages[pIdx]);
+            item.pageIndex = remapped;
+            held.webtoonLayout.push_back(item);
+        }
         held.webtoonTargetW = GetWebtoonTargetW();
         held.scrollX = scrollX;
         held.scrollY = scrollY;
-        held.page = mm::PageInput{};
     } else {
         if (currentPage < 0 || currentPage >= (int)doc.pages.size()) return;
         if (!doc.pages[currentPage].frame) return;
@@ -59,6 +108,7 @@ void ViewerApp::SnapshotHeldFrame() {
         held.scrollY = scrollY;
         held.webtoonPages.clear();
         held.webtoonLayout.clear();
+        held.webtoonTargetW = 0;
     }
 }
 
@@ -354,7 +404,7 @@ void ViewerApp::DrainCompletedDecodes() {
         p.rotation = rotationStore.Get(m.frame->contentHash);
         p.frame = m.frame;
         if (m.pageIndex == currentPage || webtoonMode) {
-            held.valid = false;
+            ClearHeldFrame();
         }
 
         // Optional auto-detect Webtoon Mode on first decoded page
@@ -510,7 +560,7 @@ bool ViewerApp::HitTestScrubBar(int mx, int my, double& outFrac, int& outPage, b
     outFrac = 0.0;
     outPage = 0;
     if (cfg.scrubBarEdge == 0 || viewMode != AppViewMode::ImageView || doc.pages.empty()) return false;
-    auto r = mm::ComputeScrubBarRects(renderer.ViewportW(), renderer.ViewportH(), cfg.scrubBarEdge);
+    auto r = mm::ComputeScrubBarRects(renderer.ViewportW(), renderer.ViewportH(), cfg.scrubBarEdge, renderer.DpiScale());
     if (!clampToTrack) {
         if (mx < (int)r.barX - 4 || mx > (int)(r.barX + r.barW) + 4 ||
             my < (int)r.barY - 4 || my > (int)(r.barY + r.barH) + 4) {
@@ -559,7 +609,7 @@ void ViewerApp::ApplyScrubAtCursor(int mx, int my) {
     } else if (page != currentPage) {
         if (!doc.pages[page].frame) SnapshotHeldFrame();
         currentPage = page;
-        if (doc.pages[currentPage].frame) held.valid = false;
+        if (doc.pages[currentPage].frame) ClearHeldFrame();
         CancelAllScrolls();
         AnchorPageScroll();
         ClampScroll();
@@ -965,6 +1015,89 @@ struct ScopedWebtoonAnimPatches {
 };
 } // namespace
 
+void ViewerApp::RenderImageViewScene(
+    const mm::RenderSettings& rs,
+    const std::wstring& osd,
+    bool& devLost,
+    bool allowHeldFrame,
+    bool& outUsedHeldFrame)
+{
+    outUsedHeldFrame = false;
+    auto renderHeld = [&]() {
+        outUsedHeldFrame = true;
+        if (held.webtoonMode) {
+            renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
+        } else {
+            renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
+        }
+    };
+    auto applyOverride = [&](int slot, mm::PageInput& outPg) {
+        const AnimState::Track& tr = anim.tracks[(slot == 1) ? 1 : 0];
+        if ((tr.stream || tr.webmStream) && tr.pageKey == outPg.pageKey && !tr.streamFrame.bgra.empty()) {
+            outPg.animFrameOverride = &tr.streamFrame;
+            outPg.animFrameIdx = tr.streamSerial;
+        }
+    };
+
+    if (webtoonMode) {
+        bool anyCurrent = false;
+        if (allowHeldFrame) {
+            for (const auto& p : doc.pages) {
+                if (p.frame) { anyCurrent = true; break; }
+            }
+        }
+        if (allowHeldFrame && !anyCurrent && held.valid) {
+            renderHeld();
+        } else {
+            if (allowHeldFrame && anyCurrent) ClearHeldFrame();
+            ScopedWebtoonAnimPatches patches(doc.pages, anim.tracks);
+            renderer.RenderWebtoonStrip(doc.pages, doc.webtoonLayout, GetWebtoonTargetW(), scrollY, rs, osd, devLost, scrollX);
+        }
+        return;
+    }
+
+    int dw = 0, dh = 0;
+    GetCurrentScaledSize(dw, dh);
+    mm::PageInput empty;
+    const mm::PageInput& pg = (currentPage >= 0 && currentPage < (int)doc.pages.size()) ? doc.pages[currentPage] : empty;
+    if (allowHeldFrame && !pg.frame && held.valid) {
+        renderHeld();
+        return;
+    }
+    if (cfg.twoPageMode != 0) {
+        int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
+        GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
+        mm::PageInput lp = (lIdx >= 0) ? doc.pages[lIdx] : empty;
+        mm::PageInput rp = (rIdx >= 0) ? doc.pages[rIdx] : empty;
+        if (allowHeldFrame && !lp.frame && !rp.frame && held.valid) {
+            renderHeld();
+            return;
+        }
+        if (allowHeldFrame && (lp.frame || rp.frame)) ClearHeldFrame();
+        applyOverride(0, lp);
+        applyOverride(1, rp);
+        auto effSize = [](const mm::PageInput& page, int& w, int& h) {
+            bool odd = ((page.rotation & 1u) != 0);
+            w = odd ? page.srcH : page.srcW;
+            h = odd ? page.srcW : page.srcH;
+        };
+        int lsW = 0, lsH = 0, rsW = 0, rsH = 0, lw = 0, lh = 0, rw = 0, rh = 0;
+        effSize(lp, lsW, lsH);
+        effSize(rp, rsW, rsH);
+        mm::ComputeTwoPageScaledSizes(
+            lsW, lsH, rsW, rsH,
+            renderer.ViewportW(), renderer.ViewportH(),
+            cfg.scaleMode, cfg.twoPageGapPx, userZoom,
+            lw, lh, rw, rh);
+        renderer.RenderTwoPageSpread(lp, rp, lw, lh, rw, rh, cfg.twoPageGapPx, scrollX, scrollY, rs, osd, devLost);
+        return;
+    }
+    if (allowHeldFrame && pg.frame) ClearHeldFrame();
+    mm::PageInput renderPg = pg;
+    applyOverride(0, renderPg);
+    renderer.RenderSinglePage(renderPg, dw, dh, scrollX, scrollY, rs, osd, devLost);
+}
+
 void ViewerApp::RenderCurrentFrameOnly(double nowSec) {
     if (anim.inModalRender || viewMode != AppViewMode::ImageView || doc.pages.empty()) return;
     if (!renderer.IsInitialized()) return;
@@ -983,47 +1116,8 @@ void ViewerApp::RenderCurrentFrameOnly(double nowSec) {
     overlay.osdWasVisible = !osd.empty();
     renderer.SetScrubBarState(BuildScrubBarState());
     bool devLost = false;
-    mm::PageInput empty;
-
-    auto applyOverride = [&](int slot, mm::PageInput& outPg) {
-        const AnimState::Track& tr = anim.tracks[(slot == 1) ? 1 : 0];
-        if ((tr.stream || tr.webmStream) && tr.pageKey == outPg.pageKey && !tr.streamFrame.bgra.empty()) {
-            outPg.animFrameOverride = &tr.streamFrame;
-            outPg.animFrameIdx = tr.streamSerial;
-        }
-    };
-
-    if (webtoonMode) {
-        ScopedWebtoonAnimPatches patches(doc.pages, anim.tracks);
-        renderer.RenderWebtoonStrip(doc.pages, doc.webtoonLayout, GetWebtoonTargetW(), scrollY, rs, osd, devLost, scrollX);
-    } else if (cfg.twoPageMode != 0) {
-        int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
-        GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
-        mm::PageInput lp = (lIdx >= 0) ? doc.pages[lIdx] : empty;
-        mm::PageInput rp = (rIdx >= 0) ? doc.pages[rIdx] : empty;
-        applyOverride(0, lp);
-        applyOverride(1, rp);
-        auto effSize = [](const mm::PageInput& page, int& w, int& h) {
-            bool odd = ((page.rotation & 1u) != 0);
-            w = odd ? page.srcH : page.srcW;
-            h = odd ? page.srcW : page.srcH;
-        };
-        int lsW = 0, lsH = 0, rsW = 0, rsH = 0, lw = 0, lh = 0, rw = 0, rh = 0;
-        effSize(lp, lsW, lsH);
-        effSize(rp, rsW, rsH);
-        mm::ComputeTwoPageScaledSizes(
-            lsW, lsH, rsW, rsH,
-            renderer.ViewportW(), renderer.ViewportH(),
-            cfg.scaleMode, cfg.twoPageGapPx, userZoom,
-            lw, lh, rw, rh);
-        renderer.RenderTwoPageSpread(lp, rp, lw, lh, rw, rh, cfg.twoPageGapPx, scrollX, scrollY, rs, osd, devLost);
-    } else {
-        int dw = 0, dh = 0;
-        GetCurrentScaledSize(dw, dh);
-        mm::PageInput pg = (currentPage >= 0 && currentPage < (int)doc.pages.size()) ? doc.pages[currentPage] : empty;
-        applyOverride(0, pg);
-        renderer.RenderSinglePage(pg, dw, dh, scrollX, scrollY, rs, osd, devLost);
-    }
+    bool usedHeld = false;
+    RenderImageViewScene(rs, osd, devLost, false, usedHeld);
 
     if (devLost) {
         std::string err;
@@ -1037,6 +1131,14 @@ void ViewerApp::FrameTick() {
     double now = mm::GetMonotonicTimeSec();
     double frameDt = std::clamp(now - lastLoopTimeSec, 0.0, 0.05);
     lastLoopTimeSec = now;
+
+    // Apply coalesced WM_SIZE once per tick (deferred until WM_EXITSIZEMOVE while dragging borders).
+    if (ui.pendingResize && !ui.inSizeMove) {
+        int rw = ui.pendingResizeW;
+        int rh = ui.pendingResizeH;
+        ui.pendingResize = false;
+        mm::app::HandleWindowResize(*this, rw, rh);
+    }
 
     DrainCompletedSizes();
     DrainCompletedDecodes();
@@ -1202,94 +1304,18 @@ void ViewerApp::FrameTick() {
             }
             renderer.SetThumbSearchBarState(sbs);
             renderer.RenderThumbnailGrid(thumb.cells, thumb.layout, thumb.scrollY, rs, osd, devLost);
-        } else if (webtoonMode) {
-            bool anyCurrent = false;
-            for (const auto& p : doc.pages) {
-                if (p.frame) { anyCurrent = true; break; }
-            }
-            if (!anyCurrent && held.valid) {
-                usedHeldFrame = true;
-                if (held.webtoonMode) {
-                    renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
-                } else {
-                    renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
-                }
-            } else {
-                if (anyCurrent) held.valid = false;
-                {
-                    ScopedWebtoonAnimPatches patches(doc.pages, anim.tracks);
-                    renderer.RenderWebtoonStrip(doc.pages, doc.webtoonLayout, GetWebtoonTargetW(), scrollY, rs, osd, devLost, scrollX);
-                }
-                // Keep currentPage synced with viewport center during free scrolling
-                // (skip when StepPage just jumped to yTop[target] so short <vh/2 pages don't trap Left!).
-                if (!webtoonPageLockedToStep) {
-                    int64_t midY = (int64_t)scrollY + renderer.ViewportH() / 2;
-                    for (const auto& it : doc.webtoonLayout) {
-                        if (midY >= it.yTop && midY < it.yTop + it.scaledH) {
-                            currentPage = it.pageIndex;
-                            break;
-                        }
-                    }
-                }
-            }
         } else {
-            int dw = 0, dh = 0;
-            GetCurrentScaledSize(dw, dh);
-            mm::PageInput empty;
-            const mm::PageInput& pg = (currentPage >= 0 && currentPage < (int)doc.pages.size()) ? doc.pages[currentPage] : empty;
-            if (!pg.frame && held.valid) {
-                usedHeldFrame = true;
-                if (held.webtoonMode) {
-                    renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
-                } else {
-                    renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
-                }
-            } else if (cfg.twoPageMode != 0) {
-                int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
-                GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
-                mm::PageInput lp = (lIdx >= 0) ? doc.pages[lIdx] : empty;
-                mm::PageInput rp = (rIdx >= 0) ? doc.pages[rIdx] : empty;
-                if (!lp.frame && !rp.frame && held.valid) {
-                    usedHeldFrame = true;
-                    if (held.webtoonMode) {
-                        renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
-                    } else {
-                        renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
+            RenderImageViewScene(rs, osd, devLost, true, usedHeldFrame);
+            // Keep currentPage synced with viewport center during free scrolling
+            // (skip when StepPage just jumped to yTop[target] so short <vh/2 pages don't trap Left!).
+            if (webtoonMode && !usedHeldFrame && !webtoonPageLockedToStep) {
+                int64_t midY = (int64_t)scrollY + renderer.ViewportH() / 2;
+                for (const auto& it : doc.webtoonLayout) {
+                    if (midY >= it.yTop && midY < it.yTop + it.scaledH) {
+                        currentPage = it.pageIndex;
+                        break;
                     }
-                } else {
-                    if (lp.frame || rp.frame) held.valid = false;
-                    if ((anim.tracks[0].stream || anim.tracks[0].webmStream) && anim.tracks[0].pageKey == lp.pageKey && !anim.tracks[0].streamFrame.bgra.empty()) {
-                        lp.animFrameOverride = &anim.tracks[0].streamFrame;
-                        lp.animFrameIdx = anim.tracks[0].streamSerial;
-                    }
-                    if ((anim.tracks[1].stream || anim.tracks[1].webmStream) && anim.tracks[1].pageKey == rp.pageKey && !anim.tracks[1].streamFrame.bgra.empty()) {
-                        rp.animFrameOverride = &anim.tracks[1].streamFrame;
-                        rp.animFrameIdx = anim.tracks[1].streamSerial;
-                    }
-                    int lw = 0, lh = 0, rw = 0, rh = 0;
-                    auto effSize = [](const mm::PageInput& page, int& w, int& h) {
-                        bool odd = ((page.rotation & 1u) != 0);
-                        w = odd ? page.srcH : page.srcW;
-                        h = odd ? page.srcW : page.srcH;
-                    };
-                    int lsW = 0, lsH = 0, rsW = 0, rsH = 0;
-                    effSize(lp, lsW, lsH);
-                    effSize(rp, rsW, rsH);
-                    mm::ComputeTwoPageScaledSizes(
-                        lsW, lsH, rsW, rsH,
-                        renderer.ViewportW(), renderer.ViewportH(),
-                        cfg.scaleMode, cfg.twoPageGapPx, userZoom,
-                        lw, lh, rw, rh);
-                    renderer.RenderTwoPageSpread(lp, rp, lw, lh, rw, rh, cfg.twoPageGapPx, scrollX, scrollY, rs, osd, devLost);
                 }
-            } else {
-                if (pg.frame) held.valid = false;
-                mm::PageInput renderPg = pg;
-                if ((anim.tracks[0].stream || anim.tracks[0].webmStream) && anim.tracks[0].pageKey == pg.pageKey && !anim.tracks[0].streamFrame.bgra.empty()) {
-                    renderPg.animFrameOverride = &anim.tracks[0].streamFrame;
-                    renderPg.animFrameIdx = anim.tracks[0].streamSerial;
-                }
-                renderer.RenderSinglePage(renderPg, dw, dh, scrollX, scrollY, rs, osd, devLost);
             }
         }
 

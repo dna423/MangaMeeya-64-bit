@@ -38,6 +38,11 @@ wchar_t ComposeFullwidthKana(wchar_t base, wchar_t mark) {
         return (wchar_t)(h + 1 + offset);
     }
     if (h == 0x3046) return (wchar_t)(0x3094 + offset);
+    // Katakana wa/wi/we/wo + dakuten -> ヷ/ヸ/ヹ/ヺ (no precomposed hiragana equivalents exist)
+    if (base == 0x30EF) return 0x30F7;
+    if (base == 0x30F0) return 0x30F8;
+    if (base == 0x30F1) return 0x30F9;
+    if (base == 0x30F2) return 0x30FA;
     return 0;
 }
 

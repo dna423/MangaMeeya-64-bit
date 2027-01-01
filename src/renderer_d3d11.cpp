@@ -277,6 +277,8 @@ struct RendererD3D11::Impl {
     ComPtr<ID2D1SolidColorBrush> d2dSearchBgBrush;
     ComPtr<ID2D1SolidColorBrush> d2dSearchInputBgBrush;
     ComPtr<IDWriteTextFormat> scrubFormat;
+    float dpiScale = 1.0f;
+    float formatsDpiScale = 0.0f;
     ScrubBarState scrubState;
     bool thumbSbHover = false;
     bool thumbSbDrag = false;
@@ -399,43 +401,8 @@ struct RendererD3D11::Impl {
         QueryPerformanceCounter(&q2);
         if (!dwriteFactory) {
             DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&dwriteFactory);
-            if (dwriteFactory) {
-                dwriteFactory->CreateTextFormat(
-                    L"Yu Gothic UI", nullptr,
-                    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                    18.0f, L"ja-jp", &osdFormat);
-                osdFormatFontPx = 18;
-                if (SUCCEEDED(dwriteFactory->CreateTextFormat(
-                    L"Yu Gothic UI", nullptr,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                    14.5f, L"ja-jp", &thumbFormat)) && thumbFormat) {
-                    thumbFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    thumbFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    thumbFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    thumbFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 16.5f, 13.0f);
-                    if (SUCCEEDED(dwriteFactory->CreateEllipsisTrimmingSign(thumbFormat.Get(), &thumbTrimSign))) {
-                        DWRITE_TRIMMING tr{};
-                        tr.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
-                        thumbFormat->SetTrimming(&tr, thumbTrimSign.Get());
-                    }
-                }
-                if (SUCCEEDED(dwriteFactory->CreateTextFormat(
-                    L"Segoe UI", nullptr,
-                    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                    10.5f, L"en-us", &badgeFormat)) && badgeFormat) {
-                    badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                }
-                if (SUCCEEDED(dwriteFactory->CreateTextFormat(
-                    L"Yu Gothic UI", nullptr,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                    13.0f, L"ja-jp", &scrubFormat)) && scrubFormat) {
-                    scrubFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                    scrubFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    scrubFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                }
-            }
         }
+        EnsureDpiTextFormats();
         QueryPerformanceCounter(&q3);
         if (d2dFactory) {
             ComPtr<IDXGISurface> dxgiSurf;
@@ -502,8 +469,18 @@ struct RendererD3D11::Impl {
         D3D_FEATURE_LEVEL gotLevel{};
 
         usingWarp = false;
-        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
-                                       reqLevels, 3, D3D11_SDK_VERSION, &device, &gotLevel, &ctx);
+        HRESULT hr = E_FAIL;
+#ifndef NDEBUG
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags | D3D11_CREATE_DEVICE_DEBUG,
+                               reqLevels, 3, D3D11_SDK_VERSION, &device, &gotLevel, &ctx);
+        if (FAILED(hr)) {
+            LogFmt(LogLevel::Warn, "D3D11 debug layer unavailable (hr=0x%08lX); falling back without debug flag", (unsigned long)hr);
+        }
+#endif
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                   reqLevels, 3, D3D11_SDK_VERSION, &device, &gotLevel, &ctx);
+        }
         if (FAILED(hr)) {
             usingWarp = true;
             hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
@@ -543,9 +520,15 @@ struct RendererD3D11::Impl {
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        device->CreateSamplerState(&sd, &sampPoint);
+        if (FAILED(hr = device->CreateSamplerState(&sd, &sampPoint))) {
+            errOut = "CreateSamplerState (point) failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
         sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-        device->CreateSamplerState(&sd, &sampLinear);
+        if (FAILED(hr = device->CreateSamplerState(&sd, &sampLinear))) {
+            errOut = "CreateSamplerState (linear) failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
 
         // Constant buffers
         D3D11_BUFFER_DESC cbd{};
@@ -553,21 +536,33 @@ struct RendererD3D11::Impl {
         cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         cbd.ByteWidth = sizeof(QuadCB);
-        device->CreateBuffer(&cbd, nullptr, &quadCb);
+        if (FAILED(hr = device->CreateBuffer(&cbd, nullptr, &quadCb))) {
+            errOut = "CreateBuffer (quadCb) failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
         cbd.ByteWidth = sizeof(ResampleCB);
-        device->CreateBuffer(&cbd, nullptr, &resampleCb);
+        if (FAILED(hr = device->CreateBuffer(&cbd, nullptr, &resampleCb))) {
+            errOut = "CreateBuffer (resampleCb) failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
 
         // Rasterizer & blend states
         D3D11_RASTERIZER_DESC rd{};
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
         rd.DepthClipEnable = TRUE;
-        device->CreateRasterizerState(&rd, &rsNoCull);
+        if (FAILED(hr = device->CreateRasterizerState(&rd, &rsNoCull))) {
+            errOut = "CreateRasterizerState failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
 
         D3D11_BLEND_DESC bd{};
         bd.RenderTarget[0].BlendEnable = FALSE;
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        device->CreateBlendState(&bd, &bsOpaque);
+        if (FAILED(hr = device->CreateBlendState(&bd, &bsOpaque))) {
+            errOut = "CreateBlendState (opaque) failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
 
         D3D11_BLEND_DESC abd{};
         abd.RenderTarget[0].BlendEnable = TRUE;
@@ -578,7 +573,10 @@ struct RendererD3D11::Impl {
         abd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
         abd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
         abd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        device->CreateBlendState(&abd, &bsAlpha);
+        if (FAILED(hr = device->CreateBlendState(&abd, &bsAlpha))) {
+            errOut = "CreateBlendState (alpha) failed: hr=" + std::to_string((unsigned long)hr);
+            return false;
+        }
         QueryPerformanceCounter(&p3);
         LogFmt(LogLevel::Info,
                "PROF_D3D11_DEV device=%.2fms shaders=%.2fms states=%.2fms total=%.2fms",
@@ -691,15 +689,21 @@ struct RendererD3D11::Impl {
     }
 
     void EvictVramIfNeeded(size_t budgetBytes) {
-        while (vramUsedBytes > budgetBytes && !tileCache.empty()) {
-            auto oldestIt = tileCache.begin();
-            for (auto it = tileCache.begin(); it != tileCache.end(); ++it) {
-                if (it->second.lastUsedFrame < oldestIt->second.lastUsedFrame) {
-                    oldestIt = it;
-                }
-            }
-            vramUsedBytes -= oldestIt->second.vramBytes;
-            tileCache.erase(oldestIt);
+        if (vramUsedBytes <= budgetBytes || tileCache.empty()) return;
+        using Iter = std::unordered_map<TileKey, CachedTile, TileKeyHash>::iterator;
+        std::vector<Iter> iters;
+        std::vector<std::pair<uint64_t, size_t>> meta;
+        iters.reserve(tileCache.size());
+        meta.reserve(tileCache.size());
+        for (auto it = tileCache.begin(); it != tileCache.end(); ++it) {
+            iters.push_back(it);
+            meta.emplace_back(it->second.lastUsedFrame, it->second.vramBytes);
+        }
+        auto dropIdx = SelectLruEvictionIndices(meta, vramUsedBytes, budgetBytes);
+        for (size_t idx : dropIdx) {
+            auto it = iters[idx];
+            vramUsedBytes = SubtractBytesClamped(vramUsedBytes, it->second.vramBytes);
+            tileCache.erase(it);
         }
     }
 
@@ -715,6 +719,11 @@ struct RendererD3D11::Impl {
         ComPtr<ID3D11ShaderResourceView>& outSrv)
     {
         if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) return false;
+        if (src.width > 16384) {
+            LogFmt(LogLevel::Warn, "BuildResampledTileGpu rejected source exceeding D3D11 max width: %dx%d",
+                   src.width, src.height);
+            return false;
+        }
         double srcStepX = (double)src.width / (double)fullDstW;
         double srcStepY = (double)src.height / (double)fullDstH;
 
@@ -887,7 +896,7 @@ struct RendererD3D11::Impl {
         if (it != tileCache.end()) {
             // Invalidate boundary tile if a neighbor finished decoding after this tile was cached!
             if ((wantsTopN && !it->second.hadTopNeighbor) || (wantsBotN && !it->second.hadBotNeighbor)) {
-                vramUsedBytes -= it->second.vramBytes;
+                vramUsedBytes = SubtractBytesClamped(vramUsedBytes, it->second.vramBytes);
                 tileCache.erase(it);
             } else {
                 it->second.lastUsedFrame = frameCounter;
@@ -1023,8 +1032,12 @@ struct RendererD3D11::Impl {
         const DecodedFrame& src = overrideSrc
             ? *overrideSrc
             : ((idx == 0) ? *page.frame : page.frame->anim->frames[(size_t)(idx - 1)]);
-        if (src.width <= 0 || src.height <= 0 || src.bgra.empty() ||
-            src.width > 16384 || src.height > 16384) {
+        if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) {
+            return staleOrNull();
+        }
+        if (src.width > 16384 || src.height > 16384) {
+            LogFmt(LogLevel::Warn, "GetOrBuildAnimFrameSrv skipped oversized frame: %dx%d (pageKey=%llu)",
+                   src.width, src.height, (unsigned long long)page.pageKey);
             return staleOrNull();
         }
 
@@ -1179,20 +1192,71 @@ struct RendererD3D11::Impl {
         ct.lastUsedFrame = frameCounter;
         thumbVramUsedBytes += ct.vramBytes;
         thumbTexCache.emplace(thumbKey, std::move(ct));
-        while (thumbVramUsedBytes > kThumbVramBudget && !thumbTexCache.empty()) {
-            auto old = thumbTexCache.begin();
+        if (thumbVramUsedBytes > kThumbVramBudget && !thumbTexCache.empty()) {
+            using TIter = std::unordered_map<uint64_t, CachedThumbTex>::iterator;
+            std::vector<TIter> iters;
+            std::vector<std::pair<uint64_t, size_t>> meta;
+            iters.reserve(thumbTexCache.size());
+            meta.reserve(thumbTexCache.size());
             for (auto i = thumbTexCache.begin(); i != thumbTexCache.end(); ++i) {
-                if (i->second.lastUsedFrame < old->second.lastUsedFrame) old = i;
+                iters.push_back(i);
+                meta.emplace_back(i->second.lastUsedFrame, i->second.vramBytes);
             }
-            thumbVramUsedBytes -= old->second.vramBytes;
-            thumbTexCache.erase(old);
+            auto dropIdx = SelectLruEvictionIndices(meta, thumbVramUsedBytes, kThumbVramBudget);
+            for (size_t idx : dropIdx) {
+                auto i = iters[idx];
+                thumbVramUsedBytes = SubtractBytesClamped(thumbVramUsedBytes, i->second.vramBytes);
+                thumbTexCache.erase(i);
+            }
         }
         auto fit = thumbTexCache.find(thumbKey);
         return (fit != thumbTexCache.end()) ? &fit->second : nullptr;
     }
 
+    void EnsureDpiTextFormats() {
+        if (!dwriteFactory) return;
+        if (thumbFormat && badgeFormat && scrubFormat && std::fabs(formatsDpiScale - dpiScale) < 0.001f) return;
+        formatsDpiScale = dpiScale;
+        thumbFormat.Reset();
+        thumbTrimSign.Reset();
+        badgeFormat.Reset();
+        scrubFormat.Reset();
+        if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+            L"Yu Gothic UI", nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            14.5f * dpiScale, L"ja-jp", &thumbFormat)) && thumbFormat) {
+            thumbFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            thumbFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            thumbFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            thumbFormat->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 16.5f * dpiScale, 13.0f * dpiScale);
+            if (SUCCEEDED(dwriteFactory->CreateEllipsisTrimmingSign(thumbFormat.Get(), &thumbTrimSign))) {
+                DWRITE_TRIMMING tr{};
+                tr.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                thumbFormat->SetTrimming(&tr, thumbTrimSign.Get());
+            }
+        }
+        if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+            L"Segoe UI", nullptr,
+            DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            10.5f * dpiScale, L"en-us", &badgeFormat)) && badgeFormat) {
+            badgeFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            badgeFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (SUCCEEDED(dwriteFactory->CreateTextFormat(
+            L"Yu Gothic UI", nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            13.0f * dpiScale, L"ja-jp", &scrubFormat)) && scrubFormat) {
+            scrubFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            scrubFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            scrubFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+        cachedOsdLayout.Reset();
+        osdFormat.Reset();
+        osdFormatFontPx = 0;
+    }
+
     void EnsureOsdFontSize(int px) {
-        int clamped = std::clamp(px, 11, 36);
+        int clamped = std::clamp((int)std::lround((float)px * dpiScale), 11, 72);
         if (!dwriteFactory || (osdFormat && osdFormatFontPx == clamped)) return;
         osdFormat.Reset();
         cachedOsdLayout.Reset();
@@ -1208,8 +1272,9 @@ struct RendererD3D11::Impl {
         if (text.empty() || !dwriteFactory || !d2dBgBrush || !d2dFgBrush) return;
         EnsureOsdFontSize(fontPx);
         if (!osdFormat) return;
-        float padX = 12.0f, padY = 6.0f;
-        float maxLayoutW = std::max(160.0f, (float)vpW - 44.0f);
+        float padX = 12.0f * dpiScale, padY = 6.0f * dpiScale;
+        float margin = 10.0f * dpiScale;
+        float maxLayoutW = std::max(160.0f * dpiScale, (float)vpW - 44.0f * dpiScale);
         if (!cachedOsdLayout || cachedOsdText != text || cachedOsdFontPx != osdFormatFontPx ||
             std::fabs(cachedOsdMaxW - maxLayoutW) > 1.0f) {
             cachedOsdLayout.Reset();
@@ -1218,25 +1283,25 @@ struct RendererD3D11::Impl {
             cachedOsdMaxW = maxLayoutW;
             ComPtr<IDWriteTextLayout> layout;
             if (SUCCEEDED(dwriteFactory->CreateTextLayout(
-                    text.c_str(), (UINT32)text.size(), osdFormat.Get(), maxLayoutW, 120.0f, &layout)) && layout) {
+                    text.c_str(), (UINT32)text.size(), osdFormat.Get(), maxLayoutW, 120.0f * dpiScale, &layout)) && layout) {
                 layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
                 DWRITE_TEXT_METRICS tm{};
                 layout->GetMetrics(&tm);
-                cachedOsdBoxW = std::min(maxLayoutW + padX * 2.0f, std::max(60.0f, tm.widthIncludingTrailingWhitespace + padX * 2.0f));
-                cachedOsdBoxH = std::max(28.0f, tm.height + padY * 2.0f);
+                cachedOsdBoxW = std::min(maxLayoutW + padX * 2.0f, std::max(60.0f * dpiScale, tm.widthIncludingTrailingWhitespace + padX * 2.0f));
+                cachedOsdBoxH = std::max(28.0f * dpiScale, tm.height + padY * 2.0f);
                 cachedOsdLayout = layout;
             }
         }
         if (cachedOsdLayout) {
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 10.0f + cachedOsdBoxW, 10.0f + cachedOsdBoxH), 6.0f, 6.0f);
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(margin, margin, margin + cachedOsdBoxW, margin + cachedOsdBoxH), 6.0f * dpiScale, 6.0f * dpiScale);
             d2dRt->FillRoundedRectangle(rr, d2dBgBrush.Get());
-            d2dRt->DrawTextLayout(D2D1::Point2F(10.0f + padX, 10.0f + padY), cachedOsdLayout.Get(), d2dFgBrush.Get(),
+            d2dRt->DrawTextLayout(D2D1::Point2F(margin + padX, margin + padY), cachedOsdLayout.Get(), d2dFgBrush.Get(),
                                   D2D1_DRAW_TEXT_OPTIONS_CLIP);
         } else {
-            float estW = std::min(maxLayoutW, (float)text.size() * 11.0f + padX * 2.0f);
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(10.0f, 10.0f, 10.0f + estW, 42.0f), 6.0f, 6.0f);
+            float estW = std::min(maxLayoutW, (float)text.size() * 11.0f * dpiScale + padX * 2.0f);
+            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(margin, margin, margin + estW, margin + 32.0f * dpiScale), 6.0f * dpiScale, 6.0f * dpiScale);
             d2dRt->FillRoundedRectangle(rr, d2dBgBrush.Get());
-            D2D1_RECT_F tr = D2D1::RectF(10.0f + padX, 10.0f + padY - 1.0f, 10.0f + estW - padX, 42.0f);
+            D2D1_RECT_F tr = D2D1::RectF(margin + padX, margin + padY - 1.0f, margin + estW - padX, margin + 32.0f * dpiScale);
             d2dRt->DrawText(text.c_str(), (UINT32)text.size(), osdFormat.Get(), tr, d2dFgBrush.Get(),
                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -1246,7 +1311,7 @@ struct RendererD3D11::Impl {
         if (!scrubState.visible || scrubState.edge == 0 || scrubState.totalPages <= 0) return;
         if (!d2dRt || !d2dScrubBgBrush || !d2dScrubTrackBrush || !d2dScrubFillBrush || !d2dFgBrush || !scrubFormat) return;
 
-        auto r = ComputeScrubBarRects(vpW, vpH, scrubState.edge);
+        auto r = ComputeScrubBarRects(vpW, vpH, scrubState.edge, dpiScale);
         if (r.barW < 24.0f || r.barH < 24.0f) return;
 
         // Outer full-edge bar container (flush to the window edge, zero corner gaps)
@@ -1428,7 +1493,7 @@ struct RendererD3D11::Impl {
 
     void DrawThumbScrollbarInline(float totalH, double scrollY, bool hover, bool drag, float topOffset = 0.0f) {
         if (!d2dRt || !d2dScrubBgBrush || !d2dScrubTrackBrush || !d2dMutedBrush || !d2dFgBrush) return;
-        auto sb = ComputeThumbScrollbarRects(vpW, vpH, totalH, scrollY, topOffset);
+        auto sb = ComputeThumbScrollbarRects(vpW, vpH, totalH, scrollY, topOffset, dpiScale);
         if (!sb.visible) return;
 
         // Track background + subtle 1px left divider (dark theme matching #000000 grid)
@@ -1461,7 +1526,7 @@ struct RendererD3D11::Impl {
         auto* barBg = d2dSearchBgBrush ? d2dSearchBgBrush.Get() : d2dScrubBgBrush.Get();
         auto* inpBg = d2dSearchInputBgBrush ? d2dSearchInputBgBrush.Get() : d2dCardBrush.Get();
         if (!barBg) return;
-        auto r = ComputeThumbSearchBarRects(vpW);
+        auto r = ComputeThumbSearchBarRects(vpW, dpiScale);
         // 100% opaque dark bar covering any scrolled thumbnail content behind top 38px.
         D2D1_RECT_F barRc = D2D1::RectF(r.barX, r.barY, r.barX + r.barW, r.barY + r.barH);
         d2dRt->FillRectangle(barRc, barBg);
@@ -1678,85 +1743,88 @@ void RendererD3D11::SetImageScrollbarState(bool visible, float totalH, double sc
     }
 }
 
-ThumbSearchBarRects ComputeThumbSearchBarRects(int viewW) {
+ThumbSearchBarRects ComputeThumbSearchBarRects(int viewW, float dpiScale) {
+    float s = std::clamp(dpiScale, 1.0f, 3.0f);
     ThumbSearchBarRects r{};
     r.barX = 0.0f;
     r.barY = 0.0f;
     r.barW = (float)std::max(1, viewW);
-    r.barH = kThumbSearchBarHeightPx;
+    r.barH = kThumbSearchBarHeightPx * s;
 
-    float pad = 10.0f;
-    r.subW = 116.0f;
-    r.subH = 26.0f;
+    float pad = 10.0f * s;
+    r.subW = 116.0f * s;
+    r.subH = 26.0f * s;
     r.subY = (r.barH - r.subH) * 0.5f;
     r.subX = std::max(pad, r.barW - pad - r.subW);
 
-    r.countW = 92.0f;
-    r.countH = 26.0f;
+    r.countW = 92.0f * s;
+    r.countH = 26.0f * s;
     r.countY = r.subY;
-    r.countX = std::max(pad, r.subX - 8.0f - r.countW);
+    r.countX = std::max(pad, r.subX - 8.0f * s - r.countW);
 
-    r.clearW = 24.0f;
-    r.clearH = 22.0f;
+    r.clearW = 24.0f * s;
+    r.clearH = 22.0f * s;
     r.clearY = (r.barH - r.clearH) * 0.5f;
-    r.clearX = std::max(pad + 60.0f, r.countX - 12.0f - r.clearW);
+    r.clearX = std::max(pad + 60.0f * s, r.countX - 12.0f * s - r.clearW);
 
-    r.inputX = pad + 6.0f;
-    r.inputY = (r.barH - 22.0f) * 0.5f;
-    r.inputH = 22.0f;
-    r.inputW = std::max(40.0f, r.clearX - r.inputX - 4.0f);
+    r.inputX = pad + 6.0f * s;
+    r.inputH = 22.0f * s;
+    r.inputY = (r.barH - r.inputH) * 0.5f;
+    r.inputW = std::max(40.0f * s, r.clearX - r.inputX - 4.0f * s);
     return r;
 }
 
-ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY, float topOffset) {
+ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY, float topOffset, float dpiScale) {
+    float s = std::clamp(dpiScale, 1.0f, 3.0f);
     ThumbScrollbarRects out{};
     float clampedTop = std::clamp(topOffset, 0.0f, (float)std::max(0, viewH));
     float visH = (float)viewH - clampedTop;
     if (viewW < 64 || visH < 64.0f || totalH <= (float)viewH + 1.0f) return out;
     out.visible = true;
-    out.barW = kThumbScrollbarWidthPx;
+    out.barW = kThumbScrollbarWidthPx * s;
     out.barX = (float)viewW - out.barW;
     out.barY = clampedTop;
     out.barH = visH;
 
-    constexpr float kCapH = 18.0f;
+    float capH = 18.0f * s;
     out.trackX = out.barX;
-    out.trackY = out.barY + kCapH;
+    out.trackY = out.barY + capH;
     out.trackW = out.barW;
-    out.trackH = std::max(20.0f, out.barH - kCapH * 2.0f);
+    out.trackH = std::max(20.0f * s, out.barH - capH * 2.0f);
 
     double maxScroll = std::max(1.0, (double)totalH - (double)viewH);
     double visFrac = std::clamp((double)visH / std::max(1.0, (double)totalH - (double)clampedTop), 0.0, 1.0);
-    out.thumbW = 8.0f;
+    out.thumbW = 8.0f * s;
     out.thumbX = out.barX + (out.barW - out.thumbW) * 0.5f;
-    out.thumbH = std::clamp((float)((double)out.trackH * visFrac), 36.0f, out.trackH);
+    out.thumbH = std::clamp((float)((double)out.trackH * visFrac), 36.0f * s, out.trackH);
     double frac = std::clamp(scrollY / maxScroll, 0.0, 1.0);
     out.thumbY = out.trackY + (float)(frac * (double)(out.trackH - out.thumbH));
     return out;
 }
 
-ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge) {
+ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge, float dpiScale) {
+    float s = std::clamp(dpiScale, 1.0f, 3.0f);
     ScrubBarRects out{};
     if (edge == 1) {
-        // Full-width docked bottom bar (double track height: 24 px inside 54 px bar)
+        // Full-width docked bottom bar (double track height: 24 px inside 54 px bar at 100% DPI)
         out.barX = 0.0f;
-        out.barW = std::max(120.0f, (float)vpW);
-        out.barH = 54.0f;
+        out.barW = std::max(120.0f * s, (float)vpW);
+        out.barH = 54.0f * s;
         out.barY = (float)vpH - out.barH;
-        float labelPad = 56.0f;
+        float labelPad = 56.0f * s;
         out.trackX = out.barX + labelPad;
-        out.trackW = std::max(40.0f, out.barW - labelPad * 2.0f);
-        out.trackH = 24.0f;
+        out.trackW = std::max(40.0f * s, out.barW - labelPad * 2.0f);
+        out.trackH = 24.0f * s;
         out.trackY = out.barY + (out.barH - out.trackH) * 0.5f;
         out.vertical = false;
     } else if (edge == 2 || edge == 3) {
-        // Full-height docked left or right vertical bar (double track width: 24 px inside 54 px bar)
-        out.barW = 54.0f;
-        out.barH = std::max(120.0f, (float)vpH);
+        // Full-height docked left or right vertical bar (double track width: 24 px inside 54 px bar at 100% DPI)
+        out.barW = 54.0f * s;
+        out.barH = std::max(120.0f * s, (float)vpH);
         out.barX = (edge == 2) ? 0.0f : ((float)vpW - out.barW);
         out.barY = 0.0f;
-        float labelPad = 36.0f;
-        out.trackW = 24.0f;
+        float labelPad = 36.0f * s;
+        out.trackW = 24.0f * s;
         out.trackX = out.barX + (out.barW - out.trackW) * 0.5f;
         out.trackY = out.barY + labelPad;
         out.trackH = std::max(40.0f, out.barH - labelPad * 2.0f);
@@ -1774,7 +1842,7 @@ void RendererD3D11::EvictPageKeys(const std::vector<uint64_t>& pageKeys) {
     std::unordered_set<uint64_t> dropSet(pageKeys.begin(), pageKeys.end());
     for (auto it = impl_->tileCache.begin(); it != impl_->tileCache.end(); ) {
         if (dropSet.count(it->first.pageKey) != 0) {
-            impl_->vramUsedBytes -= it->second.vramBytes;
+            impl_->vramUsedBytes = SubtractBytesClamped(impl_->vramUsedBytes, it->second.vramBytes);
             it = impl_->tileCache.erase(it);
         } else {
             ++it;
@@ -1782,17 +1850,48 @@ void RendererD3D11::EvictPageKeys(const std::vector<uint64_t>& pageKeys) {
     }
 }
 
-void RendererD3D11::Resize(int width, int height) {
-    if (!impl_->device || impl_->headless) return;
+void RendererD3D11::SetDpiScale(float scale) {
+    if (!impl_) return;
+    float clamped = std::clamp(scale, 1.0f, 3.0f);
+    if (std::fabs(clamped - impl_->dpiScale) < 0.001f) return;
+    impl_->dpiScale = clamped;
+    impl_->EnsureDpiTextFormats();
+}
+
+float RendererD3D11::DpiScale() const {
+    return impl_ ? impl_->dpiScale : 1.0f;
+}
+
+bool RendererD3D11::Resize(int width, int height, bool& outDeviceLost) {
+    outDeviceLost = false;
+    if (!impl_->device || impl_->headless) return true;
     int nw = std::max(1, width);
     int nh = std::max(1, height);
-    if (nw == impl_->vpW && nh == impl_->vpH) return;
+    if (nw == impl_->vpW && nh == impl_->vpH && impl_->backBufferRtv) return true;
+    int oldW = impl_->vpW;
+    int oldH = impl_->vpH;
+    impl_->ReleaseBackBuffer();
+    HRESULT hr = impl_->swapChain->ResizeBuffers(0, (UINT)nw, (UINT)nh, DXGI_FORMAT_UNKNOWN, 0);
+    if (FAILED(hr)) {
+        impl_->vpW = oldW;
+        impl_->vpH = oldH;
+        outDeviceLost = IsDeviceLostHr(hr);
+        LogFmt(LogLevel::Warn, "SwapChain ResizeBuffers(%dx%d) failed: hr=0x%08lX deviceLost=%d",
+               nw, nh, (unsigned long)hr, outDeviceLost ? 1 : 0);
+        return false;
+    }
+    std::string err;
+    if (!impl_->CreateBackBufferAndD2D(err)) {
+        impl_->vpW = oldW;
+        impl_->vpH = oldH;
+        outDeviceLost = true;
+        LogFmt(LogLevel::Warn, "CreateBackBufferAndD2D after resize(%dx%d) failed: %s",
+               nw, nh, err.c_str());
+        return false;
+    }
     impl_->vpW = nw;
     impl_->vpH = nh;
-    impl_->ReleaseBackBuffer();
-    impl_->swapChain->ResizeBuffers(0, (UINT)nw, (UINT)nh, DXGI_FORMAT_UNKNOWN, 0);
-    std::string err;
-    impl_->CreateBackBufferAndD2D(err);
+    return true;
 }
 
 bool RendererD3D11::RecreateDevice(std::string& errOut) {
@@ -2187,7 +2286,7 @@ bool RendererD3D11::RenderThumbnailGrid(
 
             // Relative subfolder pill on recursive Ctrl+F search matches
             if (!it.subLabel.empty() && impl_->badgeFormat && impl_->d2dBgBrush && impl_->d2dMutedBrush) {
-                float tagH = 18.0f;
+                float tagH = 18.0f * impl_->dpiScale;
                 D2D1_RECT_F tagRc = D2D1::RectF(imgRect.left + 4.0f, imgRect.top + 4.0f,
                                                 imgRect.right - 4.0f, std::min(imgRect.bottom, imgRect.top + 4.0f + tagH));
                 impl_->d2dRt->FillRoundedRectangle(D2D1::RoundedRect(tagRc, 3.0f, 3.0f), impl_->d2dBgBrush.Get());
@@ -2206,7 +2305,8 @@ bool RendererD3D11::RenderThumbnailGrid(
 
         if (impl_->thumbSearchState.visible && items.empty() && !impl_->thumbSearchState.emptyMessage.empty() &&
             impl_->thumbFormat && impl_->d2dMutedBrush) {
-            D2D1_RECT_F empRc = D2D1::RectF(24.0f, kThumbSearchBarHeightPx + 40.0f,
+            float barH = kThumbSearchBarHeightPx * impl_->dpiScale;
+            D2D1_RECT_F empRc = D2D1::RectF(24.0f, barH + 40.0f * impl_->dpiScale,
                                             (float)impl_->vpW - 24.0f, (float)impl_->vpH - 24.0f);
             impl_->d2dRt->DrawText(impl_->thumbSearchState.emptyMessage.c_str(),
                                    (UINT32)impl_->thumbSearchState.emptyMessage.size(),
@@ -2214,7 +2314,7 @@ bool RendererD3D11::RenderThumbnailGrid(
                                    impl_->d2dMutedBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
 
-        float sbTop = impl_->thumbSearchState.visible ? kThumbSearchBarHeightPx : 0.0f;
+        float sbTop = impl_->thumbSearchState.visible ? (kThumbSearchBarHeightPx * impl_->dpiScale) : 0.0f;
         impl_->DrawThumbScrollbarInline(layout.totalH, scrollY, impl_->thumbSbHover, impl_->thumbSbDrag, sbTop);
         impl_->DrawThumbSearchBarInline();
         if (!osdText.empty()) {
@@ -2576,6 +2676,35 @@ int HitTestThumbGrid(const ThumbGridLayout& layout, float clientX, float clientY
         }
     }
     return -1;
+}
+
+// 6. VRAM Accounting & Single-Pass LRU Eviction Helpers
+size_t SubtractBytesClamped(size_t current, size_t delta) {
+    return current - std::min(current, delta);
+}
+
+std::vector<size_t> SelectLruEvictionIndices(
+    const std::vector<std::pair<uint64_t, size_t>>& frameAndBytes,
+    size_t currentBytes,
+    size_t budgetBytes)
+{
+    std::vector<size_t> drop;
+    if (currentBytes <= budgetBytes || frameAndBytes.empty()) return drop;
+    std::vector<size_t> order(frameAndBytes.size());
+    for (size_t i = 0; i < frameAndBytes.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (frameAndBytes[a].first != frameAndBytes[b].first) {
+            return frameAndBytes[a].first < frameAndBytes[b].first;
+        }
+        return a < b;
+    });
+    size_t remaining = currentBytes;
+    for (size_t idx : order) {
+        if (remaining <= budgetBytes) break;
+        drop.push_back(idx);
+        remaining = SubtractBytesClamped(remaining, frameAndBytes[idx].second);
+    }
+    return drop;
 }
 
 } // namespace mm

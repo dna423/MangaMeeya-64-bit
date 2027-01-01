@@ -2,6 +2,7 @@
 #include "app_navigation.h"
 #include "logger.h"
 #include "path_sort.h"
+#include "shell_os.h"
 
 #include <algorithm>
 #include <chrono>
@@ -48,13 +49,26 @@ bool ViewerApp::IsSearchActive() const {
     return search.barOpen && !search.query.empty();
 }
 
+void ViewerApp::RecreateSearchEditFont() {
+    int fontH = -mm::ScalePxForDpi(14, ui.dpi);
+    HFONT newFont = CreateFontW(fontH, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    if (!newFont) return;
+    if (search.editHwnd) {
+        SendMessageW(search.editHwnd, WM_SETFONT, (WPARAM)newFont, TRUE);
+    }
+    if (search.editFont) DeleteObject(search.editFont);
+    search.editFont = newFont;
+}
+
 void ViewerApp::LayoutSearchEditControl() {
     if (!search.editHwnd) return;
     if (!search.barOpen || viewMode == AppViewMode::ImageView) {
         ShowWindow(search.editHwnd, SW_HIDE);
         return;
     }
-    auto r = mm::ComputeThumbSearchBarRects(renderer.ViewportW());
+    auto r = mm::ComputeThumbSearchBarRects(renderer.ViewportW(), renderer.DpiScale());
     MoveWindow(search.editHwnd, (int)r.inputX, (int)r.inputY,
                std::max(40, (int)r.inputW), std::max(18, (int)r.inputH), TRUE);
     ShowWindow(search.editHwnd, SW_SHOW);
@@ -64,9 +78,7 @@ void ViewerApp::OpenSearchBar() {
     if (viewMode == AppViewMode::ImageView) return;
     if (!search.editHwnd) {
         search.editBrush = CreateSolidBrush(RGB(36, 41, 51));
-        search.editFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                     CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        RecreateSearchEditFont();
         search.editHwnd = CreateWindowExW(
             0, L"EDIT", L"",
             WS_CHILD | ES_AUTOHSCROLL | ES_LEFT,
@@ -74,7 +86,7 @@ void ViewerApp::OpenSearchBar() {
             hwnd, (HMENU)(UINT_PTR)IDC_THUMB_SEARCH_EDIT,
             GetModuleHandleW(nullptr), nullptr);
         if (search.editHwnd) {
-            SendMessageW(search.editHwnd, WM_SETFONT, (WPARAM)search.editFont, TRUE);
+            if (search.editFont) SendMessageW(search.editHwnd, WM_SETFONT, (WPARAM)search.editFont, TRUE);
             SendMessageW(search.editHwnd, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(2, 2));
             SetWindowLongPtrW(search.editHwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
             search.origEditProc = reinterpret_cast<WNDPROC>(
@@ -97,13 +109,9 @@ void ViewerApp::OpenSearchBar() {
         if (!search.crawlStarted) {
             StartFavoritesIndexLoadAndReconcile();
         }
-        if (!search.favIndexReady.load(std::memory_order_acquire)) {
-            std::unique_lock<std::mutex> lock(search.favSnapMtx);
-            search.favSnapCv.wait_for(lock, std::chrono::milliseconds(1500), [&]() {
-                return search.favIndexReady.load(std::memory_order_acquire) || !search.crawlStarted;
-            });
+        if (search.favIndexReady.load(std::memory_order_acquire)) {
+            DrainFavoritesIndexSnapshot();
         }
-        DrainFavoritesIndexSnapshot();
     } else if (search.subfolders && viewMode == AppViewMode::FolderThumbs && !thumb.containerView && !search.crawlStarted) {
         StartRecursiveSearchCrawl();
     }
@@ -168,7 +176,6 @@ void ViewerApp::ToggleSearchSubfolders() {
 // 2. Background Recursive Crawl & Persistent Favorites SQLite Index
 void ViewerApp::CancelRecursiveSearchCrawl() {
     search.crawlGen.fetch_add(1, std::memory_order_acq_rel);
-    search.favSnapCv.notify_all();
     if (search.crawlThread.joinable()) search.crawlThread.join();
     {
         std::lock_guard<std::mutex> lock(search.crawlMtx);
@@ -205,7 +212,6 @@ void ViewerApp::StartFavoritesIndexLoadAndReconcile() {
     if (roots.empty()) {
         search.favIndexReady.store(true, std::memory_order_release);
         search.crawlComplete = true;
-        search.favSnapCv.notify_all();
         return;
     }
 
@@ -231,7 +237,6 @@ void ViewerApp::StartFavoritesIndexLoadAndReconcile() {
         auto existingRows = thumbStore.LoadFavoritesIndex(roots);
         if (cancelled()) {
             search.favIndexReady.store(true, std::memory_order_release);
-            search.favSnapCv.notify_all();
             return;
         }
 
@@ -253,7 +258,6 @@ void ViewerApp::StartFavoritesIndexLoadAndReconcile() {
         for (size_t i = 0; i < existingRows.size(); i++) {
             if ((i & 4095u) == 0 && cancelled()) {
                 search.favIndexReady.store(true, std::memory_order_release);
-                search.favSnapCv.notify_all();
                 return;
             }
             const auto& r = existingRows[i];
@@ -313,7 +317,6 @@ void ViewerApp::StartFavoritesIndexLoadAndReconcile() {
             }
             search.favIndexReady.store(true, std::memory_order_release);
         }
-        search.favSnapCv.notify_all();
         if (!cancelled() && hwnd) PostMessageW(hwnd, WM_APP_SEARCH_BATCH, (WPARAM)gen, 2);
 
         // Phase B: Silent background disk reconcile (zero BCrypt hashing, skips offline roots safely!).

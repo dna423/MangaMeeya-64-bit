@@ -60,7 +60,7 @@ struct ScrubBarRects {
     bool vertical = false;
 };
 
-ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge);
+ScrubBarRects ComputeScrubBarRects(int vpW, int vpH, int edge, float dpiScale = 1.0f);
 
 struct D2DAbiStatus {
     bool tested = false;
@@ -119,7 +119,7 @@ struct ThumbSearchBarRects {
     float subX = 0, subY = 0, subW = 0, subH = 0;
 };
 
-ThumbSearchBarRects ComputeThumbSearchBarRects(int viewW);
+ThumbSearchBarRects ComputeThumbSearchBarRects(int viewW, float dpiScale = 1.0f);
 
 struct ThumbScrollbarRects {
     bool visible = false;
@@ -128,7 +128,7 @@ struct ThumbScrollbarRects {
     float thumbX = 0, thumbY = 0, thumbW = 0, thumbH = 0;
 };
 
-ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY, float topOffset = 0.0f);
+ThumbScrollbarRects ComputeThumbScrollbarRects(int viewW, int viewH, float totalH, double scrollY, float topOffset = 0.0f, float dpiScale = 1.0f);
 
 // 2. D3D11 Renderer (DXGI FLIP_DISCARD + Tiled >=16px Real Halo + Cached Lanczos-3 + D2D OSD/Grid)
 class RendererD3D11 {
@@ -152,7 +152,9 @@ public:
     bool IsInitialized() const;
     bool IsUsingWarp() const;
 
-    void Resize(int width, int height);
+    bool Resize(int width, int height, bool& outDeviceLost);
+    void SetDpiScale(float scale);
+    float DpiScale() const;
     int ViewportW() const;
     int ViewportH() const;
 
@@ -301,5 +303,12 @@ ThumbGridLayout ComputeThumbGridLayout(
     int itemCount);
 
 int HitTestThumbGrid(const ThumbGridLayout& layout, float clientX, float clientY, double scrollY);
+
+// 6. VRAM Accounting & Single-Pass LRU Eviction Helpers (shared by renderer and unit tests)
+size_t SubtractBytesClamped(size_t current, size_t delta);
+std::vector<size_t> SelectLruEvictionIndices(
+    const std::vector<std::pair<uint64_t, size_t>>& frameAndBytes,
+    size_t currentBytes,
+    size_t budgetBytes);
 
 } // namespace mm

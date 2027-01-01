@@ -17,7 +17,6 @@
 #include <windows.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -248,7 +247,6 @@ public:
             std::vector<mm::ImeReadingReq> imeReqs;
         };
         std::mutex favSnapMtx;
-        std::condition_variable favSnapCv;
         std::unique_ptr<FavIndexSnapshot> pendingFavSnapshot;
         std::atomic<bool> favIndexReady{false};
         std::atomic<bool> imeCacheSeeded{false};
@@ -312,6 +310,11 @@ public:
         POINT lastMouseScreenPt{};
         bool hasLastMouseScreenPt = false;
         double lastMouseMoveSec = 0.0;
+        UINT dpi = 96;
+        bool pendingResize = false;
+        int pendingResizeW = 0;
+        int pendingResizeH = 0;
+        bool inSizeMove = false;
     };
 
     // Hybrid MangaDex/MangaMeeya scrub bar, scrollbar reveal & OSD flash banners
@@ -408,7 +411,7 @@ public:
 
     // 3a. Lifecycle & Workers (src/main.cpp)
     mm::CachePoolConfig MakeCacheConfig() const;
-    void EnsureArchiveInitialized();
+    bool EnsureArchiveInitialized();
     void EnsureThumbStoreOpen();
     void ScheduleLazyThumbStoreOpen();
     void JoinLazyThumbStoreOpen();
@@ -452,6 +455,7 @@ public:
 
     // 3d. Thumbnail Search, Crawl, Favorites SQLite Index & MS-IME (src/app_search.cpp)
     bool IsSearchActive() const;
+    void RecreateSearchEditFont();
     void LayoutSearchEditControl();
     void OpenSearchBar();
     void CloseSearchBar(bool restoreFocus = true);
@@ -470,6 +474,7 @@ public:
     void ApplySearchFilter(bool resetScroll = true);
 
     // 3e. Webtoon, Viewport, Prefetch, Scrub & Render Loop (src/app_webtoon.cpp)
+    void ClearHeldFrame();
     void SnapshotHeldFrame();
     void ApplyScrollConfig();
     void CancelAllScrolls();
@@ -501,6 +506,7 @@ public:
     void StepAnimations(double nowSec);
     void BeginModalAnim();
     void EndModalAnim();
+    void RenderImageViewScene(const mm::RenderSettings& rs, const std::wstring& osd, bool& devLost, bool allowHeldFrame, bool& outUsedHeldFrame);
     void RenderCurrentFrameOnly(double nowSec);
     void FrameTick();
 

@@ -16,7 +16,7 @@ LRESULT HandleMouseMove(ViewerApp& app, HWND hwnd, LPARAM lp);
 LRESULT HandleRButtonDown(ViewerApp& app, HWND hwnd, LPARAM lp);
 LRESULT HandleRButtonUp(ViewerApp& app, LPARAM lp);
 LRESULT HandleXButtonUp(ViewerApp& app, HWND hwnd, LPARAM lp);
-LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp);
+LRESULT HandleMouseWheel(ViewerApp& app, WPARAM wp, LPARAM lp);
 LRESULT HandleKeyDown(ViewerApp& app, WPARAM wp, LPARAM lp);
 LRESULT HandleKeyUp(ViewerApp& app, WPARAM wp);
 

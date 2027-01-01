@@ -97,14 +97,18 @@ void ViewerApp::ScheduleThumbArchivePreloads() {
 
 void ViewerApp::RecomputeThumbLayout() {
     int vw = renderer.ViewportW();
-    float topOffset = search.barOpen ? mm::kThumbSearchBarHeightPx : 0.0f;
+    float dScale = renderer.DpiScale();
+    float topOffset = search.barOpen ? (mm::kThumbSearchBarHeightPx * dScale) : 0.0f;
+    int labelH = std::max(34, (int)std::lround(34.0f * dScale));
+    int gap = std::max(10, (int)std::lround(10.0f * dScale));
+    int sbW = (int)std::lround(mm::kThumbScrollbarWidthPx * dScale);
     thumb.layout = mm::ComputeThumbGridLayout(
         vw, cfg.thumbColumn,
-        cfg.thumbWidth, cfg.thumbHeight, 34, 10, (int)thumb.items.size());
+        cfg.thumbWidth, cfg.thumbHeight, labelH, gap, (int)thumb.items.size());
     if (thumb.layout.totalH + topOffset > (float)renderer.ViewportH() + 1.0f && vw > 220) {
         thumb.layout = mm::ComputeThumbGridLayout(
-            vw - (int)mm::kThumbScrollbarWidthPx, cfg.thumbColumn,
-            cfg.thumbWidth, cfg.thumbHeight, 34, 10, (int)thumb.items.size());
+            vw - sbW, cfg.thumbColumn,
+            cfg.thumbWidth, cfg.thumbHeight, labelH, gap, (int)thumb.items.size());
     }
     if (topOffset > 0.0f) {
         for (auto& c : thumb.layout.cells) {
@@ -149,7 +153,7 @@ void ViewerApp::EnsureThumbSelectedVisible(bool smooth) {
     double maxY = std::max(0.0, (double)thumb.layout.totalH - vh);
 
     double baseY = (smooth && cfg.thSmoothScroll != 0) ? (thumb.scrollY + thumb.scroller.RemainingY()) : thumb.scrollY;
-    double topPad = search.barOpen ? (double)mm::kThumbSearchBarHeightPx + 4.0 : 4.0;
+    double topPad = search.barOpen ? (double)(mm::kThumbSearchBarHeightPx * renderer.DpiScale()) + 4.0 : 4.0;
     double targetY = baseY;
     if (c.cellY - topPad < baseY) {
         targetY = (double)c.cellY - topPad;
@@ -234,7 +238,7 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
         thumb.enteredFromFavorites = false;
         thumb.favoriteReturnRootNorm.clear();
     }
-    held.valid = false;
+    ClearHeldFrame();
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
     CancelAllScrolls();
@@ -330,7 +334,7 @@ void ViewerApp::EnterFavoritesThumbs(const std::wstring& selectPath) {
     thumb.favoritesView = true;
     thumb.enteredFromFavorites = false;
     thumb.favoriteReturnRootNorm.clear();
-    held.valid = false;
+    ClearHeldFrame();
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
     CancelAllScrolls();
@@ -424,7 +428,7 @@ void ViewerApp::EnterContainerThumbs(const std::wstring& outerArchivePath, const
         EnterFolderThumbs(GetParentDirW(mm::GetOuterDiskFilePath(outerArchivePath)), outerArchivePath);
         return;
     }
-    held.valid = false;
+    ClearHeldFrame();
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
     CancelAllScrolls();
@@ -504,7 +508,7 @@ void ViewerApp::EnterArchiveThumbs() {
     CancelRecursiveSearchCrawl();
     thumb.containerView = false;
     thumb.favoritesView = false;
-    held.valid = false;
+    ClearHeldFrame();
     thumb.scrollBarHover = false;
     thumb.scrollBarDrag = false;
     CancelAllScrolls();

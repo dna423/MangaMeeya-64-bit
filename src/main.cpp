@@ -27,12 +27,16 @@ mm::CachePoolConfig ViewerApp::MakeCacheConfig() const {
     return cc;
 }
 
-void ViewerApp::EnsureArchiveInitialized() {
+bool ViewerApp::EnsureArchiveInitialized() {
     std::lock_guard<std::mutex> lock(archiveInitMtx);
     if (!archive.IsInitialized()) {
         std::string err;
-        archive.Initialize(exeDir, err);
+        if (!archive.Initialize(exeDir, err)) {
+            mm::LogFmt(mm::LogLevel::Error, "ArchiveEngine::Initialize failed: %s", err.c_str());
+            return false;
+        }
     }
+    return true;
 }
 
 void ViewerApp::EnsureThumbStoreOpen() {
@@ -104,9 +108,68 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (!app) return DefWindowProcW(hwnd, msg, wp, lp);
 
     switch (msg) {
-        case WM_SIZE:
-            if (wp != SIZE_MINIMIZED) mm::app::HandleWindowResize(*app, LOWORD(lp), HIWORD(lp));
+        case WM_ENTERSIZEMOVE:
+            app->ui.inSizeMove = true;
             return 0;
+        case WM_EXITSIZEMOVE:
+            app->ui.inSizeMove = false;
+            if (app->ui.pendingResize) {
+                int rw = app->ui.pendingResizeW;
+                int rh = app->ui.pendingResizeH;
+                app->ui.pendingResize = false;
+                mm::app::HandleWindowResize(*app, rw, rh);
+            }
+            return 0;
+        case WM_SIZE:
+            if (wp != SIZE_MINIMIZED) {
+                app->ui.pendingResize = true;
+                app->ui.pendingResizeW = LOWORD(lp);
+                app->ui.pendingResizeH = HIWORD(lp);
+                app->dirty = true;
+            }
+            return 0;
+        case WM_DPICHANGED: {
+            UINT newDpi = HIWORD(wp);
+            if (newDpi == 0) newDpi = mm::GetWindowDpiSafe(hwnd);
+            app->ui.dpi = newDpi;
+            if (lp) {
+                const auto* suggested = reinterpret_cast<const RECT*>(lp);
+                SetWindowPos(hwnd, nullptr,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            app->renderer.SetDpiScale((float)newDpi / 96.0f);
+            app->RecreateSearchEditFont();
+            if (app->viewMode != AppViewMode::ImageView) {
+                app->RecomputeThumbLayout();
+                app->LayoutSearchEditControl();
+            } else if (app->webtoonMode) {
+                app->RecomputeWebtoonLayout(true);
+            } else {
+                app->ClampScroll();
+            }
+            app->dirty = true;
+            return 0;
+        }
+        case WM_DISPLAYCHANGE:
+            app->ui.dpi = mm::GetWindowDpiSafe(hwnd);
+            app->renderer.SetDpiScale((float)app->ui.dpi / 96.0f);
+            if (app->ui.fullscreen) {
+                HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(hm, &mi)) {
+                    SetWindowPos(hwnd, HWND_TOP,
+                                 mi.rcMonitor.left, mi.rcMonitor.top,
+                                 mi.rcMonitor.right - mi.rcMonitor.left,
+                                 mi.rcMonitor.bottom - mi.rcMonitor.top,
+                                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                }
+            }
+            app->dirty = true;
+            break;
         case WM_DROPFILES:        return mm::app::HandleDropFiles(*app, wp);
         case WM_APP_PAGE_DECODED: app->DrainCompletedDecodes(); return 0;
         case WM_APP_THUMB_DECODED:app->DrainCompletedThumbs(); return 0;
@@ -164,8 +227,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 app->OnSearchEditTextChanged();
                 return 0;
             }
-            app->HandleCommand(LOWORD(wp));
-            return 0;
+            if (lp == 0) {
+                app->HandleCommand(LOWORD(wp));
+                return 0;
+            }
+            break;
         case WM_COPYDATA:         return mm::app::HandleCopyData(*app, hwnd, lp);
         case WM_LBUTTONDBLCLK:
         case WM_LBUTTONDOWN:      return mm::app::HandleLButtonDown(*app, hwnd, lp);
@@ -175,7 +241,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONDOWN:      return mm::app::HandleRButtonDown(*app, hwnd, lp);
         case WM_RBUTTONUP:        return mm::app::HandleRButtonUp(*app, lp);
         case WM_XBUTTONUP:        return mm::app::HandleXButtonUp(*app, hwnd, lp);
-        case WM_MOUSEWHEEL:       return mm::app::HandleMouseWheel(*app, wp);
+        case WM_MOUSEWHEEL:       return mm::app::HandleMouseWheel(*app, wp, lp);
         case WM_ENTERMENULOOP:    app->ui.inMenuLoop = true; app->SetCursorHidden(false); app->BeginModalAnim(); return 0;
         case WM_EXITMENULOOP:     app->ui.inMenuLoop = false; app->EndModalAnim(); app->ResetCursorIdleTimer(); return 0;
         case WM_TIMER:
@@ -367,7 +433,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
                     cds.dwData = kCopyDataOpenTag;
                     cds.cbData = (DWORD)((payload.size() + 1) * sizeof(wchar_t));
                     cds.lpData = (void*)payload.c_str();
-                    SendMessageW(existing, WM_COPYDATA, 0, (LPARAM)&cds);
+                    DWORD_PTR copyRes = 0;
+                    SendMessageTimeoutW(existing, WM_COPYDATA, 0, (LPARAM)&cds,
+                                        SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &copyRes);
                 } else {
                     if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
                     SetForegroundWindow(existing);
@@ -444,7 +512,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         return 1;
     }
     app.hwnd = hwnd;
+    app.ui.dpi = mm::GetWindowDpiSafe(hwnd);
     DragAcceptFiles(hwnd, TRUE);
+    {
+        using ChangeFilterExFn = BOOL(WINAPI*)(HWND, UINT, DWORD, void*);
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        auto filterFn = u32 ? reinterpret_cast<ChangeFilterExFn>(GetProcAddress(u32, "ChangeWindowMessageFilterEx")) : nullptr;
+        if (filterFn) {
+            constexpr DWORD kMsgFltAllow = 1; // MSGFLT_ALLOW
+            filterFn(hwnd, WM_COPYDATA, kMsgFltAllow, nullptr);
+            filterFn(hwnd, WM_DROPFILES, kMsgFltAllow, nullptr);
+            filterFn(hwnd, 0x0049u /* WM_COPYGLOBALDATA */, kMsgFltAllow, nullptr);
+        }
+    }
     if (app.diag.profileStartup) profMark("window_class_menu_create");
 
     // Join device thread on main thread before binding HWND swap chain
@@ -475,6 +555,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         MessageBoxA(hwnd, err.c_str(), "MangaMeeyaX64 - D3D11 Attach Error", MB_ICONERROR);
         return 2;
     }
+    app.renderer.SetDpiScale((float)app.ui.dpi / 96.0f);
     if (app.diag.profileStartup) profMark("renderer_attach_window");
     if (app.diag.smokeTest) app.renderer.SetDiagCaptureEnabled(true);
 

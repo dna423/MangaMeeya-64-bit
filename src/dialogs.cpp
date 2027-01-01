@@ -25,8 +25,8 @@ void EnsureCommonControls() {
     }
 }
 
-HFONT CreateUiFont(int ptHeight, bool bold = false) {
-    return CreateFontW(-ptHeight, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+HFONT CreateUiFont(int ptHeight, bool bold = false, unsigned int dpi = 96) {
+    return CreateFontW(-ScalePxForDpi(ptHeight, dpi), 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Yu Gothic UI");
 }
@@ -257,6 +257,7 @@ struct SettingsState {
     int scrollProfile = 0;
     int activeTab = 0;
     int capturingKeyIdx = -1;
+    unsigned int dpi = 96;
     HWND hwnd = nullptr;
     HWND tab = nullptr;
     HWND scrollTab = nullptr;
@@ -529,10 +530,10 @@ void AddTooltipW(HWND tt, HWND dlg, HWND target, const wchar_t* text) {
     }
 }
 
-HWND AddHelpBadge(HWND parent, HWND tt, HFONT boldFont, int x, int y, const wchar_t* tip) {
+HWND AddHelpBadge(HWND parent, HWND tt, HFONT boldFont, int x, int y, const wchar_t* tip, unsigned int dpi = 96) {
     HWND b = CreateWindowExW(0, L"STATIC", L"(?)",
                              WS_CHILD | WS_VISIBLE | SS_NOTIFY,
-                             x, y, 22, 18, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+                             x, y, ScalePxForDpi(22, dpi), ScalePxForDpi(18, dpi), parent, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (b && boldFont) SendMessageW(b, WM_SETFONT, (WPARAM)boldFont, TRUE);
     AddTooltipW(tt, parent, b, tip);
     return b;
@@ -559,7 +560,7 @@ HWND AddTabCtrl(SettingsState& st, int tabIdx, HFONT font, const wchar_t* cls, c
 }
 
 HWND AddTabHelpBadge(SettingsState& st, int tabIdx, HFONT boldFont, int x, int y, const wchar_t* tip) {
-    HWND b = AddHelpBadge(st.hwnd, st.tooltip, boldFont, x, y, tip);
+    HWND b = AddHelpBadge(st.hwnd, st.tooltip, boldFont, x, y, tip, st.dpi);
     if (b && tabIdx >= 0 && tabIdx < kSettingsTabCount) st.tabCtrls[tabIdx].push_back(b);
     return b;
 }
@@ -760,7 +761,10 @@ void ShowImagePropertiesDialog(void* hwndOwner, const ImagePropsInfo& info) {
         registered = true;
     }
 
-    int W = 620, H = 370;
+    unsigned int dpi = GetWindowDpiSafe(hwndOwner);
+    auto S = [dpi](int v) { return ScalePxForDpi(v, dpi); };
+
+    int W = S(620), H = S(370);
     int X = 100, Y = 100;
     CenterOverOwner((HWND)hwndOwner, W, H, X, Y);
     HWND dlg = CreateWindowExW(
@@ -769,24 +773,29 @@ void ShowImagePropertiesDialog(void* hwndOwner, const ImagePropsInfo& info) {
         (HWND)hwndOwner, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!dlg) return;
 
+    RECT cli{};
+    GetClientRect(dlg, &cli);
+    int cw = cli.right - cli.left;
+    int ch = cli.bottom - cli.top;
+
     PropsState st;
     st.info = &info;
     SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)&st);
 
-    HFONT font = CreateUiFont(15, false);
+    HFONT font = CreateUiFont(15, false, dpi);
     HWND lv = CreateWindowExW(
         WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOSORTHEADER | LVS_SINGLESEL | WS_TABSTOP,
-        12, 12, W - 40, H - 96, dlg, (HMENU)(intptr_t)IDC_PROPS_LIST, GetModuleHandleW(nullptr), nullptr);
+        S(12), S(12), cw - S(24), ch - S(64), dlg, (HMENU)(intptr_t)IDC_PROPS_LIST, GetModuleHandleW(nullptr), nullptr);
     SendMessageW(lv, WM_SETFONT, (WPARAM)font, TRUE);
     ListView_SetExtendedListViewStyle(lv, LVS_EX_GRIDLINES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
 
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH;
-    col.cx = 140;
+    col.cx = S(140);
     col.pszText = const_cast<wchar_t*>(L"Property");
     SendMessageW(lv, LVM_INSERTCOLUMNW, 0, (LPARAM)&col);
-    col.cx = W - 188;
+    col.cx = std::max(S(180), cw - S(24) - S(144));
     col.pszText = const_cast<wchar_t*>(L"Value");
     SendMessageW(lv, LVM_INSERTCOLUMNW, 1, (LPARAM)&col);
 
@@ -815,9 +824,9 @@ void ShowImagePropertiesDialog(void* hwndOwner, const ImagePropsInfo& info) {
     AddLvRow(lv, r++, L"Loading Time", timeBuf);
     AddLvRow(lv, r++, L"Container", info.archiveLabel);
 
-    AddCtrl(dlg, font, L"BUTTON", L"Copy Name", BS_PUSHBUTTON | WS_TABSTOP, 12, H - 72, 110, 28, IDC_PROPS_COPY_NAME);
-    AddCtrl(dlg, font, L"BUTTON", L"Copy Path", BS_PUSHBUTTON | WS_TABSTOP, 130, H - 72, 110, 28, IDC_PROPS_COPY_PATH);
-    AddCtrl(dlg, font, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, W - 128, H - 72, 100, 28, IDC_PROPS_OK);
+    AddCtrl(dlg, font, L"BUTTON", L"Copy Name", BS_PUSHBUTTON | WS_TABSTOP, S(12), ch - S(40), S(110), S(28), IDC_PROPS_COPY_NAME);
+    AddCtrl(dlg, font, L"BUTTON", L"Copy Path", BS_PUSHBUTTON | WS_TABSTOP, S(130), ch - S(40), S(110), S(28), IDC_PROPS_COPY_PATH);
+    AddCtrl(dlg, font, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, cw - S(112), ch - S(40), S(100), S(28), IDC_PROPS_OK);
 
     RunModalLoop((HWND)hwndOwner, dlg, st.done);
     DeleteObject(font);
@@ -838,7 +847,10 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         registered = true;
     }
 
-    int W = 680, H = 660;
+    unsigned int dpi = GetWindowDpiSafe(hwndOwner);
+    auto S = [dpi](int v) { return ScalePxForDpi(v, dpi); };
+
+    int W = S(680), H = S(660);
     int X = 100, Y = 80;
     CenterOverOwner((HWND)hwndOwner, W, H, X, Y);
     HWND dlg = CreateWindowExW(
@@ -853,6 +865,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     int CH = cli.bottom - cli.top;
 
     SettingsState st;
+    st.dpi = dpi;
     st.hwnd = dlg;
     st.working = cfg;
     st.configPath = activeConfigPath;
@@ -871,19 +884,19 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
                               dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (tt) {
         SetWindowPos(tt, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, 380);
+        SendMessageW(tt, TTM_SETMAXTIPWIDTH, 0, S(380));
         SendMessageW(tt, TTM_SETDELAYTIME, TTDT_INITIAL, 120);
         SendMessageW(tt, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
         SendMessageW(tt, TTM_ACTIVATE, TRUE, 0);
     }
     st.tooltip = tt;
 
-    HFONT font = CreateUiFont(14, false);
-    HFONT bold = CreateUiFont(14, true);
+    HFONT font = CreateUiFont(14, false, dpi);
+    HFONT bold = CreateUiFont(14, true, dpi);
 
     HWND tab = CreateWindowExW(0, WC_TABCONTROLW, L"",
                                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
-                               12, 10, CW - 24, CH - 62, dlg, (HMENU)(intptr_t)IDC_S_TAB,
+                               S(12), S(10), CW - S(24), CH - S(62), dlg, (HMENU)(intptr_t)IDC_S_TAB,
                                GetModuleHandleW(nullptr), nullptr);
     SendMessageW(tab, WM_SETFONT, (WPARAM)bold, TRUE);
     st.tab = tab;
@@ -898,30 +911,30 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
         SendMessageW(tab, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&tie);
     }
 
-    RECT pageRc = { 12, 10, 12 + (CW - 24), 10 + (CH - 62) };
+    RECT pageRc = { S(12), S(10), S(12) + (CW - S(24)), S(10) + (CH - S(62)) };
     TabCtrl_AdjustRect(tab, FALSE, &pageRc);
-    int px = pageRc.left + 8;
-    int py = pageRc.top + 8;
-    int pw = (pageRc.right - pageRc.left) - 16;
+    int px = pageRc.left + S(8);
+    int py = pageRc.top + S(8);
+    int pw = (pageRc.right - pageRc.left) - S(16);
 
     // --- Tab 0: General (Viewport & Display + Multiple Instances) ---
-    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport && Display", BS_GROUPBOX, px, py, pw, 396);
-    int gx = px + 18, gy = py + 30;
-    AddTabCtrl(st, 0, font, L"STATIC", L"Scale mode:", 0, gx, gy, 130, 20);
-    HWND cbScale = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_SCALE);
+    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport && Display", BS_GROUPBOX, px, py, pw, S(396));
+    int gx = px + S(18), gy = py + S(30);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Scale mode:", 0, gx, gy, S(130), S(20));
+    HWND cbScale = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + S(140), gy - S(4), S(210), S(120), IDC_S_SCALE);
     SendMessageW(cbScale, CB_ADDSTRING, 0, (LPARAM)L"Original (100%)");
     SendMessageW(cbScale, CB_ADDSTRING, 0, (LPARAM)L"Fit Width");
     SendMessageW(cbScale, CB_ADDSTRING, 0, (LPARAM)L"Fit Window");
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"STATIC", L"Reading direction:", 0, gx, gy, 130, 20);
-    HWND cbOri = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_ORIGIN);
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Reading direction:", 0, gx, gy, S(130), S(20));
+    HWND cbOri = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + S(140), gy - S(4), S(210), S(120), IDC_S_ORIGIN);
     SendMessageW(cbOri, CB_ADDSTRING, 0, (LPARAM)L"Top-Left (LTR)");
     SendMessageW(cbOri, CB_ADDSTRING, 0, (LPARAM)L"Top-Right (RTL)");
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"STATIC", L"Viewing position:", 0, gx, gy, 130, 20);
-    HWND cbVp = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 240, 200, IDC_S_VIEWPOS);
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Viewing position:", 0, gx, gy, S(130), S(20));
+    HWND cbVp = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + S(140), gy - S(4), S(240), S(200), IDC_S_VIEWPOS);
     SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Reading-Direction Dependent");
     SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Left");
     SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Right");
@@ -929,51 +942,51 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Vertically");
     SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Center Middle");
     SendMessageW(cbVp, CB_ADDSTRING, 0, (LPARAM)L"Pan Lock (hold last position)");
-    AddTabHelpBadge(st, 0, bold, gx + 388, gy,
+    AddTabHelpBadge(st, 0, bold, gx + S(388), gy,
                     L"Where each newly opened page starts scrolled. Center Horizontally (default) centers wide spreads while keeping portrait pages at the top. Pan Lock keeps the previous page's relative scroll %.");
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page Spread Mode (D)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 290, 22, IDC_S_TWOPAGE);
-    AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page RTL (Right = First)", BS_AUTOCHECKBOX | WS_TABSTOP, gx + 300, gy, 270, 22, IDC_S_TWOPAGE_RTL);
-    gy += 28;
-    AddTabCtrl(st, 0, font, L"BUTTON", L"Cover Page Alone in Spread", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 290, 22, IDC_S_COVER_SINGLE);
-    AddTabCtrl(st, 0, font, L"BUTTON", L"Show Archive Name Overlay (5s)", BS_AUTOCHECKBOX | WS_TABSTOP, gx + 300, gy, 270, 22, IDC_S_SHOW_OSD);
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page Spread Mode (D)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, S(290), S(22), IDC_S_TWOPAGE);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Two-Page RTL (Right = First)", BS_AUTOCHECKBOX | WS_TABSTOP, gx + S(300), gy, S(270), S(22), IDC_S_TWOPAGE_RTL);
+    gy += S(28);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Cover Page Alone in Spread", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, S(290), S(22), IDC_S_COVER_SINGLE);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Show Archive Name Overlay (5s)", BS_AUTOCHECKBOX | WS_TABSTOP, gx + S(300), gy, S(270), S(22), IDC_S_SHOW_OSD);
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"STATIC", L"Overlay font px:", 0, gx, gy, 130, 20);
-    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + 140, gy - 3, 72, 24, IDC_S_OSD_FONT);
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Overlay font px:", 0, gx, gy, S(130), S(20));
+    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + S(140), gy - S(3), S(72), S(24), IDC_S_OSD_FONT);
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"STATIC", L"Anti-ring (0.0-1.0):", 0, gx, gy, 130, 20);
-    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + 140, gy - 3, 72, 24, IDC_S_ANTIRING);
-    AddTabHelpBadge(st, 0, bold, gx + 220, gy,
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Anti-ring (0.0-1.0):", 0, gx, gy, S(130), S(20));
+    AddTabCtrl(st, 0, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, gx + S(140), gy - S(3), S(72), S(24), IDC_S_ANTIRING);
+    AddTabHelpBadge(st, 0, bold, gx + S(220), gy,
                     L"Anti-ringing strength (0.00 to 1.00) when resizing with Lanczos-3. "
                     L"Suppresses bright white halos around crisp black manga ink lines. "
                     L"Keep at 1.00 for clean ink; lower toward 0.00 for slightly sharper edges with more ringing.");
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"BUTTON", L"Linear-Light Lanczos-3 (L)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 230, 22, IDC_S_LINEAR);
-    AddTabHelpBadge(st, 0, bold, gx + 236, gy + 1,
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Linear-Light Lanczos-3 (L)", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, S(230), S(22), IDC_S_LINEAR);
+    AddTabHelpBadge(st, 0, bold, gx + S(236), gy + S(1),
                     L"Resizes manga halftones in true linear brightness so gray screentones don't turn dark or muddy.");
 
-    gy += 34;
-    AddTabCtrl(st, 0, font, L"STATIC", L"Jump/scrub bar:", 0, gx, gy, 130, 20);
-    HWND cbScrub = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 160, 120, IDC_S_SCRUB_EDGE);
+    gy += S(34);
+    AddTabCtrl(st, 0, font, L"STATIC", L"Jump/scrub bar:", 0, gx, gy, S(130), S(20));
+    HWND cbScrub = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + S(140), gy - S(4), S(160), S(120), IDC_S_SCRUB_EDGE);
     SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Off");
     SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Bottom");
     SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Left");
     SendMessageW(cbScrub, CB_ADDSTRING, 0, (LPARAM)L"Right");
-    AddTabHelpBadge(st, 0, bold, gx + 310, gy,
+    AddTabHelpBadge(st, 0, bold, gx + S(310), gy,
                     L"Auto-hiding page/progress bar (hover near the chosen edge to reveal, click or hold-drag to scrub).");
 
-    gy += 40;
-    AddTabCtrl(st, 0, font, L"BUTTON", L"Allow Multiple Instances", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, 240, 22, IDC_S_MULTI_INST);
-    AddTabHelpBadge(st, 0, bold, gx + 246, gy + 1,
+    gy += S(40);
+    AddTabCtrl(st, 0, font, L"BUTTON", L"Allow Multiple Instances", BS_AUTOCHECKBOX | WS_TABSTOP, gx, gy, S(240), S(22), IDC_S_MULTI_INST);
+    AddTabHelpBadge(st, 0, bold, gx + S(246), gy + S(1),
                     L"When unchecked, opening another file/archive reuses this window instead of spawning a second MangaMeeyaX64 process.");
 
     // --- Tab 1: Smooth Scroll (with inner Normal / Webtoon / Thumbnails profile tabs) ---
     HWND sTab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_TABSTOP,
-                                px, py, pw, 372, dlg, (HMENU)(intptr_t)IDC_S_SCROLL_TAB,
+                                px, py, pw, S(372), dlg, (HMENU)(intptr_t)IDC_S_SCROLL_TAB,
                                 GetModuleHandleW(nullptr), nullptr);
     SendMessageW(sTab, WM_SETFONT, (WPARAM)bold, TRUE);
     TCITEMW sti{};
@@ -986,208 +999,208 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     st.scrollTab = sTab;
     st.tabCtrls[1].push_back(sTab);
 
-    int sx = px + 20, sy = py + 44;
-    AddTabCtrl(st, 1, font, L"BUTTON", L"Smooth Scroll Enabled", BS_AUTOCHECKBOX | WS_TABSTOP, sx, sy, 230, 22, IDC_S_SMOOTH);
-    AddTabHelpBadge(st, 1, bold, sx + 238, sy + 1,
+    int sx = px + S(20), sy = py + S(44);
+    AddTabCtrl(st, 1, font, L"BUTTON", L"Smooth Scroll Enabled", BS_AUTOCHECKBOX | WS_TABSTOP, sx, sy, S(230), S(22), IDC_S_SMOOTH);
+    AddTabHelpBadge(st, 1, bold, sx + S(238), sy + S(1),
                     L"Each tab (Normal, Webtoon, Thumbnails) stores its own independent scroll speed and feel. "
                     L"Arrow keys in Thumbnails move selection, so only Wheel/Accel/Max speed apply there.");
 
-    sy += 34;
-    AddTabCtrl(st, 1, font, L"STATIC", L"Accel (px/s^2):", 0, sx, sy, 140, 20);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 110, 24, IDC_S_ACCEL);
+    sy += S(34);
+    AddTabCtrl(st, 1, font, L"STATIC", L"Accel (px/s^2):", 0, sx, sy, S(140), S(20));
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(150), sy - S(3), S(110), S(24), IDC_S_ACCEL);
 
-    sy += 34;
-    AddTabCtrl(st, 1, font, L"STATIC", L"Max speed (0=off):", 0, sx, sy, 140, 20);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 110, 24, IDC_S_MAXSPD);
-    AddTabHelpBadge(st, 1, bold, sx + 268, sy,
+    sy += S(34);
+    AddTabCtrl(st, 1, font, L"STATIC", L"Max speed (0=off):", 0, sx, sy, S(140), S(20));
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(150), sy - S(3), S(110), S(24), IDC_S_MAXSPD);
+    AddTabHelpBadge(st, 1, bold, sx + S(268), sy,
                     L"Peak scroll velocity in pixels/sec (0 = uncapped). Also caps Hold-to-Scroll speed when Hold-to-Scroll is enabled.");
 
-    sy += 34;
-    AddTabCtrl(st, 1, font, L"STATIC", L"Scroll unit:", 0, sx, sy, 140, 20);
-    HWND cbUnit = AddTabCtrl(st, 1, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, sx + 150, sy - 4, 180, 120, IDC_S_SCROLLUNIT);
+    sy += S(34);
+    AddTabCtrl(st, 1, font, L"STATIC", L"Scroll unit:", 0, sx, sy, S(140), S(20));
+    HWND cbUnit = AddTabCtrl(st, 1, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, sx + S(150), sy - S(4), S(180), S(120), IDC_S_SCROLLUNIT);
     SendMessageW(cbUnit, CB_ADDSTRING, 0, (LPARAM)L"% of Viewport");
     SendMessageW(cbUnit, CB_ADDSTRING, 0, (LPARAM)L"% of Image");
     SendMessageW(cbUnit, CB_ADDSTRING, 0, (LPARAM)L"Literal Pixels");
-    AddTabHelpBadge(st, 1, bold, sx + 340, sy,
+    AddTabHelpBadge(st, 1, bold, sx + S(340), sy,
                     L"% of Viewport = fraction of screen height. % of Image = fraction of whole page. Literal Pixels = exact pixel jump.");
 
-    sy += 36;
-    AddTabCtrl(st, 1, font, L"STATIC", L"Key V / H / Wheel:", 0, sx, sy, 140, 20);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 56, 24, IDC_S_KEYV);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 214, sy - 3, 56, 24, IDC_S_KEYH);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 278, sy - 3, 56, 24, IDC_S_WHEELV);
-    AddTabHelpBadge(st, 1, bold, sx + 344, sy,
+    sy += S(36);
+    AddTabCtrl(st, 1, font, L"STATIC", L"Key V / H / Wheel:", 0, sx, sy, S(140), S(20));
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(150), sy - S(3), S(56), S(24), IDC_S_KEYV);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(214), sy - S(3), S(56), S(24), IDC_S_KEYH);
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(278), sy - S(3), S(56), S(24), IDC_S_WHEELV);
+    AddTabHelpBadge(st, 1, bold, sx + S(344), sy,
                     L"How far each tap scrolls (using Scroll unit above):\n"
                     L"- Key V = Up / Down arrow keys\n"
                     L"- Key H = Left / Right arrows (when zoomed wider than the window)\n"
                     L"- Wheel = mouse wheel notch");
 
-    sy += 38;
-    AddTabCtrl(st, 1, font, L"BUTTON", L"Hold-to-Scroll (Override Windows)", BS_AUTOCHECKBOX | WS_TABSTOP, sx, sy, 265, 22, IDC_S_HOLDEN);
-    AddTabHelpBadge(st, 1, bold, sx + 272, sy + 1,
+    sy += S(38);
+    AddTabCtrl(st, 1, font, L"BUTTON", L"Hold-to-Scroll (Override Windows)", BS_AUTOCHECKBOX | WS_TABSTOP, sx, sy, S(265), S(22), IDC_S_HOLDEN);
+    AddTabHelpBadge(st, 1, bold, sx + S(272), sy + S(1),
                     L"Replaces Windows' built-in key-repeat pause when holding arrow keys. "
                     L"Speed smoothly ramps up to Hold speed, always capped by Max speed (if > 0).");
 
-    sy += 32;
-    AddTabCtrl(st, 1, font, L"STATIC", L"Hold delay (ms):", 0, sx, sy, 140, 20);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 86, 24, IDC_S_HOLDDELAY);
+    sy += S(32);
+    AddTabCtrl(st, 1, font, L"STATIC", L"Hold delay (ms):", 0, sx, sy, S(140), S(20));
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(150), sy - S(3), S(86), S(24), IDC_S_HOLDDELAY);
 
-    sy += 32;
-    AddTabCtrl(st, 1, font, L"STATIC", L"Hold speed (px/s):", 0, sx, sy, 140, 20);
-    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + 150, sy - 3, 86, 24, IDC_S_HOLDSPD);
-    AddTabHelpBadge(st, 1, bold, sx + 246, sy,
+    sy += S(32);
+    AddTabCtrl(st, 1, font, L"STATIC", L"Hold speed (px/s):", 0, sx, sy, S(140), S(20));
+    AddTabCtrl(st, 1, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, sx + S(150), sy - S(3), S(86), S(24), IDC_S_HOLDSPD);
+    AddTabHelpBadge(st, 1, bold, sx + S(246), sy,
                     L"Target pixels/sec while holding an arrow key with Hold-to-Scroll enabled. Automatically capped by Max speed when Max speed > 0.");
 
     // --- Tab 2: Webtoon ---
-    AddTabCtrl(st, 2, bold, L"BUTTON", L"Webtoon Strip Mode (W)", BS_GROUPBOX, px, py, pw, 220);
-    int wx = px + 18, wy = py + 34;
-    AddTabCtrl(st, 2, font, L"STATIC", L"Auto-detect ratio (0=off):", 0, wx, wy, 175, 20);
-    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + 185, wy - 3, 86, 24, IDC_S_WTRATIO);
-    AddTabHelpBadge(st, 2, bold, wx + 281, wy,
+    AddTabCtrl(st, 2, bold, L"BUTTON", L"Webtoon Strip Mode (W)", BS_GROUPBOX, px, py, pw, S(220));
+    int wx = px + S(18), wy = py + S(34);
+    AddTabCtrl(st, 2, font, L"STATIC", L"Auto-detect ratio (0=off):", 0, wx, wy, S(175), S(20));
+    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + S(185), wy - S(3), S(86), S(24), IDC_S_WTRATIO);
+    AddTabHelpBadge(st, 2, bold, wx + S(281), wy,
                     L"If a page is tall and skinny (height / width >= this number), Webtoon vertical strip mode turns on automatically. Set 0 to disable.");
 
-    wy += 38;
-    AddTabCtrl(st, 2, font, L"STATIC", L"Column width (%):", 0, wx, wy, 175, 20);
-    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + 185, wy - 3, 86, 24, IDC_S_WTWIDTH);
-    AddTabHelpBadge(st, 2, bold, wx + 281, wy,
+    wy += S(38);
+    AddTabCtrl(st, 2, font, L"STATIC", L"Column width (%):", 0, wx, wy, S(175), S(20));
+    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + S(185), wy - S(3), S(86), S(24), IDC_S_WTWIDTH);
+    AddTabHelpBadge(st, 2, bold, wx + S(281), wy,
                     L"How wide the strip is compared to your window. 100 = fills screen width; 60-75 = comfy centered column on wide monitors.");
 
-    wy += 38;
-    AddTabCtrl(st, 2, font, L"STATIC", L"Page gap (px):", 0, wx, wy, 175, 20);
-    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + 185, wy - 3, 86, 24, IDC_S_WTGAP);
-    AddTabHelpBadge(st, 2, bold, wx + 281, wy,
+    wy += S(38);
+    AddTabCtrl(st, 2, font, L"STATIC", L"Page gap (px):", 0, wx, wy, S(175), S(20));
+    AddTabCtrl(st, 2, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, wx + S(185), wy - S(3), S(86), S(24), IDC_S_WTGAP);
+    AddTabHelpBadge(st, 2, bold, wx + S(281), wy,
                     L"Empty space between stitched images in Webtoon mode. 0 = images touch seamlessly like one continuous scroll.");
 
-    wy += 46;
+    wy += S(46);
     AddTabCtrl(st, 2, font, L"STATIC",
                L"Tip: Webtoon scroll speed, Max speed, and Hold-to-Scroll are configured under Smooth Scroll -> Webtoon.",
-               0, wx, wy, pw - 36, 36);
+               0, wx, wy, pw - S(36), S(36));
 
     // --- Tab 3: Memory & Thumbnails ---
-    AddTabCtrl(st, 3, bold, L"BUTTON", L"Thumbnails && Memory", BS_GROUPBOX, px, py, pw, 340);
-    int mx = px + 18, my = py + 32;
-    AddTabCtrl(st, 3, font, L"STATIC", L"Grid columns:", 0, mx, my, 175, 20);
-    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THCOLS);
+    AddTabCtrl(st, 3, bold, L"BUTTON", L"Thumbnails && Memory", BS_GROUPBOX, px, py, pw, S(340));
+    int mx = px + S(18), my = py + S(32);
+    AddTabCtrl(st, 3, font, L"STATIC", L"Grid columns:", 0, mx, my, S(175), S(20));
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + S(185), my - S(3), S(86), S(24), IDC_S_THCOLS);
 
-    my += 34;
-    AddTabCtrl(st, 3, font, L"STATIC", L"Thumbnail size (px):", 0, mx, my, 175, 20);
-    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THSIZE);
+    my += S(34);
+    AddTabCtrl(st, 3, font, L"STATIC", L"Thumbnail size (px):", 0, mx, my, S(175), S(20));
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + S(185), my - S(3), S(86), S(24), IDC_S_THSIZE);
 
-    my += 34;
+    my += S(34);
     AddTabCtrl(st, 3, font, L"STATIC", L"Thumbnail scroll feel is configured under Smooth Scroll -> Thumbnails.",
-               0, mx, my, pw - 36, 22);
+               0, mx, my, pw - S(36), S(22));
 
-    my += 34;
-    AddTabCtrl(st, 3, font, L"STATIC", L"Preload pages/zip:", 0, mx, my, 175, 20);
-    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THPRELOAD);
-    AddTabHelpBadge(st, 3, bold, mx + 281, my,
+    my += S(34);
+    AddTabCtrl(st, 3, font, L"STATIC", L"Preload pages/zip:", 0, mx, my, S(175), S(20));
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + S(185), my - S(3), S(86), S(24), IDC_S_THPRELOAD);
+    AddTabHelpBadge(st, 3, bold, mx + S(281), my,
                     L"While browsing thumbnails, quietly pre-loads the cover (Tier-1) and next pages (Tier-2 compressed) of visible zips for instant opening.");
 
-    my += 34;
-    AddTabCtrl(st, 3, font, L"BUTTON", L"Preload parent folder thumbnails", BS_AUTOCHECKBOX | WS_TABSTOP, mx, my, 270, 22, IDC_S_WARMPARENT);
-    AddTabHelpBadge(st, 3, bold, mx + 281, my + 1,
+    my += S(34);
+    AddTabCtrl(st, 3, font, L"BUTTON", L"Preload parent folder thumbnails", BS_AUTOCHECKBOX | WS_TABSTOP, mx, my, S(270), S(22), IDC_S_WARMPARENT);
+    AddTabHelpBadge(st, 3, bold, mx + S(281), my + S(1),
                     L"While reading, quietly caches thumbnails for the parent folder in SQLite so Backspace opens the grid immediately.");
 
-    my += 38;
-    AddTabCtrl(st, 3, font, L"STATIC", L"Tier-1 Decoded (MB):", 0, mx, my, 175, 20);
-    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 96, 24, IDC_S_T1MB);
-    AddTabHelpBadge(st, 3, bold, mx + 291, my,
+    my += S(38);
+    AddTabCtrl(st, 3, font, L"STATIC", L"Tier-1 Decoded (MB):", 0, mx, my, S(175), S(20));
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + S(185), my - S(3), S(96), S(24), IDC_S_T1MB);
+    AddTabHelpBadge(st, 3, bold, mx + S(291), my,
                     L"Regular RAM storing ready-to-draw pages for instant 0 ms flips. Higher = more pages stay instant; lower = less RAM used.");
 
-    my += 34;
-    AddTabCtrl(st, 3, font, L"STATIC", L"Tier-2 Archive (MB):", 0, mx, my, 175, 20);
-    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 96, 24, IDC_S_T2MB);
-    AddTabHelpBadge(st, 3, bold, mx + 291, my,
+    my += S(34);
+    AddTabCtrl(st, 3, font, L"STATIC", L"Tier-2 Archive (MB):", 0, mx, my, S(175), S(20));
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + S(185), my - S(3), S(96), S(24), IDC_S_T2MB);
+    AddTabHelpBadge(st, 3, bold, mx + S(291), my,
                     L"Regular RAM storing raw zipped files (JPG/WebP/PNG) already pulled out of .zip/.7z/.rar so we don't unpack them twice.");
 
-    my += 34;
-    AddTabCtrl(st, 3, font, L"STATIC", L"VRAM Tiles (MB):", 0, mx, my, 175, 20);
-    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 96, 24, IDC_S_VRAMMB);
-    AddTabHelpBadge(st, 3, bold, mx + 291, my,
+    my += S(34);
+    AddTabCtrl(st, 3, font, L"STATIC", L"VRAM Tiles (MB):", 0, mx, my, S(175), S(20));
+    AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + S(185), my - S(3), S(96), S(24), IDC_S_VRAMMB);
+    AddTabHelpBadge(st, 3, bold, mx + S(291), my,
                     L"Graphics card memory holding crisp resized pictures so scrolling stays sharp and shimmer-free.");
 
     // --- Tab 4: Keybinds (26 actions, 2 columns x 13 rows) ---
     AddTabCtrl(st, 4, font, L"STATIC",
                L"Click a key button and press your new shortcut (Esc cancels).\nMouse: L=next, R=prev, X1/X2=menu.",
-               0, px + 4, py + 2, pw - 142, 36);
+               0, px + S(4), py + S(2), pw - S(142), S(36));
     AddTabCtrl(st, 4, font, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
-               px + pw - 130, py + 5, 126, 26, IDC_S_KB_RESET);
+               px + pw - S(130), py + S(5), S(126), S(26), IDC_S_KB_RESET);
 
-    int colW = (pw - 18) / 2;
+    int colW = (pw - S(18)) / 2;
     for (int i = 0; i < kKeybindCount; i++) {
         int col = i / 13;
         int row = i % 13;
-        int bx = px + 4 + col * (colW + 14);
-        int by = py + 46 + row * 30;
-        AddTabCtrl(st, 4, font, L"STATIC", kKeybindFields[i].label, 0, bx, by + 3, 146, 20);
+        int bx = px + S(4) + col * (colW + S(14));
+        int by = py + S(46) + row * S(30);
+        AddTabCtrl(st, 4, font, L"STATIC", kKeybindFields[i].label, 0, bx, by + S(3), S(146), S(20));
         AddTabCtrl(st, 4, font, L"BUTTON", L"", BS_PUSHBUTTON | WS_TABSTOP,
-                   bx + 150, by, 114, 24, IDC_S_KB_BTN_BASE + i);
+                   bx + S(150), by, S(114), S(24), IDC_S_KB_BTN_BASE + i);
         AddTabCtrl(st, 4, font, L"BUTTON", L"x", BS_PUSHBUTTON | WS_TABSTOP,
-                   bx + 268, by, 24, 24, IDC_S_KB_CLR_BASE + i);
+                   bx + S(268), by, S(24), S(24), IDC_S_KB_CLR_BASE + i);
     }
 
     // --- Tab 5: Controller (XInput physics + remappable buttons) ---
-    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings && Sensitivity", BS_GROUPBOX, px, py, pw, 182);
-    int cx = px + 14, cy = py + 24;
-    AddTabCtrl(st, 5, font, L"BUTTON", L"Enable XInput Gamepad", BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, 220, 22, IDC_S_GAMEPAD);
-    AddTabHelpBadge(st, 5, bold, cx + 226, cy + 1,
+    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings && Sensitivity", BS_GROUPBOX, px, py, pw, S(182));
+    int cx = px + S(14), cy = py + S(24);
+    AddTabCtrl(st, 5, font, L"BUTTON", L"Enable XInput Gamepad", BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, S(220), S(22), IDC_S_GAMEPAD);
+    AddTabHelpBadge(st, 5, bold, cx + S(226), cy + S(1),
                     L"Dynamically loads xinput1_4.dll for Xbox / Steam Deck / XInput controllers. Uses 0% CPU when disconnected or unfocused.");
     AddTabCtrl(st, 5, font, L"BUTTON", L"Reset Defaults", BS_PUSHBUTTON | WS_TABSTOP,
-               px + pw - 140, cy - 2, 126, 26, IDC_S_PAD_RESET);
+               px + pw - S(140), cy - S(2), S(126), S(26), IDC_S_PAD_RESET);
 
-    cy += 32;
-    AddTabCtrl(st, 5, font, L"STATIC", L"Stick max speed (px/s):", 0, cx, cy + 2, 152, 20);
-    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 156, cy - 1, 76, 24, IDC_S_PAD_SPD);
-    AddTabCtrl(st, 5, font, L"STATIC", L"Stick accel (px/s^2):", 0, cx + 260, cy + 2, 134, 20);
-    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 400, cy - 1, 86, 24, IDC_S_PAD_ACCEL);
+    cy += S(32);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Stick max speed (px/s):", 0, cx, cy + S(2), S(152), S(20));
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + S(156), cy - S(1), S(76), S(24), IDC_S_PAD_SPD);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Stick accel (px/s^2):", 0, cx + S(260), cy + S(2), S(134), S(20));
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + S(400), cy - S(1), S(86), S(24), IDC_S_PAD_ACCEL);
 
-    cy += 32;
-    AddTabCtrl(st, 5, font, L"STATIC", L"Stick deadzone (0.05-0.55):", 0, cx, cy + 2, 168, 20);
-    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 172, cy - 1, 60, 24, IDC_S_PAD_DZ);
-    AddTabCtrl(st, 5, font, L"STATIC", L"Left stick X:", 0, cx + 260, cy + 2, 96, 20);
-    HWND cbStickX = AddTabCtrl(st, 5, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, cx + 358, cy - 2, 174, 100, IDC_S_PAD_XMODE);
+    cy += S(32);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Stick deadzone (0.05-0.55):", 0, cx, cy + S(2), S(168), S(20));
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + S(172), cy - S(1), S(60), S(24), IDC_S_PAD_DZ);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Left stick X:", 0, cx + S(260), cy + S(2), S(96), S(20));
+    HWND cbStickX = AddTabCtrl(st, 5, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, cx + S(358), cy - S(2), S(174), S(100), IDC_S_PAD_XMODE);
     SendMessageW(cbStickX, CB_ADDSTRING, 0, (LPARAM)L"Prev / Next Page");
     SendMessageW(cbStickX, CB_ADDSTRING, 0, (LPARAM)L"Pan Horizontal");
 
-    cy += 32;
-    AddTabCtrl(st, 5, font, L"STATIC", L"D-Pad step (%):", 0, cx, cy + 2, 112, 20);
-    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 114, cy - 1, 56, 24, IDC_S_PAD_DPAD_PCT);
-    AddTabCtrl(st, 5, font, L"STATIC", L"D-Pad accel:", 0, cx + 190, cy + 2, 92, 20);
-    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 284, cy - 1, 84, 24, IDC_S_PAD_DPAD_ACC);
-    AddTabCtrl(st, 5, font, L"STATIC", L"Max:", 0, cx + 388, cy + 2, 38, 20);
-    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + 428, cy - 1, 84, 24, IDC_S_PAD_DPAD_MAX);
+    cy += S(32);
+    AddTabCtrl(st, 5, font, L"STATIC", L"D-Pad step (%):", 0, cx, cy + S(2), S(112), S(20));
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + S(114), cy - S(1), S(56), S(24), IDC_S_PAD_DPAD_PCT);
+    AddTabCtrl(st, 5, font, L"STATIC", L"D-Pad accel:", 0, cx + S(190), cy + S(2), S(92), S(20));
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + S(284), cy - S(1), S(84), S(24), IDC_S_PAD_DPAD_ACC);
+    AddTabCtrl(st, 5, font, L"STATIC", L"Max:", 0, cx + S(388), cy + S(2), S(38), S(20));
+    AddTabCtrl(st, 5, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, cx + S(428), cy - S(1), S(84), S(24), IDC_S_PAD_DPAD_MAX);
 
-    cy += 30;
+    cy += S(30);
     AddTabCtrl(st, 5, font, L"BUTTON", L"Allow diagonal inputs (D-Pad / Left Stick)",
-               BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, 300, 22, IDC_S_PAD_DIAG);
-    AddTabHelpBadge(st, 5, bold, cx + 306, cy + 1,
+               BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, S(300), S(22), IDC_S_PAD_DIAG);
+    AddTabHelpBadge(st, 5, bold, cx + S(306), cy + S(1),
                     L"Off by default: while holding one direction (e.g. Down), overlapping directions (e.g. Left) "
                     L"are ignored so thumb roll does not flip pages. Enable to allow simultaneous diagonals.");
 
-    int my0 = py + 192;
-    AddTabCtrl(st, 5, bold, L"BUTTON", L"Button Mapping (Image View)", BS_GROUPBOX, px, my0, pw, 250);
-    int pColW = (pw - 24) / 2;
+    int my0 = py + S(192);
+    AddTabCtrl(st, 5, bold, L"BUTTON", L"Button Mapping (Image View)", BS_GROUPBOX, px, my0, pw, S(250));
+    int pColW = (pw - S(24)) / 2;
     for (int i = 0; i < kPadMapCount; i++) {
         int col = i / 7;
         int row = i % 7;
-        int bx = px + 14 + col * (pColW + 8);
-        int by = my0 + 26 + row * 31;
-        AddTabCtrl(st, 5, font, L"STATIC", kPadMapFields[i].label, 0, bx, by + 3, 92, 20);
+        int bx = px + S(14) + col * (pColW + S(8));
+        int by = my0 + S(26) + row * S(31);
+        AddTabCtrl(st, 5, font, L"STATIC", kPadMapFields[i].label, 0, bx, by + S(3), S(92), S(20));
         HWND cb = AddTabCtrl(st, 5, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP,
-                             bx + 96, by - 1, 184, 220, IDC_S_PAD_MAP_BASE + i);
+                             bx + S(96), by - S(1), S(184), S(220), IDC_S_PAD_MAP_BASE + i);
         for (int a = 0; a < kPadActionCount; a++) {
             SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)kPadActionNames[a]);
         }
     }
     AddTabCtrl(st, 5, font, L"STATIC",
                L"Thumbnails: D-Pad always moves selection like arrow keys; A opens, B goes back, LT/RT hops folders. (Steam Deck trackpad = mouse.)",
-               0, px + 6, my0 + 258, pw - 12, 48);
+               0, px + S(6), my0 + S(258), pw - S(12), S(48));
 
     // Bottom buttons (always visible outside tabs)
-    AddCtrl(dlg, font, L"BUTTON", L"Import INI...", BS_PUSHBUTTON | WS_TABSTOP, 12, CH - 42, 110, 30, IDC_S_IMPORT);
-    AddCtrl(dlg, font, L"BUTTON", L"Export INI...", BS_PUSHBUTTON | WS_TABSTOP, 130, CH - 42, 110, 30, IDC_S_EXPORT);
-    AddCtrl(dlg, font, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, CW - 224, CH - 42, 100, 30, IDC_S_OK);
-    AddCtrl(dlg, font, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, CW - 114, CH - 42, 100, 30, IDC_S_CANCEL);
+    AddCtrl(dlg, font, L"BUTTON", L"Import INI...", BS_PUSHBUTTON | WS_TABSTOP, S(12), CH - S(42), S(110), S(30), IDC_S_IMPORT);
+    AddCtrl(dlg, font, L"BUTTON", L"Export INI...", BS_PUSHBUTTON | WS_TABSTOP, S(130), CH - S(42), S(110), S(30), IDC_S_EXPORT);
+    AddCtrl(dlg, font, L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP, CW - S(224), CH - S(42), S(100), S(30), IDC_S_OK);
+    AddCtrl(dlg, font, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, CW - S(114), CH - S(42), S(100), S(30), IDC_S_CANCEL);
 
     // Keep Z-order strictly: [tab controls] > [inner scrollTab] > [outer tab].
     if (st.scrollTab) SetWindowPos(st.scrollTab, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1322,8 +1335,11 @@ bool ShowFileAssociationsDialog(void* hwndOwner, const std::wstring& exePath) {
     st.exePath = exePath;
     st.count = exts.size();
 
-    const int W = 600;
-    const int H = 456;
+    unsigned int dpi = GetWindowDpiSafe(hwndOwner);
+    auto S = [dpi](int v) { return ScalePxForDpi(v, dpi); };
+
+    const int W = S(600);
+    const int H = S(456);
     RECT ownerRc{};
     if (hwndOwner) GetWindowRect((HWND)hwndOwner, &ownerRc);
     else SystemParametersInfoW(SPI_GETWORKAREA, 0, &ownerRc, 0);
@@ -1343,21 +1359,21 @@ bool ShowFileAssociationsDialog(void* hwndOwner, const std::wstring& exePath) {
     int cw = cli.right - cli.left;
     int ch = cli.bottom - cli.top;
 
-    HFONT font = CreateUiFont(14, false);
-    HFONT bold = CreateUiFont(14, true);
+    HFONT font = CreateUiFont(14, false, dpi);
+    HFONT bold = CreateUiFont(14, true, dpi);
 
-    AddCtrl(dlg, bold, L"STATIC", L"Choose image formats to associate with MangaMeeyaX64:", 0, 16, 14, cw - 32, 22);
-    AddCtrl(dlg, font, L"BUTTON", L"Image Extensions", BS_GROUPBOX, 14, 40, cw - 28, 222);
+    AddCtrl(dlg, bold, L"STATIC", L"Choose image formats to associate with MangaMeeyaX64:", 0, S(16), S(14), cw - S(32), S(22));
+    AddCtrl(dlg, font, L"BUTTON", L"Image Extensions", BS_GROUPBOX, S(14), S(40), cw - S(28), S(222));
 
     const int half = (int)((exts.size() + 1) / 2);
-    const int colW = (cw - 64) / 2;
+    const int colW = (cw - S(64)) / 2;
     for (size_t i = 0; i < exts.size(); i++) {
         int col = ((int)i < half) ? 0 : 1;
         int row = ((int)i < half) ? (int)i : ((int)i - half);
-        int cx = (col == 0) ? 28 : (36 + colW);
-        int cy = 66 + row * 23;
+        int cx = (col == 0) ? S(28) : (S(36) + colW);
+        int cy = S(66) + row * S(23);
         AddCtrl(dlg, font, L"BUTTON", exts[i].label.c_str(), BS_AUTOCHECKBOX | WS_TABSTOP,
-                cx, cy, colW, 21, (int)(IDC_A_CHECK_BASE + i));
+                cx, cy, colW, S(21), (int)(IDC_A_CHECK_BASE + i));
         bool isChecked = false;
         for (const auto& cur : current) {
             if (_wcsicmp(cur.c_str(), exts[i].ext.c_str()) == 0) { isChecked = true; break; }
@@ -1369,16 +1385,16 @@ bool ShowFileAssociationsDialog(void* hwndOwner, const std::wstring& exePath) {
             L"Note: Archives (.zip/.rar/.7z/.epub) are excluded — they stay right-click only.\n"
             L"After clicking Apply, click 'Open Default Apps' to jump straight to MangaMeeyaX64's\n"
             L"extension list, or right-click an image -> Open with -> Always.",
-            0, 16, 272, cw - 32, 54);
+            0, S(16), S(272), cw - S(32), S(54));
 
-    int row1Y = ch - 78;
-    int row2Y = ch - 42;
-    AddCtrl(dlg, font, L"BUTTON", L"Select All", BS_PUSHBUTTON | WS_TABSTOP, 14, row1Y, 96, 26, IDC_A_SELECT_ALL);
-    AddCtrl(dlg, font, L"BUTTON", L"Clear All", BS_PUSHBUTTON | WS_TABSTOP, 118, row1Y, 96, 26, IDC_A_CLEAR_ALL);
-    AddCtrl(dlg, font, L"BUTTON", L"Open Default Apps", BS_PUSHBUTTON | WS_TABSTOP, cw - 170, row1Y, 156, 26, IDC_A_DEFAULTAPPS);
+    int row1Y = ch - S(78);
+    int row2Y = ch - S(42);
+    AddCtrl(dlg, font, L"BUTTON", L"Select All", BS_PUSHBUTTON | WS_TABSTOP, S(14), row1Y, S(96), S(26), IDC_A_SELECT_ALL);
+    AddCtrl(dlg, font, L"BUTTON", L"Clear All", BS_PUSHBUTTON | WS_TABSTOP, S(118), row1Y, S(96), S(26), IDC_A_CLEAR_ALL);
+    AddCtrl(dlg, font, L"BUTTON", L"Open Default Apps", BS_PUSHBUTTON | WS_TABSTOP, cw - S(170), row1Y, S(156), S(26), IDC_A_DEFAULTAPPS);
 
-    AddCtrl(dlg, font, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, cw - 216, row2Y, 96, 28, IDC_A_APPLY);
-    AddCtrl(dlg, font, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, cw - 110, row2Y, 96, 28, IDC_A_CANCEL);
+    AddCtrl(dlg, font, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, cw - S(216), row2Y, S(96), S(28), IDC_A_APPLY);
+    AddCtrl(dlg, font, L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, cw - S(110), row2Y, S(96), S(28), IDC_A_CANCEL);
 
     RunModalLoop((HWND)hwndOwner, dlg, st.done);
     DeleteObject(font);

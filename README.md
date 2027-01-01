@@ -51,7 +51,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 
 ## Download & Quick Start
 
-Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.3`)**](../../releases):
+Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.4`)**](../../releases):
 
 1. Extract `MangaMeeyaX64.zip` anywhere.
 2. Run `MangaMeeyaX64.exe`.
@@ -105,11 +105,31 @@ All button mappings and stick/D-Pad speeds are customizable under **Options → 
 
 ## Building from Source
 
-Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). All third-party libraries are linked statically except `7z.dll`:
+Built with **CMake 3.20+**, **Ninja**, **llvm-mingw (clang++ x86_64 UCRT)**, **NASM** (for `libjpeg-turbo` SIMD), and **Meson** (one-time `dav1d` static build). MSVC is not supported (`CMakeLists.txt` fails fast with a clear message). Project/manifest version is `1.40.0` (matching the `v1.4` release train). All third-party libraries are linked statically except `7z.dll`:
 
-- `third_party/zlib`, `third_party/libpng`, `third_party/libjpeg-turbo`, `third_party/libwebp`, `third_party/lcms2`, `third_party/libavif`, `third_party/dav1d`, `third_party/stb`, `third_party/sqlite`, and `third_party/7zip` (headers).
-- Prebuild `libjpeg-turbo` into `build_deps/libjpeg-turbo/libjpeg.a` and `dav1d` into `build_deps/dav1d/src/libdav1d.a`.
-- Run `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel`.
+| Dependency | Directory | Pinned Version |
+| --- | --- | --- |
+| `zlib` | `third_party/zlib` | `1.3.1` |
+| `libpng` | `third_party/libpng` | `1.6.59` |
+| `libjpeg-turbo` | `third_party/libjpeg-turbo` | `3.2.2` |
+| `libwebp` (+ `webpdemux`) | `third_party/libwebp` | `1.6.0` |
+| `lcms2` | `third_party/lcms2` | `2.20` |
+| `libavif` | `third_party/libavif` | `1.2.1` |
+| `dav1d` | `third_party/dav1d` | `1.5.1` |
+| `stb_image` | `third_party/stb` | `v2.34` (`21866938dc82`) |
+| `SQLite` | `third_party/sqlite` | `3.55.0` |
+| 7-Zip SDK (headers) | `third_party/7zip` | `26.06` |
+
+Two-step build from a fresh clone:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup_deps.ps1
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+```
+
+- `scripts/setup_deps.ps1` downloads the pinned releases above into `third_party/`, builds `build_deps/libjpeg-turbo/libjpeg.a` (static with NASM SIMD) and `build_deps/dav1d/src/libdav1d.a` (static via Meson + Ninja), and skips existing deps unless `-Force` is passed.
+- Runtime note: `7z.dll` (x64) is loaded dynamically from the executable directory or `C:\Program Files\7-Zip\7z.dll`.
 - Note: `shaders/lanczos3_dxbc.h` is precompiled from `shaders/lanczos3.hlsl` via `fxc.exe /O3 /Ges`.
 
 *(Third-party source trees and prebuilt binaries are intentionally excluded from this repository to keep it lightweight.)*
