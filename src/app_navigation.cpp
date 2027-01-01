@@ -2639,10 +2639,18 @@ void ViewerApp::ApplySearchFilter(bool resetScroll) {
     RecomputeThumbLayout();
     SyncThumbSelectionFlags();
 
-    // Enqueue ONLY missing thumbnails inside the visible window (never thousands at once!).
+    // Active queries enqueue only the visible window; cleared queries re-enqueue all unloaded cells so scrolling never stalls on "...".
     lastSearchThumbVisStart = -1;
     lastSearchThumbVisEnd = -1;
-    EnsureVisibleSearchThumbsLoaded();
+    if (q.Empty()) {
+        int vs = 0, ve = 0;
+        GetVisibleThumbRange(vs, ve);
+        std::vector<bool> skip(thumbCells.size(), false);
+        for (size_t i = 0; i < thumbCells.size(); i++) skip[i] = (thumbCells[i].frame != nullptr);
+        thumbViewGen = thumbPool.ResetAndEnqueue(thumbItems, cfg.thumbWidth, cfg.thumbHeight, vs, ve, skip);
+    } else {
+        EnsureVisibleSearchThumbsLoaded();
+    }
     double ms = (mm::GetMonotonicTimeSec() - t0) * 1000.0;
     if (!q.Empty()) {
         mm::LogFmt(mm::LogLevel::Info, "SEARCH_FILTER q='%s' hits=%zu total=%zu ms=%.2f",
@@ -2775,9 +2783,26 @@ void ViewerApp::DeleteCurrentTarget() {
                 EnsureThumbStoreOpen();
                 thumbStore.ApplyFavoritesIndexDelta({}, { target });
             }
-            // Re-sync IME reading worker indices if a base item shifted allSearchEntries.
+            // Re-sync IME reading worker indices if a base item shifted allSearchEntries, preserving unresolved crawled reqs.
             if (mapped >= 0) {
-                QueueImeReadingsForBaseItems(imeGen.fetch_add(1, std::memory_order_acq_rel) + 1);
+                uint64_t newImeGen = imeGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                QueueImeReadingsForBaseItems(newImeGen);
+                std::vector<mm::ImeReadingReq> crawlReqs;
+                for (size_t di = 0; di < crawledDirTable.dirs.size(); di++) {
+                    const auto& d = crawledDirTable.dirs[di];
+                    if (d.readingKana.empty() && mm::ContainsKanjiW(d.raw)) {
+                        crawlReqs.push_back({ (int)di, {}, d.raw, true });
+                    }
+                }
+                size_t subCount = std::min(crawledSubEntries.size(), crawledSubItems.size());
+                for (size_t ci = 0; ci < subCount; ci++) {
+                    if (crawledSubEntries[ci].index != -1 &&
+                        crawledSubEntries[ci].nameReadKana.empty() &&
+                        mm::ContainsKanjiW(crawledSubItems[ci].name)) {
+                        crawlReqs.push_back({ -((int)ci + 2), crawledSubItems[ci].name, {}, false });
+                    }
+                }
+                if (!crawlReqs.empty()) imeWorker.Enqueue(newImeGen, std::move(crawlReqs));
             }
             RecomputeThumbLayout();
             SyncThumbSelectionFlags();
