@@ -719,13 +719,24 @@ bool SaveConfigIni(const std::wstring& path, const AppConfig& cfg) {
         out += "item" + std::to_string(i) + "=" + WideToUtf8(cfg.favoritePaths[i]) + "\r\n";
     }
 
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+    std::wstring tmpPath = path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    HANDLE h = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0,
                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
     BOOL ok = WriteFile(h, out.data(), (DWORD)out.size(), &written, nullptr);
+    BOOL flushed = ok ? FlushFileBuffers(h) : FALSE;
     CloseHandle(h);
-    return ok && written == (DWORD)out.size();
+    if (!ok || !flushed || written != (DWORD)out.size()) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool ImportLegacyMangaMeeyaIni(const std::wstring& legacyPath, AppConfig& cfg, std::string& summaryOut) {

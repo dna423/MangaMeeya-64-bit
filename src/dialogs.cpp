@@ -876,7 +876,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     int pw = (pageRc.right - pageRc.left) - 16;
 
     // --- Tab 0: General (Viewport & Display + Multiple Instances) ---
-    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport & Display", BS_GROUPBOX, px, py, pw, 396);
+    AddTabCtrl(st, 0, bold, L"BUTTON", L"Viewport && Display", BS_GROUPBOX, px, py, pw, 396);
     int gx = px + 18, gy = py + 30;
     AddTabCtrl(st, 0, font, L"STATIC", L"Scale mode:", 0, gx, gy, 130, 20);
     HWND cbScale = AddTabCtrl(st, 0, font, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, gx + 140, gy - 4, 210, 120, IDC_S_SCALE);
@@ -1035,7 +1035,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
                0, wx, wy, pw - 36, 36);
 
     // --- Tab 3: Memory & Thumbnails ---
-    AddTabCtrl(st, 3, bold, L"BUTTON", L"Thumbnails & Memory", BS_GROUPBOX, px, py, pw, 340);
+    AddTabCtrl(st, 3, bold, L"BUTTON", L"Thumbnails && Memory", BS_GROUPBOX, px, py, pw, 340);
     int mx = px + 18, my = py + 32;
     AddTabCtrl(st, 3, font, L"STATIC", L"Grid columns:", 0, mx, my, 175, 20);
     AddTabCtrl(st, 3, font, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, mx + 185, my - 3, 86, 24, IDC_S_THCOLS);
@@ -1098,7 +1098,7 @@ bool ShowSettingsDialog(void* hwndOwner, AppConfig& cfg, const std::wstring& act
     }
 
     // --- Tab 5: Controller (XInput physics + remappable buttons) ---
-    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings & Sensitivity", BS_GROUPBOX, px, py, pw, 182);
+    AddTabCtrl(st, 5, bold, L"BUTTON", L"Controller Settings && Sensitivity", BS_GROUPBOX, px, py, pw, 182);
     int cx = px + 14, cy = py + 24;
     AddTabCtrl(st, 5, font, L"BUTTON", L"Enable XInput Gamepad", BS_AUTOCHECKBOX | WS_TABSTOP, cx, cy, 220, 22, IDC_S_GAMEPAD);
     AddTabHelpBadge(st, 5, bold, cx + 226, cy + 1,

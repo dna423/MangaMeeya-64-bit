@@ -924,7 +924,8 @@ struct CachePool::Impl {
                     }
                 }
                 job = std::move(*bestIt);
-                queue.erase(bestIt);
+                if (bestIt != queue.end() - 1) *bestIt = std::move(queue.back());
+                queue.pop_back();
 
                 if (job.jobGen != CurrentGenFor(job.category)) {
                     jobsAborted++;

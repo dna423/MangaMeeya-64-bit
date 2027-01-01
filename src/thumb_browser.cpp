@@ -731,7 +731,8 @@ struct ThumbLoaderPool::Impl {
                     if (it->priority < bestIt->priority) bestIt = it;
                 }
                 job = std::move(*bestIt);
-                queue.erase(bestIt);
+                if (bestIt != queue.end() - 1) *bestIt = std::move(queue.back());
+                queue.pop_back();
             }
 
             if (job.gen != activeGen.load()) continue;

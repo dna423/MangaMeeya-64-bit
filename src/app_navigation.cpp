@@ -1840,44 +1840,6 @@ bool ViewerApp::HopSiblingFolderInThumbs(int delta) {
     return false;
 }
 
-bool ViewerApp::HopParentLevelFolderInThumbs(int delta) {
-    using namespace mm::app;
-    if (viewMode != AppViewMode::FolderThumbs || thumbFolderPath.empty() || delta == 0) return false;
-    std::wstring cur = TrimTrailingSlashesW(thumbFolderPath);
-    std::wstring parent = TrimTrailingSlashesW(GetParentDirW(cur));
-    std::wstring grandparent = TrimTrailingSlashesW(GetParentDirW(parent));
-    if (_wcsicmp(parent.c_str(), cur.c_str()) == 0 ||
-        _wcsicmp(grandparent.c_str(), parent.c_str()) == 0) {
-        FlashOsd(L"No parent folder level", 1.0);
-        return false;
-    }
-    auto parentSiblings = ListSiblingFolders(grandparent);
-    int curIdx = -1;
-    for (size_t i = 0; i < parentSiblings.size(); i++) {
-        if (_wcsicmp(parentSiblings[i].c_str(), parent.c_str()) == 0) {
-            curIdx = (int)i;
-            break;
-        }
-    }
-    int step = (delta > 0) ? 1 : -1;
-    int nextIdx = curIdx + step;
-    if (curIdx < 0 || nextIdx < 0 || nextIdx >= (int)parentSiblings.size()) {
-        FlashOsd(step > 0 ? L"Last parent folder" : L"First parent folder", 1.0);
-        return false;
-    }
-    std::wstring nextParent = parentSiblings[nextIdx];
-    auto children = ListSiblingFolders(nextParent);
-    // Enter first subfolder if the parent collection contains subfolders; otherwise show parent directly.
-    std::wstring target = children.empty() ? nextParent : children[0];
-    EnterFolderThumbs(target, L"");
-    std::wstring label = children.empty()
-        ? GetLeafNameW(nextParent)
-        : (GetLeafNameW(nextParent) + L" \\ " + GetLeafNameW(target));
-    FlashOsd(label, 1.6);
-    mm::LogFmt(mm::LogLevel::Info, "Thumb Ctrl-hop (%d) -> '%s'", step, mm::WideToUtf8(target).c_str());
-    return true;
-}
-
 void ViewerApp::HandleF5() {
     if (viewMode == AppViewMode::ImageView) {
         EnterArchiveThumbs();

@@ -418,7 +418,6 @@ public:
     void OpenSelectedThumbItem();
     void HandleBackspace();
     bool HopSiblingFolderInThumbs(int delta);
-    bool HopParentLevelFolderInThumbs(int delta);
     void HandleF5();
     void DrainCompletedThumbs();
     bool IsSearchActive() const;

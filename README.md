@@ -51,7 +51,7 @@ MangaMeeya remains one of the snappiest manga readers ever built, but the legacy
 
 ## Download & Quick Start
 
-Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.26`)**](../../releases):
+Grab the latest ready-to-run build from [**Releases (`MangaMeeyaX64 v1.27`)**](../../releases):
 
 1. Extract `MangaMeeyaX64.zip` anywhere.
 2. Run `MangaMeeyaX64.exe`.
