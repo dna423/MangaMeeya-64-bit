@@ -474,6 +474,8 @@ public:
     void HandleF5();
     void DrainCompletedThumbs();
     bool IsFavoritePath(const std::wstring& path) const;
+    std::wstring FindHighestFavoriteRootNorm(const std::wstring& path) const;
+    void ReconcileFavoritesAnchorOnHop(const std::wstring& path);
     bool IsPathInsideFavorites(const std::wstring& path) const;
     void ToggleFavoritePath(const std::wstring& path);
     void ToggleFavoriteCurrent();

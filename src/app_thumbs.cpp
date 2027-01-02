@@ -237,9 +237,15 @@ void ViewerApp::EnterFolderThumbs(const std::wstring& folderPath, const std::wst
     thumb.containerView = false;
     thumb.favoritesView = false;
     SetLensActive(false);
-    if (thumb.enteredFromFavorites && !IsSameOrAncestorKey(thumb.favoriteReturnRootNorm, NormalizeFolderKey(folderPath))) {
-        thumb.enteredFromFavorites = false;
-        thumb.favoriteReturnRootNorm.clear();
+    if (thumb.enteredFromFavorites) {
+        std::wstring nextNorm = NormalizeFolderKey(folderPath);
+        bool withinFavRoot = IsSameOrAncestorKey(thumb.favoriteReturnRootNorm, nextNorm) ||
+                             (thumb.favoriteReturnRootNorm.size() == 3 && thumb.favoriteReturnRootNorm[2] == L'\\' &&
+                              nextNorm.size() >= 3 && nextNorm.compare(0, 3, thumb.favoriteReturnRootNorm) == 0);
+        if (!withinFavRoot) {
+            thumb.enteredFromFavorites = false;
+            thumb.favoriteReturnRootNorm.clear();
+        }
     }
     ClearHeldFrame();
     thumb.scrollBarHover = false;
@@ -651,12 +657,14 @@ void ViewerApp::OpenSelectedThumbItem() {
     bool wasFavoritesView = thumb.favoritesView;
     CloseSearchBar(false);
     if (wasFavoritesView) {
-        thumb.enteredFromFavorites = true;
         // OpenPath opens a loose image's parent folder as doc.sourcePath, so anchor return root there.
         std::wstring retRoot = (it.kind == mm::ThumbItemKind::LooseImage)
             ? mm::app::GetParentDirW(it.path)
             : it.path;
-        thumb.favoriteReturnRootNorm = mm::app::NormalizeFolderKey(retRoot);
+        std::wstring favRoot = FindHighestFavoriteRootNorm(retRoot);
+        if (favRoot.empty()) favRoot = mm::app::NormalizeFolderKey(retRoot);
+        thumb.enteredFromFavorites = true;
+        thumb.favoriteReturnRootNorm = std::move(favRoot);
     }
     if (viewMode == AppViewMode::ArchiveThumbs) {
         ReturnToImageView(it.pageIndex >= 0 ? it.pageIndex : thumb.selected);
@@ -751,6 +759,7 @@ bool ViewerApp::HopSiblingFolderInThumbs(int delta) {
     for (int idx = curIdx + step; idx >= 0 && idx < (int)siblings.size() && tries < 12; idx += step) {
         const std::wstring& target = siblings[idx];
         if (IsDirectoryW(target)) {
+            ReconcileFavoritesAnchorOnHop(target);
             EnterFolderThumbs(target, L"");
             if (!thumb.items.empty()) FlashOsd(GetLeafNameW(target), 1.3);
             mm::LogFmt(mm::LogLevel::Info, "Thumb Shift-hop (%d) -> DIR '%s'", step, mm::WideToUtf8(target).c_str());
@@ -758,6 +767,7 @@ bool ViewerApp::HopSiblingFolderInThumbs(int delta) {
         }
         tries++;
         if (OpenPath(target, false, false)) {
+            ReconcileFavoritesAnchorOnHop(doc.sourcePath);
             SchedulePrefetch();
             mm::LogFmt(mm::LogLevel::Info, "Thumb Shift-hop (%d) -> ARC '%s'", step, mm::WideToUtf8(target).c_str());
             return true;
@@ -844,20 +854,38 @@ bool ViewerApp::IsFavoritePath(const std::wstring& path) const {
     return false;
 }
 
-bool ViewerApp::IsPathInsideFavorites(const std::wstring& path) const {
-    if (path.empty()) return false;
+std::wstring ViewerApp::FindHighestFavoriteRootNorm(const std::wstring& path) const {
+    if (path.empty()) return {};
     std::wstring diskPath = mm::GetOuterDiskFilePath(path);
     std::wstring key = mm::app::NormalizeFolderKey(diskPath);
+    if (key.empty()) return {};
+    std::wstring best;
     for (const auto& f : cfg.favoritePaths) {
         std::wstring fKey = mm::app::NormalizeFolderKey(f);
         if (fKey.empty()) continue;
-        if (mm::app::IsSameOrAncestorKey(fKey, key)) return true;
-        if (fKey.size() == 3 && fKey[2] == L'\\' &&
-            key.size() >= 3 && key.compare(0, 3, fKey) == 0) {
-            return true;
+        bool match = mm::app::IsSameOrAncestorKey(fKey, key) ||
+                     (fKey.size() == 3 && fKey[2] == L'\\' &&
+                      key.size() >= 3 && key.compare(0, 3, fKey) == 0);
+        if (match && (best.empty() || fKey.size() < best.size())) {
+            best = std::move(fKey);
         }
     }
-    return false;
+    return best;
+}
+
+void ViewerApp::ReconcileFavoritesAnchorOnHop(const std::wstring& path) {
+    if (!thumb.enteredFromFavorites) return;
+    std::wstring nextRoot = FindHighestFavoriteRootNorm(path);
+    if (!nextRoot.empty()) {
+        thumb.favoriteReturnRootNorm = std::move(nextRoot);
+    } else {
+        thumb.enteredFromFavorites = false;
+        thumb.favoriteReturnRootNorm.clear();
+    }
+}
+
+bool ViewerApp::IsPathInsideFavorites(const std::wstring& path) const {
+    return !FindHighestFavoriteRootNorm(path).empty();
 }
 
 void ViewerApp::ToggleFavoritePath(const std::wstring& rawPath) {
