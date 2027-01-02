@@ -809,6 +809,9 @@ bool ViewerApp::OpenFromPreload(const EarlyPreloadState& pre) {
 bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allowFolderThumbs, bool enterNestedFromOuter) {
     using namespace mm::app;
     if (doc.sourcePath.empty() || delta == 0) return false;
+    bool atFavAnchor = thumb.enteredFromFavorites &&
+                       (NormalizeFolderKey(doc.sourcePath) == thumb.favoriteReturnRootNorm ||
+                        NormalizeFolderKey(mm::GetOuterDiskFilePath(doc.sourcePath)) == thumb.favoriteReturnRootNorm);
     int step = (delta > 0) ? 1 : -1;
     if (viewMode == AppViewMode::ImageView && !webtoonMode) {
         SavePanLockPosition();
@@ -880,12 +883,14 @@ bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allow
             const auto& cand = siblings[idx];
             if (IsDirectoryW(cand) && !mm::FolderHasDirectImages(cand)) {
                 if (!allowFolderThumbs) continue;
+                if (atFavAnchor) thumb.favoriteReturnRootNorm = NormalizeFolderKey(cand);
                 EnterFolderThumbs(cand, L"");
                 if (!thumb.items.empty()) FlashOsd(GetLeafNameW(cand), 1.3);
                 return true;
             }
             tries++;
             if (OpenPath(cand, startAtLastPage, false)) {
+                if (atFavAnchor) thumb.favoriteReturnRootNorm = NormalizeFolderKey(mm::GetOuterDiskFilePath(doc.sourcePath));
                 SchedulePrefetch();
                 return true;
             }
@@ -914,6 +919,7 @@ bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allow
         const auto& cand = siblings[idx];
         if (IsDirectoryW(cand) && !mm::FolderHasDirectImages(cand)) {
             if (!allowFolderThumbs) continue;
+            if (atFavAnchor) thumb.favoriteReturnRootNorm = NormalizeFolderKey(cand);
             EnterFolderThumbs(cand, L"");
             if (!thumb.items.empty()) FlashOsd(GetLeafNameW(cand), 1.3);
             mm::LogFmt(mm::LogLevel::Info, "ImageView Shift-hop (%d) -> DIR '%s'", step, mm::WideToUtf8(cand).c_str());
@@ -921,6 +927,7 @@ bool ViewerApp::OpenSiblingContainer(int delta, bool startAtLastPage, bool allow
         }
         tries++;
         if (OpenPath(cand, startAtLastPage, false)) {
+            if (atFavAnchor) thumb.favoriteReturnRootNorm = NormalizeFolderKey(mm::GetOuterDiskFilePath(doc.sourcePath));
             SchedulePrefetch();
             return true;
         }

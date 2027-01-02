@@ -702,6 +702,10 @@ void ViewerApp::HandleBackspace() {
             }
             return;
         }
+        if (thumb.enteredFromFavorites && NormalizeFolderKey(thumb.folderPath) == thumb.favoriteReturnRootNorm) {
+            EnterFavoritesThumbs(thumb.folderPath);
+            return;
+        }
         if (thumb.containerView) {
             std::wstring cur = thumb.folderPath;
             if (mm::IsVirtualArchivePathW(cur)) {
@@ -709,10 +713,6 @@ void ViewerApp::HandleBackspace() {
             } else {
                 EnterFolderThumbs(GetParentDirW(cur), cur);
             }
-            return;
-        }
-        if (thumb.enteredFromFavorites && NormalizeFolderKey(thumb.folderPath) == thumb.favoriteReturnRootNorm) {
-            EnterFavoritesThumbs(thumb.folderPath);
             return;
         }
         std::wstring cur = TrimTrailingSlashesW(thumb.folderPath);
