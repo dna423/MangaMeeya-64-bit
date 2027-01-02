@@ -359,6 +359,58 @@ void TestGpuLanczosAndTiling() {
                     alphaOut[semiIdx], alphaOut[semiIdx + 1], alphaOut[semiIdx + 2], alphaOut[semiIdx + 3]);
     }
     Check(noFringe, "Premultiplied alpha resampling eliminates dark/colored edge fringe");
+
+    // 7. Extreme >=32x vertical downscale across tile boundaries (tests raised kMaxHaloPx=512 + min tile floor 1)
+    mm::DecodedFrame extreme;
+    extreme.width = 64;
+    extreme.height = 8192;
+    extreme.stride = 64 * 4;
+    extreme.bgra.resize((size_t)extreme.stride * (size_t)extreme.height);
+    for (int y = 0; y < extreme.height; y++) {
+        uint8_t v = (y < extreme.height / 2) ? 220 : 60;
+        for (int x = 0; x < extreme.width; x++) {
+            uint8_t* p = &extreme.bgra[((size_t)y * (size_t)extreme.width + (size_t)x) * 4u];
+            p[0] = p[1] = p[2] = v;
+            p[3] = 255;
+        }
+    }
+    std::vector<uint8_t> extremeOut;
+    Check(r.ResampleToBgraForTest(extreme, nullptr, nullptr, 16, 200, sLin, extremeOut, err),
+          ">=32x extreme vertical downscale across tile boundaries succeeds");
+    int extTop = extremeOut[(20 * 16 + 8) * 4];
+    int extBot = extremeOut[(180 * 16 + 8) * 4];
+    Check(std::abs(extTop - 220) <= 4 && std::abs(extBot - 60) <= 4,
+          ">=32x downscale preserves top/bottom tonal levels across tiles");
+
+    // 8. Panorama wider than D3D11 16384 px limit (CPU alpha-weighted horizontal box-halve fallback)
+    mm::DecodedFrame pano;
+    pano.width = 17000;
+    pano.height = 32;
+    pano.stride = pano.width * 4;
+    pano.bgra.resize((size_t)pano.stride * (size_t)pano.height);
+    for (int y = 0; y < pano.height; y++) {
+        for (int x = 0; x < pano.width; x++) {
+            uint8_t* p = &pano.bgra[((size_t)y * (size_t)pano.width + (size_t)x) * 4u];
+            if (x < 8500) { p[0] = 0; p[1] = 0; p[2] = 255; p[3] = 255; }   // opaque red left half
+            else          { p[0] = 0; p[1] = 255; p[2] = 0; p[3] = 0; }     // transparent green garbage right half
+        }
+    }
+    std::vector<uint8_t> panoOut;
+    Check(r.ResampleToBgraForTest(pano, nullptr, nullptr, 850, 16, sLin, panoOut, err),
+          "src.width > 16384 panorama (17000x32 -> 850x16) resamples without failing");
+    int panoLeftIdx = (8 * 850 + 200) * 4;
+    int panoEdgeIdx = (8 * 850 + 424) * 4;
+    Check(panoOut[panoLeftIdx + 2] >= 245 && panoOut[panoLeftIdx + 1] <= 5 && panoOut[panoLeftIdx + 3] >= 250,
+          "17000x32 panorama opaque half preserves red color");
+    Check(panoOut[panoEdgeIdx + 2] >= 245 && panoOut[panoEdgeIdx + 1] <= 5 && panoOut[panoEdgeIdx + 0] <= 5,
+          "17000x32 panorama CPU horizontal halve prevents transparent RGB fringe");
+
+    // 9. Tight-budget VRAM eviction protects current-frame tiles while evicting stale frames
+    size_t oldLeft = 999, curLeft = 0, curBytes = 0, budgetBytes = 0;
+    Check(r.VerifyCurrentFrameVramEvictionForTest(oldLeft, curLeft, curBytes, budgetBytes, err),
+          "VerifyCurrentFrameVramEvictionForTest executes cleanly");
+    Check(oldLeft == 0 && curLeft == 1 && curBytes > budgetBytes,
+          "EvictVramIfNeeded evicts prior-frame tile while protecting current-frame tile under tight budget");
 }
 
 void TestSmoothDampedPhysics() {

@@ -25,7 +25,7 @@ namespace mm {
 namespace {
 
 constexpr int kMinHaloPx = 16;
-constexpr int kMaxHaloPx = 128;
+constexpr int kMaxHaloPx = 512;
 constexpr int kSrcCoreMaxPx = 3968;
 constexpr int kDstTileMaxPx = 4096;
 
@@ -112,7 +112,7 @@ std::vector<TileSlicePlan> PlanVerticalTiles(int srcW, int srcH, int dstW, int d
     std::vector<TileSlicePlan> out;
     if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return out;
     double srcStepY = (double)srcH / (double)dstH;
-    int maxDstTileH = std::max(64, std::min(kDstTileMaxPx, (int)std::floor((double)kSrcCoreMaxPx / std::max(0.01, srcStepY))));
+    int maxDstTileH = std::max(1, std::min(kDstTileMaxPx, (int)std::floor((double)kSrcCoreMaxPx / std::max(0.01, srcStepY))));
     int idx = 0;
     for (int y = 0; y < dstH; y += maxDstTileH, idx++) {
         int h = std::min(maxDstTileH, dstH - y);
@@ -712,6 +712,7 @@ struct RendererD3D11::Impl {
         iters.reserve(tileCache.size());
         meta.reserve(tileCache.size());
         for (auto it = tileCache.begin(); it != tileCache.end(); ++it) {
+            if (it->second.lastUsedFrame == frameCounter) continue;
             iters.push_back(it);
             meta.emplace_back(it->second.lastUsedFrame, it->second.vramBytes);
         }
@@ -735,12 +736,13 @@ struct RendererD3D11::Impl {
         ComPtr<ID3D11ShaderResourceView>& outSrv)
     {
         if (src.width <= 0 || src.height <= 0 || src.bgra.empty()) return false;
-        if (src.width > 16384) {
-            LogFmt(LogLevel::Warn, "BuildResampledTileGpu rejected source exceeding D3D11 max width: %dx%d",
-                   src.width, src.height);
-            return false;
+        int cpuHalveX = 0;
+        int effSrcW = src.width;
+        while (effSrcW > 16384) {
+            effSrcW = std::max(1, (effSrcW + 1) / 2);
+            cpuHalveX++;
         }
-        double srcStepX = (double)src.width / (double)fullDstW;
+        double srcStepX = ((double)src.width / (double)fullDstW) / (double)(1 << cpuHalveX);
         double srcStepY = (double)src.height / (double)fullDstH;
 
         // 1. Box pre-reduction factor when downscaling > 4x (prevents kernel radius clamping aliasing).
@@ -749,7 +751,7 @@ struct RendererD3D11::Impl {
         double remStepY = srcStepY;
         if (srcStepX > 4.0 || srcStepY > 4.0) {
             while ((remStepX > 2.0 || remStepY > 2.0) &&
-                   (src.width >> (boxHalvings + 1)) >= 1 &&
+                   (effSrcW >> (boxHalvings + 1)) >= 1 &&
                    (src.height >> (boxHalvings + 1)) >= 1 &&
                    boxHalvings < 8) {
                 boxHalvings++;
@@ -777,8 +779,8 @@ struct RendererD3D11::Impl {
         rawSrcY1 = std::min(maxAllowedY, rawSrcY1);
         if (rawSrcY1 <= rawSrcY0) rawSrcY1 = std::min(src.height, rawSrcY0 + boxFactor);
 
-        // Guard against D3D11 16384 max texture dimension
-        if (rawSrcY1 - rawSrcY0 > 16000) rawSrcY1 = rawSrcY0 + 16000;
+        // Guard against D3D11 16384 max texture dimension (2^14, divisible by every boxFactor up to 256)
+        if (rawSrcY1 - rawSrcY0 > 16384) rawSrcY1 = rawSrcY0 + 16384;
 
         // 3. Copy real overlapping neighbor pixels into upload buffer.
         std::vector<uint8_t> uploadBuf;
@@ -786,6 +788,36 @@ struct RendererD3D11::Impl {
                            rawSrcY0, rawSrcY1, uploadBuf);
         int curW = src.width;
         int curH = rawSrcY1 - rawSrcY0;
+        for (int hx = 0; hx < cpuHalveX; hx++) {
+            int nextW = std::max(1, (curW + 1) / 2);
+            std::vector<uint8_t> halved((size_t)nextW * (size_t)curH * 4u);
+            for (int y = 0; y < curH; y++) {
+                const uint8_t* srcRow = uploadBuf.data() + (size_t)y * (size_t)curW * 4u;
+                uint8_t* dstRow = halved.data() + (size_t)y * (size_t)nextW * 4u;
+                for (int x = 0; x < nextW; x++) {
+                    int x0 = x * 2;
+                    int x1 = std::min(curW - 1, x0 + 1);
+                    const uint8_t* p0 = srcRow + (size_t)x0 * 4u;
+                    const uint8_t* p1 = srcRow + (size_t)x1 * 4u;
+                    uint32_t a0 = p0[3];
+                    uint32_t a1 = p1[3];
+                    uint32_t aSum = a0 + a1;
+                    uint8_t* outP = dstRow + (size_t)x * 4u;
+                    if (aSum > 0) {
+                        outP[0] = (uint8_t)((p0[0] * a0 + p1[0] * a1 + (aSum >> 1)) / aSum);
+                        outP[1] = (uint8_t)((p0[1] * a0 + p1[1] * a1 + (aSum >> 1)) / aSum);
+                        outP[2] = (uint8_t)((p0[2] * a0 + p1[2] * a1 + (aSum >> 1)) / aSum);
+                    } else {
+                        outP[0] = 0;
+                        outP[1] = 0;
+                        outP[2] = 0;
+                    }
+                    outP[3] = (uint8_t)((aSum + 1) >> 1);
+                }
+            }
+            uploadBuf.swap(halved);
+            curW = nextW;
+        }
 
         ComPtr<ID3D11Texture2D> curTex;
         ComPtr<ID3D11ShaderResourceView> curSrv;
@@ -1178,7 +1210,7 @@ struct RendererD3D11::Impl {
         ctx->VSSetConstantBuffers(0, 1, quadCb.GetAddressOf());
         ctx->PSSetShader(bilinear ? psBlitBilinear.Get() : psBlitPoint.Get(), nullptr, 0);
         ID3D11SamplerState* s = bilinear ? sampLinear.Get() : sampPoint.Get();
-        ctx->PSSetSamplers(0, 1, &s);
+        ctx->PSSetSamplers(bilinear ? 1u : 0u, 1, &s);
         ctx->PSSetShaderResources(0, 1, &srv);
         ctx->Draw(4, 0);
 
@@ -2046,6 +2078,10 @@ float RendererD3D11::DpiScale() const {
 bool RendererD3D11::Resize(int width, int height, bool& outDeviceLost) {
     outDeviceLost = false;
     if (!impl_->device || impl_->headless) return true;
+    if (!impl_->swapChain) {
+        outDeviceLost = true;
+        return false;
+    }
     int nw = std::max(1, width);
     int nh = std::max(1, height);
     if (nw == impl_->vpW && nh == impl_->vpH && impl_->backBufferRtv) return true;
@@ -2078,6 +2114,13 @@ bool RendererD3D11::Resize(int width, int height, bool& outDeviceLost) {
 bool RendererD3D11::RecreateDevice(std::string& errOut) {
     Log(LogLevel::Warn, "RecreateDevice(): rebuilding D3D11/D2D pipeline and clearing VRAM tile cache");
     impl_->ReleaseAll();
+    if (!impl_->headless && impl_->hwnd) {
+        RECT rc{};
+        if (GetClientRect(impl_->hwnd, &rc)) {
+            impl_->vpW = std::max(1, (int)(rc.right - rc.left));
+            impl_->vpH = std::max(1, (int)(rc.bottom - rc.top));
+        }
+    }
     return impl_->CreatePipeline(errOut);
 }
 
@@ -2106,7 +2149,10 @@ bool RendererD3D11::RenderSinglePage(
     bool& outDeviceLost)
 {
     outDeviceLost = false;
-    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    if (!impl_->device || impl_->headless || !impl_->swapChain || !impl_->backBufferRtv) {
+        if (!impl_->headless) outDeviceLost = true;
+        return false;
+    }
     impl_->frameCounter++;
 
     // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
@@ -2167,11 +2213,19 @@ bool RendererD3D11::RenderSinglePage(
                 }
             }
             if (!usedZoomFallback) {
-                auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, preW, preH);
+                int buildW = preW;
+                int buildH = preH;
+                bool cappedBuild = (preW > 16384);
+                if (cappedBuild) {
+                    buildW = 16384;
+                    buildH = std::max(1, (int)std::lround((double)preH * (16384.0 / (double)preW)));
+                }
+                double sy = cappedBuild ? ((double)preH / (double)buildH) : 1.0;
+                auto slices = PlanVerticalTiles(page.frame->width, page.frame->height, buildW, buildH);
                 for (const auto& s : slices) {
-                    CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
+                    CachedTile* ct = impl_->GetOrBuildTile(page, nullptr, nullptr, buildW, buildH, s, (int)slices.size(), settings);
                     if (!ct || !ct->srv) continue;
-                    pushRotatedRect(ct->srv.Get(), (double)s.dstY0, (double)s.dstH);
+                    pushRotatedRect(ct->srv.Get(), (double)s.dstY0 * sy, (double)s.dstH * sy, cappedBuild);
                 }
             }
         }
@@ -2202,7 +2256,10 @@ bool RendererD3D11::RenderTwoPageSpread(
     bool& outDeviceLost)
 {
     outDeviceLost = false;
-    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    if (!impl_->device || impl_->headless || !impl_->swapChain || !impl_->backBufferRtv) {
+        if (!impl_->headless) outDeviceLost = true;
+        return false;
+    }
     impl_->frameCounter++;
 
     bool hasL = (leftPage.frame && leftDstW > 0 && leftDstH > 0);
@@ -2268,11 +2325,19 @@ bool RendererD3D11::RenderTwoPageSpread(
                 if (draws.size() > before) return;
             }
         }
-        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, preW, preH);
+        int buildW = preW;
+        int buildH = preH;
+        bool cappedBuild = (preW > 16384);
+        if (cappedBuild) {
+            buildW = 16384;
+            buildH = std::max(1, (int)std::lround((double)preH * (16384.0 / (double)preW)));
+        }
+        double sy = cappedBuild ? ((double)preH / (double)buildH) : 1.0;
+        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, buildW, buildH);
         for (const auto& s : slices) {
-            CachedTile* ct = impl_->GetOrBuildTile(pg, nullptr, nullptr, preW, preH, s, (int)slices.size(), settings);
+            CachedTile* ct = impl_->GetOrBuildTile(pg, nullptr, nullptr, buildW, buildH, s, (int)slices.size(), settings);
             if (!ct || !ct->srv) continue;
-            pushRot(ct->srv.Get(), (double)s.dstY0, (double)s.dstH);
+            pushRot(ct->srv.Get(), (double)s.dstY0 * sy, (double)s.dstH * sy, cappedBuild);
         }
     };
 
@@ -2305,7 +2370,10 @@ bool RendererD3D11::RenderWebtoonStrip(
     double scrollX)
 {
     outDeviceLost = false;
-    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    if (!impl_->device || impl_->headless || !impl_->swapChain || !impl_->backBufferRtv) {
+        if (!impl_->headless) outDeviceLost = true;
+        return false;
+    }
     impl_->frameCounter++;
 
     // Phase A: Build/fetch all visible resampled tiles FIRST (RunFullscreenPass binds offscreen RTVs & viewports!).
@@ -2358,15 +2426,23 @@ bool RendererD3D11::RenderWebtoonStrip(
                 if (draws.size() > before) continue;
             }
         }
-        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, dstW, dstH);
+        int buildW = dstW;
+        int buildH = dstH;
+        bool cappedBuild = (dstW > 16384);
+        if (cappedBuild) {
+            buildW = 16384;
+            buildH = std::max(1, (int)std::lround((double)dstH * (16384.0 / (double)dstW)));
+        }
+        double sy = cappedBuild ? ((double)dstH / (double)buildH) : 1.0;
+        auto slices = PlanVerticalTiles(pg.frame->width, pg.frame->height, buildW, buildH);
         for (const auto& s : slices) {
-            float ty0 = (float)(py0 + s.dstY0);
-            float ty1 = ty0 + (float)s.dstH;
+            float ty0 = (float)(py0 + (double)s.dstY0 * sy);
+            float ty1 = (float)(ty0 + (double)s.dstH * sy);
             if (ty1 < -16.0f || ty0 > (float)impl_->vpH + 16.0f) continue;
 
-            CachedTile* ct = impl_->GetOrBuildTile(pg, prevF, nextF, dstW, dstH, s, (int)slices.size(), settings);
+            CachedTile* ct = impl_->GetOrBuildTile(pg, prevF, nextF, buildW, buildH, s, (int)slices.size(), settings);
             if (!ct || !ct->srv) continue;
-            draws.push_back({ ct->srv, (float)drawX0, ty0, (float)(drawX0 + dstW), ty1 });
+            draws.push_back({ ct->srv, (float)drawX0, ty0, (float)(drawX0 + dstW), ty1, 0, cappedBuild });
         }
     }
 
@@ -2404,7 +2480,10 @@ bool RendererD3D11::RenderThumbnailGrid(
     bool& outDeviceLost)
 {
     outDeviceLost = false;
-    if (!impl_->device || impl_->headless || !impl_->backBufferRtv) return false;
+    if (!impl_->device || impl_->headless || !impl_->swapChain || !impl_->backBufferRtv) {
+        if (!impl_->headless) outDeviceLost = true;
+        return false;
+    }
     impl_->frameCounter++;
 
     float sy = (float)std::floor(scrollY);
@@ -2586,6 +2665,72 @@ bool RendererD3D11::ResampleToBgraForTest(
         }
         impl_->ctx->Unmap(staging.Get(), 0);
     }
+    return true;
+}
+
+bool RendererD3D11::VerifyCurrentFrameVramEvictionForTest(
+    size_t& outOldTilesRemaining,
+    size_t& outCurrentTilesRemaining,
+    size_t& outCurrentTileBytes,
+    size_t& outBudgetBytes,
+    std::string& errOut)
+{
+    outOldTilesRemaining = 0;
+    outCurrentTilesRemaining = 0;
+    outCurrentTileBytes = 0;
+    outBudgetBytes = 1024u; // Strictly smaller than a single 64x64 BGRA8 tile (16384 B).
+    if (!impl_->device) { errOut = "renderer not initialized"; return false; }
+
+    impl_->tileCache.clear();
+    impl_->vramUsedBytes = 0;
+
+    auto makeSolid = []() {
+        auto f = std::make_shared<DecodedFrame>();
+        f->width = 64;
+        f->height = 64;
+        f->stride = 256;
+        f->bgra.assign(64u * 64u * 4u, 200);
+        return f;
+    };
+
+    RenderSettings rs;
+    rs.linearLightLanczos = true;
+    rs.antiRinging = 1.0f;
+    rs.vramBudgetBytes = 1024u * 1024u;
+
+    PageInput oldPg;
+    oldPg.pageKey = 101;
+    oldPg.frame = makeSolid();
+    TileSlicePlan slice{ 0, 0, 64 };
+
+    impl_->frameCounter = 1;
+    if (!impl_->GetOrBuildTile(oldPg, nullptr, nullptr, 64, 64, slice, 1, rs)) {
+        errOut = "failed to build frame-1 tile";
+        return false;
+    }
+
+    // Frame 2 builds a new tile with budget strictly smaller than one tile.
+    rs.vramBudgetBytes = outBudgetBytes;
+    PageInput curPg;
+    curPg.pageKey = 202;
+    curPg.frame = makeSolid();
+
+    impl_->frameCounter = 2;
+    if (!impl_->GetOrBuildTile(curPg, nullptr, nullptr, 64, 64, slice, 1, rs)) {
+        errOut = "failed to build frame-2 tile";
+        return false;
+    }
+
+    for (const auto& kv : impl_->tileCache) {
+        if (kv.first.pageKey == oldPg.pageKey) outOldTilesRemaining++;
+        else if (kv.first.pageKey == curPg.pageKey) {
+            outCurrentTilesRemaining++;
+            outCurrentTileBytes = kv.second.vramBytes;
+        }
+    }
+
+    impl_->tileCache.clear();
+    impl_->vramUsedBytes = 0;
     return true;
 }
 

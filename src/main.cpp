@@ -48,14 +48,21 @@ void ViewerApp::EnsureThumbStoreOpen() {
     if (!thumbStore.Open(dbPath)) {
         mm::LogFmt(mm::LogLevel::Warn, "ThumbStore::Open failed for '%s'; quarantining to *.corrupt and retrying once",
                    mm::WideToUtf8(dbPath).c_str());
+        bool movedAll = true;
         for (const wchar_t* suffix : { L"", L"-wal", L"-shm" }) {
             std::wstring src = mm::ToWin32LongPath(dbPath + suffix);
             if (GetFileAttributesW(src.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 std::wstring dst = mm::ToWin32LongPath(dbPath + suffix + L".corrupt");
-                MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+                if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    mm::LogFmt(mm::LogLevel::Warn, "Failed to quarantine '%s' -> '%s' (err=%lu)",
+                               mm::WideToUtf8(src).c_str(), mm::WideToUtf8(dst).c_str(), GetLastError());
+                    movedAll = false;
+                }
             }
         }
-        thumbStore.Open(dbPath);
+        if (movedAll) {
+            thumbStore.Open(dbPath);
+        }
     }
     thumbStoreOpened.store(true, std::memory_order_release);
     if (diag.profileStartup) {

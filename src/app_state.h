@@ -305,6 +305,13 @@ public:
         int dstH = 0;
         double scrollX = 0.0;
         double scrollY = 0.0;
+        bool twoPageMode = false;
+        mm::PageInput rightPage;
+        int leftDstW = 0;
+        int leftDstH = 0;
+        int rightDstW = 0;
+        int rightDstH = 0;
+        int gapPx = 0;
         bool webtoonMode = false;
         std::vector<mm::PageInput> webtoonPages;
         std::vector<mm::WebtoonLayoutItem> webtoonLayout;
@@ -334,6 +341,8 @@ public:
         int pendingResizeW = 0;
         int pendingResizeH = 0;
         bool inSizeMove = false;
+        bool deviceLostPending = false;
+        double nextDeviceRetrySec = 0.0;
         bool lensActive = false;
         bool lensInsideClient = false;
         float lensCursorX = 0.0f;

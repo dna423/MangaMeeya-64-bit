@@ -246,6 +246,15 @@ public:
         int& outH,
         std::string& errOut);
 
+    // Offscreen test helper: exercises GetOrBuildTile() + EvictVramIfNeeded() across two frames
+    // under a tight budget smaller than a single tile to verify current-frame tiles are never self-evicted.
+    bool VerifyCurrentFrameVramEvictionForTest(
+        size_t& outOldTilesRemaining,
+        size_t& outCurrentTilesRemaining,
+        size_t& outCurrentTileBytes,
+        size_t& outBudgetBytes,
+        std::string& errOut);
+
     size_t VramCacheUsedBytes() const;
     size_t VramCachedTileCount() const;
     // Diagnostic hook: captures backbuffer center + bottom-right RGB right before Present().

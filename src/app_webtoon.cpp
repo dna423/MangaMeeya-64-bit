@@ -22,6 +22,27 @@ void HandleWindowResize(ViewerApp& app, int width, int height) {
         if (!app.renderer.RecreateDevice(err)) {
             mm::LogFmt(mm::LogLevel::Error, "Resize failed (devLost=%d) and RecreateDevice failed: %s",
                        devLost ? 1 : 0, err.c_str());
+            app.ui.pendingResize = true;
+            app.ui.pendingResizeW = width;
+            app.ui.pendingResizeH = height;
+            app.ui.deviceLostPending = true;
+            app.ui.nextDeviceRetrySec = mm::GetMonotonicTimeSec() + 0.25;
+            return;
+        }
+        app.ui.deviceLostPending = false;
+        app.ui.nextDeviceRetrySec = 0.0;
+        if (app.renderer.ViewportW() != width || app.renderer.ViewportH() != height) {
+            bool retryLost = false;
+            if (!app.renderer.Resize(width, height, retryLost)) {
+                mm::LogFmt(mm::LogLevel::Error, "Post-recreate Resize(%dx%d) failed (devLost=%d)",
+                           width, height, retryLost ? 1 : 0);
+                app.ui.pendingResize = true;
+                app.ui.pendingResizeW = width;
+                app.ui.pendingResizeH = height;
+                app.ui.deviceLostPending = true;
+                app.ui.nextDeviceRetrySec = mm::GetMonotonicTimeSec() + 0.25;
+                return;
+            }
         }
     }
     if (app.viewMode != AppViewMode::ImageView) {
@@ -42,7 +63,13 @@ void HandleWindowResize(ViewerApp& app, int width, int height) {
 void ViewerApp::ClearHeldFrame() {
     held.valid = false;
     held.webtoonMode = false;
+    held.twoPageMode = false;
     held.page = mm::PageInput{};
+    held.rightPage = mm::PageInput{};
+    held.dstW = held.dstH = 0;
+    held.leftDstW = held.leftDstH = 0;
+    held.rightDstW = held.rightDstH = 0;
+    held.gapPx = 0;
     held.webtoonPages.clear();
     held.webtoonLayout.clear();
     held.webtoonTargetW = 0;
@@ -79,7 +106,10 @@ void ViewerApp::SnapshotHeldFrame() {
         if (!anyDecoded) return;
         held.valid = true;
         held.webtoonMode = true;
+        held.twoPageMode = false;
         held.page = mm::PageInput{};
+        held.rightPage = mm::PageInput{};
+        held.leftDstW = held.leftDstH = held.rightDstW = held.rightDstH = held.gapPx = 0;
         held.webtoonPages.clear();
         held.webtoonLayout.clear();
         int count = hi - lo + 1;
@@ -97,12 +127,52 @@ void ViewerApp::SnapshotHeldFrame() {
         held.webtoonTargetW = GetWebtoonTargetW();
         held.scrollX = scrollX;
         held.scrollY = scrollY;
+    } else if (cfg.twoPageMode != 0) {
+        int p1 = -1, p2 = -1, lIdx = -1, rIdx = -1;
+        GetCurrentSpreadIndices(p1, p2, lIdx, rIdx);
+        mm::PageInput empty;
+        mm::PageInput lp = (lIdx >= 0 && lIdx < (int)doc.pages.size()) ? doc.pages[lIdx] : empty;
+        mm::PageInput rp = (rIdx >= 0 && rIdx < (int)doc.pages.size()) ? doc.pages[rIdx] : empty;
+        if (!lp.frame && !rp.frame) return;
+        auto effSize = [](const mm::PageInput& page, int& w, int& h) {
+            bool odd = ((page.rotation & 1u) != 0);
+            w = odd ? page.srcH : page.srcW;
+            h = odd ? page.srcW : page.srcH;
+        };
+        int lsW = 0, lsH = 0, rsW = 0, rsH = 0, lw = 0, lh = 0, rw = 0, rh = 0;
+        effSize(lp, lsW, lsH);
+        effSize(rp, rsW, rsH);
+        mm::ComputeTwoPageScaledSizes(
+            lsW, lsH, rsW, rsH,
+            renderer.ViewportW(), renderer.ViewportH(),
+            cfg.scaleMode, cfg.twoPageGapPx, userZoom,
+            lw, lh, rw, rh);
+        held.valid = true;
+        held.webtoonMode = false;
+        held.twoPageMode = true;
+        held.page = std::move(lp);
+        held.rightPage = std::move(rp);
+        held.dstW = 0;
+        held.dstH = 0;
+        held.leftDstW = lw;
+        held.leftDstH = lh;
+        held.rightDstW = rw;
+        held.rightDstH = rh;
+        held.gapPx = cfg.twoPageGapPx;
+        held.scrollX = scrollX;
+        held.scrollY = scrollY;
+        held.webtoonPages.clear();
+        held.webtoonLayout.clear();
+        held.webtoonTargetW = 0;
     } else {
         if (currentPage < 0 || currentPage >= (int)doc.pages.size()) return;
         if (!doc.pages[currentPage].frame) return;
         held.valid = true;
         held.webtoonMode = false;
+        held.twoPageMode = false;
         held.page = doc.pages[currentPage];
+        held.rightPage = mm::PageInput{};
+        held.leftDstW = held.leftDstH = held.rightDstW = held.rightDstH = held.gapPx = 0;
         GetCurrentScaledSize(held.dstW, held.dstH);
         held.scrollX = scrollX;
         held.scrollY = scrollY;
@@ -1056,6 +1126,8 @@ void ViewerApp::RenderImageViewScene(
         outUsedHeldFrame = true;
         if (held.webtoonMode) {
             renderer.RenderWebtoonStrip(held.webtoonPages, held.webtoonLayout, held.webtoonTargetW, held.scrollY, rs, osd, devLost, held.scrollX);
+        } else if (held.twoPageMode) {
+            renderer.RenderTwoPageSpread(held.page, held.rightPage, held.leftDstW, held.leftDstH, held.rightDstW, held.rightDstH, held.gapPx, held.scrollX, held.scrollY, rs, osd, devLost);
         } else {
             renderer.RenderSinglePage(held.page, held.dstW, held.dstH, held.scrollX, held.scrollY, rs, osd, devLost);
         }
@@ -1162,11 +1234,22 @@ void ViewerApp::FrameTick() {
     lastLoopTimeSec = now;
 
     // Apply coalesced WM_SIZE once per tick (deferred until WM_EXITSIZEMOVE while dragging borders).
-    if (ui.pendingResize && !ui.inSizeMove) {
+    if (ui.pendingResize && !ui.inSizeMove && now >= ui.nextDeviceRetrySec) {
         int rw = ui.pendingResizeW;
         int rh = ui.pendingResizeH;
         ui.pendingResize = false;
         mm::app::HandleWindowResize(*this, rw, rh);
+    }
+    if (ui.deviceLostPending && !ui.pendingResize && now >= ui.nextDeviceRetrySec) {
+        std::string err;
+        if (renderer.RecreateDevice(err)) {
+            ui.deviceLostPending = false;
+            ui.nextDeviceRetrySec = 0.0;
+            dirty = true;
+        } else {
+            mm::LogFmt(mm::LogLevel::Error, "Deferred RecreateDevice failed: %s", err.c_str());
+            ui.nextDeviceRetrySec = now + 0.25;
+        }
     }
 
     DrainCompletedSizes();
@@ -1351,11 +1434,20 @@ void ViewerApp::FrameTick() {
         }
 
         if (devLost) {
-            std::string err;
-            if (!renderer.RecreateDevice(err)) {
-                mm::LogFmt(mm::LogLevel::Error, "RecreateDevice failed: %s", err.c_str());
+            if (now >= ui.nextDeviceRetrySec) {
+                std::string err;
+                if (!renderer.RecreateDevice(err)) {
+                    mm::LogFmt(mm::LogLevel::Error, "RecreateDevice failed: %s", err.c_str());
+                    ui.deviceLostPending = true;
+                    ui.nextDeviceRetrySec = now + 0.25;
+                } else {
+                    ui.deviceLostPending = false;
+                    ui.nextDeviceRetrySec = 0.0;
+                    dirty = true;
+                }
             } else {
-                dirty = true;
+                ui.deviceLostPending = true;
+                ui.nextDeviceRetrySec = now + 0.25;
             }
         }
         if (diag.profileStartup) {
